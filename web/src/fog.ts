@@ -464,6 +464,7 @@ export async function boot() {
     if (state.phase === 'delete') return
   }
   if (saved) {
+    outbox = (await kv<Payload[]>('outbox')) ?? []
     // Connect while the chats load: the network round trips (TLS, sign-in) overlap reading the
     // database, and whatever the server sends waits for `loaded` (see onPush).
     connect()
@@ -832,6 +833,7 @@ async function onPush(m: any) {
       // A restore that didn't finish (or failed) goes first: a backup made before it would replace the old one.
       if (acct!.is_main) void (async () => ((await kv('restore')) ? (await tryRestore()) && backupSoon() : backupSoon()))()
       retryPending()
+      void flushOutbox()
       if (state.phase === 'app') handleInvite()
       break
     }
@@ -1349,10 +1351,42 @@ function deliver(peer: string, p: Payload, opts: { openOk?: boolean } = {}) {
   })
 }
 
-/** Mirror something we did to our other devices (nothing to do with just one). */
+/**
+ * Mirror something we did to our other devices (nothing to do with just one). Syncs go through a
+ * saved outbox, in order: one lost to a dropped connection is sent again on reconnect (or after a
+ * restart), and nothing overtakes it, so a delete never arrives before the message it deletes.
+ * Our devices skip message ids they already have, so a resend after a lost reply is harmless.
+ */
+let outbox: Payload[] = []
+let flushing = false
 function mirror(p: Payload) {
   if ('chat' in p && p.chat === GUIDE) return // the guide lives only on this device
-  if (otherDevices().length) deliver(acct!.id, p).catch(() => {})
+  if (!otherDevices().length) return
+  // ponytail: capped; past 1000 unsent syncs (a long time offline) the oldest are dropped.
+  outbox = [...outbox, p].slice(-1000)
+  kv('outbox', outbox).catch(() => {})
+  void flushOutbox()
+}
+async function flushOutbox() {
+  if (flushing || !acct) return
+  flushing = true
+  try {
+    // deliver() is called before any await here, so a sync queues ahead of the send that follows it.
+    while (outbox.length) {
+      try {
+        await deliver(acct.id, outbox[0])
+      } catch (e) {
+        // Offline: the rest waits for the next connection. Anything else (the server refused this
+        // one) is dropped, so a sync that can never go out doesn't hold up all the others.
+        if (e instanceof Error && e.message === 'offline') break
+        console.warn('dropping a sync our other devices refused', e)
+      }
+      outbox = outbox.slice(1)
+    }
+  } finally {
+    flushing = false
+    kv('outbox', outbox.length ? outbox : null).catch(() => {})
+  }
 }
 
 /** Send to one person in a chat (in a group: tagged as group traffic, so it shows in the group). */
@@ -1450,7 +1484,9 @@ async function push(chat: string, m: Msg, openOk = false) {
     const c = state.chats[chat]
     for (const peer of c ? others(c) : []) await shareProfile(peer, openOk)
     if (chat === SAVED) {
-      mirror({ t: 'sent', chat, p: { t: 'text', id: m.id, text: m.text, ts: m.ts, reply: m.reply, att: att && wire(att) } })
+      // Awaited, unlike mirror(): our other devices are the only recipients, so a copy lost to a dropped
+      // connection (likely right after a long upload) must leave the message failed, for retryPending.
+      await deliver(acct!.id, { t: 'sent', chat, p: { t: 'text', id: m.id, text: m.text, ts: m.ts, reply: m.reply, att: att && wire(att) } })
       return patchMsg(chat, m.id, { status: 'sent' })
     }
     const p: Payload = { t: 'text', id: m.id, text: m.text, ts: m.ts, reply: m.reply, fwd: m.fwd, att: att && wire(att), ttl: m.ttl, men: m.men, poll: m.poll, link: m.link, ...botWire(m) }
@@ -1622,8 +1658,8 @@ export const inGroupCall = (gid: string, who: string) => {
   const g = state.chats[gid]?.group
   return !!g && !g.left && g.members.includes(who) && !g.gone?.includes(who)
 }
-/** Tell our other devices to stop ringing: this one answered or declined. */
-export const callHandled = (id: string) => mirror({ t: 'call', id, k: 'elsewhere' })
+/** Answered or declined here: stop the ringing on our other devices. Only useful right now, so not queued. */
+export const callHandled = (id: string) => void (otherDevices().length && deliver(acct!.id, { t: 'call', id, k: 'elsewhere' }).catch(() => {}))
 
 export function addCallRecord(peer: string, call: CallRecord, by?: string) {
   const me = state.me!.id
