@@ -1,7 +1,7 @@
 [package]
 name = "tauri-plugin-fog"
-version = "0.5.2"
-description = "Fog's phone-only native code: push notification tokens and Android app updates"
+version = "0.5.3"
+description = "Fog's phone-only native code: push notification tokens, app lock secrets and Android app updates"
 license = "AGPL-3.0-only"
 edition = "2024"
 links = "tauri-plugin-fog"

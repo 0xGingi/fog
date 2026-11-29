@@ -59,3 +59,50 @@ pub async fn call_active<R: Runtime>(app: &AppHandle<R>, on: bool, video: bool) 
     #[cfg(not(target_os = "android"))]
     let _ = (app, on, video);
 }
+
+/// App lock: a 32-byte secret (base64) that only this phone can produce, from its Keychain / Keystore.
+/// `bio`: only after Face ID, Touch ID or a fingerprint / face check; `create` makes a new one. Errors
+/// are "cancelled", "invalidated" (biometrics changed; the old secret is gone for good) or "failed".
+pub async fn lock_secret<R: Runtime>(app: &AppHandle<R>, bio: bool, create: bool) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct Args {
+        bio: bool,
+        create: bool,
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        secret: String,
+    }
+    app.state::<Native<R>>()
+        .0
+        .run_mobile_plugin_async::<Reply>("secret", Args { bio, create })
+        .await
+        .map(|r| r.secret)
+        .map_err(|e| match e {
+            tauri::plugin::mobile::PluginInvokeError::InvokeRejected(r) => r.code.unwrap_or_else(|| "failed".into()),
+            _ => "failed".into(),
+        })
+}
+
+/// Which biometrics can unlock Fog: "face", "touch", "optic" (iOS), "biometric" (Android), or "".
+pub async fn lock_biometry<R: Runtime>(app: &AppHandle<R>) -> String {
+    #[derive(Deserialize)]
+    struct Reply {
+        kind: String,
+    }
+    app.state::<Native<R>>().0.run_mobile_plugin_async::<Reply>("biometry", ()).await.map(|r| r.kind).unwrap_or_default()
+}
+
+/// Delete the biometric secret (biometric unlock turned off).
+pub async fn lock_forget<R: Runtime>(app: &AppHandle<R>) {
+    let _ = app.state::<Native<R>>().0.run_mobile_plugin_async::<()>("forget", ()).await;
+}
+
+/// App lock on: keep Fog out of the app switcher's snapshot.
+pub async fn lock_privacy<R: Runtime>(app: &AppHandle<R>, on: bool) {
+    #[derive(Serialize)]
+    struct Args {
+        on: bool,
+    }
+    let _ = app.state::<Native<R>>().0.run_mobile_plugin_async::<()>("privacy", Args { on }).await;
+}

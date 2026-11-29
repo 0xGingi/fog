@@ -1,3 +1,5 @@
+import LocalAuthentication
+import Security
 import SwiftRs
 import Tauri
 import UIKit
@@ -9,6 +11,9 @@ class FogPlugin: Plugin {
   static var waiting: [Invoke] = []
   static var hooked = false
   var offset: NSKeyValueObservation?
+  /// App lock on: blur Fog in the app switcher (its snapshot is taken as it leaves).
+  static var privacy = false
+  var shield: UIView?
 
   override func load(webview: WKWebView) {
     FogPlugin.makeRingtone()
@@ -16,8 +21,111 @@ class FogPlugin: Plugin {
     FogPlugin.reloadIfKilled(webview)
     fitAboveKeyboard(webview)
     // Opening Fog clears its "New message" notifications.
-    NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+    NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
       UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+      self?.shield?.removeFromSuperview()
+      self?.shield = nil
+    }
+    NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self, weak webview] _ in
+      guard let self, FogPlugin.privacy, self.shield == nil, let window = webview?.window else { return }
+      let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+      blur.frame = window.bounds
+      blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      window.addSubview(blur)
+      self.shield = blur
+    }
+  }
+
+  class SecretArgs: Decodable { var bio: Bool?; var create: Bool? }
+  class PrivacyArgs: Decodable { var on: Bool? }
+  struct LockError: Error { let code: String }
+
+  /// App lock secrets, 32 random bytes kept in the Keychain on this phone only (never in backups or on
+  /// other devices). `bio: false`: the device secret, read without a prompt; it binds the PIN to this
+  /// phone, so a copied database can't be brute-forced elsewhere. `bio: true`: readable only after Face ID
+  /// / Touch ID (no phone-passcode fallback), and gone once the enrolled faces or fingers change.
+  /// `create` replaces it.
+  @objc public func secret(_ invoke: Invoke) {
+    let args = try? invoke.parseArgs(SecretArgs.self)
+    // Keychain reads block (and wait for Face ID): off the main thread.
+    DispatchQueue.global(qos: .userInitiated).async {
+      do {
+        let data = try FogPlugin.lockSecret(bio: args?.bio ?? false, create: args?.create ?? false)
+        invoke.resolve(["secret": data.base64EncodedString()])
+      } catch let e as LockError {
+        invoke.reject(e.code, code: e.code)
+      } catch {
+        invoke.reject("\(error)", code: "failed")
+      }
+    }
+  }
+
+  /// "face", "touch", "optic", or "" when no biometrics are set up.
+  @objc public func biometry(_ invoke: Invoke) {
+    let ctx = LAContext()
+    var kind = ""
+    if ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) {
+      switch ctx.biometryType {
+      case .faceID: kind = "face"
+      case .touchID: kind = "touch"
+      case .opticID: kind = "optic"
+      default: kind = ""
+      }
+    }
+    invoke.resolve(["kind": kind])
+  }
+
+  @objc public func forget(_ invoke: Invoke) {
+    SecItemDelete(FogPlugin.lockQuery("bio") as CFDictionary)
+    invoke.resolve()
+  }
+
+  @objc public func privacy(_ invoke: Invoke) {
+    FogPlugin.privacy = (try? invoke.parseArgs(PrivacyArgs.self))?.on ?? false
+    invoke.resolve()
+  }
+
+  static func lockQuery(_ account: String) -> [String: Any] {
+    [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "org.getfog.applock", kSecAttrAccount as String: account]
+  }
+
+  static func lockSecret(bio: Bool, create: Bool) throws -> Data {
+    let account = bio ? "bio" : "device"
+    if create { SecItemDelete(lockQuery(account) as CFDictionary) }
+    var read = lockQuery(account)
+    read[kSecReturnData as String] = true
+    if bio {
+      let ctx = LAContext()
+      ctx.localizedReason = "Unlock Fog"
+      ctx.localizedFallbackTitle = ""
+      ctx.localizedCancelTitle = "Cancel"
+      read[kSecUseAuthenticationContext as String] = ctx
+    }
+    var out: CFTypeRef?
+    var status = SecItemCopyMatching(read as CFDictionary, &out)
+    if status == errSecItemNotFound && (create || !bio) {
+      let secret = Data((0..<32).map { _ in UInt8.random(in: .min ... .max) })
+      var add = lockQuery(account)
+      add[kSecValueData as String] = secret
+      if bio {
+        guard let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, nil) else { throw LockError(code: "failed") }
+        add[kSecAttrAccessControl as String] = access
+      } else {
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+      }
+      guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw LockError(code: "failed") }
+      if !bio { return secret }
+      // Made: read it back, so turning it on proves Face ID works.
+      status = SecItemCopyMatching(read as CFDictionary, &out)
+    }
+    switch status {
+    case errSecSuccess:
+      guard let data = out as? Data else { throw LockError(code: "failed") }
+      return data
+    case errSecUserCanceled: throw LockError(code: "cancelled")
+    // Faces or fingers changed (or the phone passcode was removed): iOS dropped the item.
+    case errSecItemNotFound: throw LockError(code: "invalidated")
+    default: throw LockError(code: "failed")
     }
   }
 

@@ -4,6 +4,11 @@
 // only wrapped: by a key derived from your passcode (Argon2id, 64 MiB / 3 passes; older locks used
 // PBKDF2-SHA256 600k) and, optionally, by a passkey's PRF output run through HKDF (Touch ID / Face ID /
 // Windows Hello). Locking = reloading the page, which drops every key from memory.
+//
+// Phones (the app): the passcode or PIN key is also mixed with a secret held in the phone's Keychain /
+// Keystore, so a copied database can't be brute-forced off the device (that's what makes a 6-digit PIN
+// reasonable), and failed attempts back off. Face ID / Touch ID / fingerprint unlock wraps the data key
+// with another secret the phone releases only after a biometric check.
 import { argon2id } from './core/fog_core.js'
 let dbp: Promise<IDBDatabase> | null = null
 const idb = () =>
@@ -25,7 +30,22 @@ const td = new TextDecoder()
 const rand = (n: number) => crypto.getRandomValues(new Uint8Array(n))
 
 type Wrapped = { iv: Uint8Array<ArrayBuffer>; ct: ArrayBuffer }
-type LockRecord = { salt: Uint8Array<ArrayBuffer>; iter: number; kdf?: 'argon2id'; pass: Wrapped; prf?: Wrapped & { cred: ArrayBuffer; salt: Uint8Array<ArrayBuffer>; v?: 2 } }
+type LockRecord = {
+  salt: Uint8Array<ArrayBuffer>
+  iter: number
+  kdf?: 'argon2id'
+  pass: Wrapped
+  prf?: Wrapped & { cred: ArrayBuffer; salt: Uint8Array<ArrayBuffer>; v?: 2 }
+  /** The passcode key is mixed with this phone's device secret. */
+  dev?: 1
+  /** The passcode is a PIN of this many digits (number keypad, unlocks as soon as it's typed). */
+  pin?: number
+  /** The data key wrapped by the phone's biometric secret. */
+  bio?: Wrapped
+  /** Failed attempts in a row, and when the next one is allowed (ms since epoch). */
+  fails?: number
+  wait?: number
+}
 /** `a: 1`: the record's key name is bound in as AES-GCM additional data, so records can't be swapped. */
 type Sealed = { __fog: 1; iv: Uint8Array<ArrayBuffer>; ct: ArrayBuffer; k: 'json' | 'bytes' | 'blob'; type?: string; a?: 1 }
 const LOCK = 'lock'
@@ -144,8 +164,15 @@ export const lockEnabled = async () => !!(await lockRecord())
 export const passkeyEnabled = async () => !!(await lockRecord())?.prf
 export const isUnlocked = () => !!dek
 
-async function passKey(code: string, salt: Uint8Array<ArrayBuffer>, iter: number, kdf?: 'argon2id') {
-  if (kdf === 'argon2id') return subtle.importKey('raw', new Uint8Array(argon2id(code, salt)), 'AES-GCM', false, ['encrypt', 'decrypt'])
+async function hkdfKey(ikm: BufferSource, info: string, salt: BufferSource = new Uint8Array(32)) {
+  const base = await subtle.importKey('raw', ikm, 'HKDF', false, ['deriveKey'])
+  return subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: te.encode(info) }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+}
+async function passKey(code: string, salt: Uint8Array<ArrayBuffer>, iter: number, kdf?: 'argon2id', dev?: Uint8Array<ArrayBuffer> | null) {
+  if (kdf === 'argon2id') {
+    const k = new Uint8Array(argon2id(code, salt))
+    return dev ? hkdfKey(k, 'fog/applock/dev/v1', dev) : subtle.importKey('raw', k, 'AES-GCM', false, ['encrypt', 'decrypt'])
+  }
   const base = await subtle.importKey('raw', te.encode(code), 'PBKDF2', false, ['deriveKey'])
   return subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
 }
@@ -156,6 +183,8 @@ async function wrap(kek: CryptoKey, data: Uint8Array<ArrayBuffer>): Promise<Wrap
 async function useDek(bytes: Uint8Array<ArrayBuffer>) {
   dekRaw = bytes
   dek = await subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt'])
+  const l = await lockRecord()
+  if (l?.fails) await raw(LOCK, { ...l, fails: undefined, wait: undefined })
   // Records sealed before key binding existed get re-sealed with it.
   for (const k of await allKeys())
     await inTurn(k, async () => {
@@ -194,15 +223,36 @@ async function finishOff() {
   migrating = null
 }
 
+/** Milliseconds until the next passcode attempt is allowed (0: now). */
+export const lockDelay = async () => Math.max(0, ((await lockRecord())?.wait ?? 0) - Date.now())
+/** After 5 wrong tries: 30 s, then doubling, up to an hour. */
+export const delayAfter = (fails: number) => (fails < 5 ? 0 : Math.min(30_000 * 2 ** (fails - 5), 3_600_000))
+
 export async function unlockWithPasscode(code: string) {
   const l = await lockRecord()
   if (!l) return
+  // ponytail: wall-clock backoff; moving the phone's clock skips it. The device binding is what stops offline guessing.
+  if ((l.wait ?? 0) > Date.now()) throw new Error('wait')
+  let bytes: Uint8Array<ArrayBuffer>
   try {
-    const kek = await passKey(code, l.salt, l.iter, l.kdf)
-    await useDek(new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: l.pass.iv }, kek, l.pass.ct)))
+    const kek = await passKey(code, l.salt, l.iter, l.kdf, l.dev ? await deviceSecret() : null)
+    bytes = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: l.pass.iv }, kek, l.pass.ct))
   } catch {
+    const fails = (l.fails ?? 0) + 1
+    await raw(LOCK, { ...l, fails, wait: Date.now() + delayAfter(fails) })
     throw new Error('wrong_passcode')
   }
+  await useDek(bytes)
+}
+
+/** The lock's passcode is a PIN: its length, else 0. */
+export const lockPin = async () => (await lockRecord())?.pin ?? 0
+
+/** Locks made on this device bind the passcode to it (see the top of this file). */
+async function passRecord(code: string, pin: boolean) {
+  const salt = rand(16)
+  const dev = await deviceSecret()
+  return { salt, iter: 0, kdf: 'argon2id' as const, dev: dev ? (1 as const) : undefined, pin: pin ? code.length : undefined, pass: await wrap(await passKey(code, salt, 0, 'argon2id', dev), dekRaw!) }
 }
 
 /**
@@ -210,25 +260,24 @@ export async function unlockWithPasscode(code: string) {
  * The wrapped key is saved before any record is sealed, and the conversion is marked as under way,
  * so closing the app midway never leaves a record sealed under a key that wasn't kept.
  */
-export async function enableLock(code: string) {
-  const salt = rand(16)
+export async function enableLock(code: string, pin = false) {
   const bytes = rand(32)
-  const rec: LockRecord = { salt, iter: 0, kdf: 'argon2id', pass: await wrap(await passKey(code, salt, 0, 'argon2id'), bytes) }
   dekRaw = bytes
+  const rec: LockRecord = await passRecord(code, pin)
   dek = await subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt'])
   await raw(MIG, await seal(MIG, 'on'))
   migrating = 'on'
   await raw(LOCK, rec)
   lockOn = Promise.resolve(true)
+  lockPrivacy(true)
   await finishOn()
 }
 
-export async function changePasscode(code: string) {
+export async function changePasscode(code: string, pin = false) {
   const l = await lockRecord()
   if (!l || !dekRaw) return
-  const salt = rand(16)
-  // Changing the passcode also upgrades older PBKDF2 locks to Argon2id.
-  await raw(LOCK, { ...l, salt, iter: 0, kdf: 'argon2id', pass: await wrap(await passKey(code, salt, 0, 'argon2id'), dekRaw) })
+  // Changing the passcode also upgrades older PBKDF2 locks to Argon2id (and binds it to this phone).
+  await raw(LOCK, { ...l, ...(await passRecord(code, pin)) })
 }
 
 /** Turn the lock off: decrypt everything back in place (resumed on the next unlock if interrupted). Requires being unlocked. */
@@ -237,6 +286,8 @@ export async function disableLock() {
   await raw(MIG, await seal(MIG, 'off'))
   migrating = 'off'
   await finishOff()
+  lockPrivacy(false)
+  void native?.invoke('lock_forget').catch(() => {})
 }
 
 /** Rough passcode strength in bits (character pool × length, penalised for repeats and sequences). */
@@ -250,6 +301,8 @@ export function passcodeBits(code: string) {
   return Math.max(0, Math.round(bits))
 }
 export const MIN_PASSCODE_BITS = 40
+/** 6+ digits, not all the same and not a run like 123456 or 987654. */
+export const pinOk = (pin: string) => /^\d{6,}$/.test(pin) && new Set(pin).size > 1 && !'01234567890123456789 98765432109876543210'.includes(pin)
 
 // ---------- passkey (WebAuthn PRF) ----------
 export const passkeySupported = () => typeof PublicKeyCredential !== 'undefined' && !('__TAURI_INTERNALS__' in window)
@@ -302,4 +355,54 @@ export async function unlockWithPasskey() {
   if (!l?.prf) throw new Error('no_passkey')
   const kek = await prfKey(await prfOutput(l.prf.cred, l.prf.salt), l.prf.v)
   await useDek(new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: l.prf.iv }, kek, l.prf.ct)))
+}
+
+// ---------- phones: device secret and biometric unlock (Keychain / Keystore, through the app) ----------
+const native = (globalThis as { __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<any> } }).__TAURI_INTERNALS__
+const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
+/** Rejects with 'cancelled', 'invalidated' (biometrics changed), 'failed' or 'unsupported' (desktop). */
+const nativeSecret = async (bio: boolean, create = false) => unb64(await native!.invoke('lock_secret', { bio, create }))
+let devSecret: Promise<Uint8Array<ArrayBuffer> | null> | null = null
+/** This phone's device secret; null in a browser or on desktop. */
+const deviceSecret = () => (devSecret ??= native ? nativeSecret(false).catch(() => null) : Promise.resolve(null))
+/** A PIN is offered only where it's bound to the device. */
+export const pinSupported = async () => !!(await deviceSecret())
+/** Keep Fog's content out of the phone's app switcher while the lock is on. */
+export const lockPrivacy = (on: boolean) => void native?.invoke('lock_privacy', { on }).catch(() => {})
+
+/** Biometrics that can unlock Fog here: 'face' | 'touch' | 'optic' (iOS), 'biometric' (Android), or ''. */
+export const biometry = async (): Promise<string> => (native ? ((await native.invoke('lock_biometry').catch(() => '')) as string) : '')
+export const biometricEnabled = async () => !!(await lockRecord())?.bio
+const bioKey = (secret: Uint8Array<ArrayBuffer>) => hkdfKey(secret, 'fog/applock/bio/v1')
+
+/** Turn on biometric unlock (asks for Face ID / a fingerprint once to prove it works). Requires being unlocked. */
+export async function addBiometric() {
+  const l = await lockRecord()
+  if (!l || !dekRaw) throw new Error('locked')
+  const kek = await bioKey(await nativeSecret(true, true))
+  await raw(LOCK, { ...l, bio: await wrap(kek, dekRaw) })
+}
+
+export async function removeBiometric() {
+  const l = await lockRecord()
+  if (l) await raw(LOCK, { ...l, bio: undefined })
+  await native?.invoke('lock_forget').catch(() => {})
+}
+
+/** Rejects with 'cancelled', 'invalidated' (faces or fingers changed: biometric unlock is turned off) or 'failed'. */
+export async function unlockWithBiometric() {
+  const l = await lockRecord()
+  if (!l?.bio) throw 'failed'
+  let secret: Uint8Array<ArrayBuffer>
+  try {
+    secret = await nativeSecret(true)
+  } catch (e) {
+    if (e === 'invalidated') await raw(LOCK, { ...l, bio: undefined })
+    throw e
+  }
+  try {
+    await useDek(new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: l.bio.iv }, await bioKey(secret), l.bio.ct)))
+  } catch {
+    throw 'failed'
+  }
 }

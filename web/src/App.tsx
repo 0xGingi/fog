@@ -117,27 +117,65 @@ function Locked() {
   )
 }
 
+const BIO_NAME: Record<string, string> = { face: 'Face ID', touch: 'Touch ID', optic: 'Optic ID', biometric: 'fingerprint' }
+const waitLabel = (ms: number) => (ms < 60_000 ? `${Math.ceil(ms / 1000)} s` : `${Math.ceil(ms / 60_000)} min`)
+
 function LockScreen() {
   const [code, setCode] = useState('')
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [passkey, setPasskey] = useState(false)
+  /** Biometrics that unlock Fog here ('face', 'touch'...), or '' */
+  const [bio, setBio] = useState('')
+  const [pin, setPin] = useState(0)
+  const [wait, setWait] = useState(0)
   const [forgot, setForgot] = useState(false)
-  useEffect(() => void db.passkeyEnabled().then(setPasskey), [])
+  const word = pin ? 'PIN' : 'passcode'
   const done = () => fog.unlocked()
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const tryBio = async (kind: string, word: string) => {
+    setErr(null)
+    try {
+      await db.unlockWithBiometric()
+      done()
+    } catch (e) {
+      if (e === 'invalidated') {
+        setBio('')
+        setErr(`${BIO_NAME[kind]} changed on this phone. Use your ${word}, then turn it back on in Settings.`)
+      } else if (e !== 'cancelled') setErr(`${BIO_NAME[kind]} didn't work. Use your ${word}.`)
+    }
+  }
+  useEffect(() => {
+    void (async () => {
+      const [pk, len, ms, bioOn, kind] = await Promise.all([db.passkeyEnabled(), db.lockPin(), db.lockDelay(), db.biometricEnabled(), db.biometry()])
+      setPasskey(pk)
+      setPin(len)
+      setWait(ms)
+      if (bioOn && kind) {
+        setBio(kind)
+        // Ask right away, like the phone's own lock screen.
+        void tryBio(kind, len ? 'PIN' : 'passcode')
+      }
+    })()
+  }, [])
+  useEffect(() => {
+    if (wait <= 0) return
+    const t = setTimeout(() => setWait((w) => Math.max(0, w - 1000)), 1000)
+    return () => clearTimeout(t)
+  }, [wait])
+  const submit = async (value: string) => {
     setBusy(true)
     setErr(null)
     try {
-      await db.unlockWithPasscode(code)
+      await db.unlockWithPasscode(value)
       done()
     } catch {
-      setErr('Wrong passcode. Try again.')
+      setErr(`Wrong ${word}. Try again.`)
       setCode('')
       setBusy(false)
+      setWait(await db.lockDelay())
     }
   }
+  const blocked = busy || wait > 0
   return (
     <Centered>
       <div className="flex flex-col items-center text-center">
@@ -147,25 +185,41 @@ function LockScreen() {
         <h1 className="mt-4 text-2xl font-bold">Fog is locked</h1>
         <p className="mt-1 text-muted">Your messages are encrypted on this device.</p>
       </div>
-      <form onSubmit={submit} className="mt-6">
+      <form onSubmit={(e) => (e.preventDefault(), void submit(code))} className="mt-6">
         <input
           type="password"
+          inputMode={pin ? 'numeric' : undefined}
           value={code}
-          onChange={(e) => setCode(e.target.value)}
+          disabled={blocked}
+          onChange={(e) => {
+            const v = pin ? e.target.value.replace(/\D/g, '') : e.target.value
+            setCode(v)
+            // A PIN unlocks as soon as it's all typed.
+            if (pin && v.length === pin) void submit(v)
+          }}
           autoFocus
           autoComplete="current-password"
-          placeholder="Passcode"
-          aria-label="Passcode"
+          placeholder={pin ? 'PIN' : 'Passcode'}
+          aria-label={pin ? 'PIN' : 'Passcode'}
           aria-invalid={!!err}
-          className={`h-14 w-full rounded-2xl border bg-raised px-4 text-center text-lg tracking-widest outline-none focus:border-lamp ${err ? 'border-danger' : 'border-line'}`}
+          className={`h-14 w-full rounded-2xl border bg-raised px-4 text-center text-lg tracking-widest outline-none focus:border-lamp disabled:opacity-60 ${err ? 'border-danger' : 'border-line'}`}
         />
-        <p role="alert" className="mt-1 h-5 text-center text-sm text-danger">
-          {err}
+        <p role="alert" className="mt-1 min-h-5 text-center text-sm text-danger">
+          {wait > 0 ? `Too many tries. Try again in ${waitLabel(wait)}.` : err}
         </p>
-        <Button className="mt-2 w-full" disabled={!code || busy}>
-          {busy ? <Spinner /> : 'Unlock'}
-        </Button>
+        {!pin && (
+          <Button className="mt-2 w-full" disabled={!code || blocked}>
+            {busy ? <Spinner /> : 'Unlock'}
+          </Button>
+        )}
       </form>
+      {bio && (
+        <Button kind="soft" className="mt-2 w-full" onClick={() => tryBio(bio, word)}>
+          <span className="flex items-center justify-center gap-2">
+            <Icon name="shield" className="size-5" /> Unlock with {BIO_NAME[bio]}
+          </span>
+        </Button>
+      )}
       {passkey && (
         <Button
           kind="soft"
@@ -175,7 +229,7 @@ function LockScreen() {
               await db.unlockWithPasskey()
               done()
             } catch {
-              setErr("Passkey didn't work. Use your passcode instead.")
+              setErr(`Passkey didn't work. Use your ${word} instead.`)
             }
           }}
         >
@@ -185,7 +239,7 @@ function LockScreen() {
         </Button>
       )}
       <button onClick={() => setForgot(true)} className="mt-4 w-full text-sm text-muted hover:text-ink">
-        Forgot your passcode?
+        Forgot your {word}?
       </button>
       {forgot && (
         <Dialog
@@ -202,26 +256,39 @@ function LockScreen() {
             </>
           }
         >
-          Without the passcode, the data on this device can't be decrypted. You can erase it and restore your account with your 24-word recovery phrase. Messages stored only on this device will be lost.
+          Without the {word}, the data on this device can't be decrypted. You can erase it and restore your account with your 24-word recovery phrase. Messages stored only on this device will be lost.
         </Dialog>
       )}
     </Centered>
   )
 }
 
-/** App lock settings: passcode, passkey, auto-lock. */
+/** App lock settings: PIN or passcode, Face ID / fingerprint (phones), passkey (browsers), auto-lock. */
 function AppLockDialog({ onClose }: { onClose: () => void }) {
   const settings = useFog((s) => s.settings)
   const [on, setOn] = useState<boolean | null>(null)
   const [hasPasskey, setHasPasskey] = useState(false)
+  const [hasBio, setHasBio] = useState(false)
+  /** Biometrics this phone has ('face', 'touch'...), or '' */
+  const [bioKind, setBioKind] = useState('')
+  /** PINs are offered only on phones, where they're bound to the device. */
+  const [canPin, setCanPin] = useState(false)
+  const [usePin, setUsePin] = useState(false)
   const [step, setStep] = useState<'main' | 'set' | 'autolock'>('main')
   const [a, setA] = useState('')
   const [b, setB] = useState('')
   const [busy, setBusy] = useState(false)
-  const refresh = () => Promise.all([db.lockEnabled(), db.passkeyEnabled()]).then(([l, p]) => (setOn(l), setHasPasskey(p)))
-  useEffect(() => void refresh(), [])
+  const refresh = () =>
+    Promise.all([db.lockEnabled(), db.passkeyEnabled(), db.biometricEnabled(), db.biometry()]).then(([l, p, bi, k]) => (setOn(l), setHasPasskey(p), setHasBio(bi), setBioKind(k)))
+  useEffect(() => {
+    void refresh()
+    void db.pinSupported().then((ok) => (setCanPin(ok), setUsePin(ok)))
+  }, [])
   const bits = db.passcodeBits(a)
-  const ok = a.length >= 8 && bits >= db.MIN_PASSCODE_BITS && a === b
+  const word = usePin ? 'PIN' : 'passcode'
+  const ok = (usePin ? db.pinOk(a) : a.length >= 8 && bits >= db.MIN_PASSCODE_BITS) && a === b
+  const field = 'mt-2 h-12 w-full rounded-xl border border-line bg-raised px-4 text-base text-ink outline-none focus:border-lamp'
+  const typed = (v: string) => (usePin ? v.replace(/\D/g, '') : v)
   if (on === null) return null
   if (step === 'autolock')
     return (
@@ -241,7 +308,7 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
   if (step === 'set' || !on)
     return (
       <Dialog
-        title={on ? 'Change passcode' : 'Turn on app lock'}
+        title={on ? `Change ${word}` : 'Turn on app lock'}
         onClose={onClose}
         actions={
           <>
@@ -252,9 +319,9 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
               disabled={!ok || busy}
               onClick={async () => {
                 setBusy(true)
-                if (on) await db.changePasscode(a)
-                else await db.enableLock(a)
-                fog.toast(on ? 'Passcode changed' : 'App lock is on')
+                if (on) await db.changePasscode(a, usePin)
+                else await db.enableLock(a, usePin)
+                fog.toast(on ? `${usePin ? 'PIN' : 'Passcode'} changed` : 'App lock is on')
                 setBusy(false)
                 setA('')
                 setB('')
@@ -267,9 +334,26 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
           </>
         }
       >
-        <p>Everything Fog stores on this device gets encrypted with your passcode. If you forget it, you'll need your recovery phrase.</p>
-        <input type="password" autoFocus autoComplete="new-password" value={a} onChange={(e) => setA(e.target.value)} placeholder="New passcode (8+ characters)" aria-label="New passcode" className="mt-4 h-12 w-full rounded-xl border border-line bg-raised px-4 text-base text-ink outline-none focus:border-lamp" />
-        {a && (
+        <p>Everything Fog stores on this device gets encrypted with your {word}. If you forget it, you'll need your recovery phrase.</p>
+        {canPin && (
+          <button className="mt-2 text-sm text-lamp underline" onClick={() => (setUsePin(!usePin), setA(''), setB(''))}>
+            {usePin ? 'Use a passcode with letters instead' : 'Use a number PIN instead'}
+          </button>
+        )}
+        <input
+          key={word}
+          type="password"
+          inputMode={usePin ? 'numeric' : undefined}
+          autoFocus
+          autoComplete="new-password"
+          value={a}
+          onChange={(e) => setA(typed(e.target.value))}
+          placeholder={usePin ? 'New PIN (6+ digits)' : 'New passcode (8+ characters)'}
+          aria-label={`New ${word}`}
+          className={`${field} mt-4`}
+        />
+        {a && usePin && !db.pinOk(a) && <p className="mt-1 text-sm text-danger">{a.length < 6 ? 'Use at least 6 digits.' : 'Too easy to guess. Avoid repeats and runs like 123456.'}</p>}
+        {a && !usePin && (
           <div className="mt-2" aria-live="polite">
             <div className="flex h-1.5 gap-1">
               {[0, 1, 2].map((i) => (
@@ -281,14 +365,31 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
             </p>
           </div>
         )}
-        <input type="password" autoComplete="new-password" value={b} onChange={(e) => setB(e.target.value)} placeholder="Repeat passcode" aria-label="Repeat passcode" className="mt-2 h-12 w-full rounded-xl border border-line bg-raised px-4 text-base text-ink outline-none focus:border-lamp" />
-        {b && a !== b && <p className="mt-1 text-sm text-danger">Passcodes don't match.</p>}
+        <input type="password" inputMode={usePin ? 'numeric' : undefined} autoComplete="new-password" value={b} onChange={(e) => setB(typed(e.target.value))} placeholder={`Repeat ${word}`} aria-label={`Repeat ${word}`} className={field} />
+        {b && a !== b && <p className="mt-1 text-sm text-danger">{usePin ? "PINs don't match." : "Passcodes don't match."}</p>}
       </Dialog>
     )
   return (
     <Dialog title="App lock" onClose={onClose} actions={<Button onClick={onClose}>Done</Button>}>
       <div className="-mx-3 mt-1 text-ink">
         <Row icon="timer" title="Auto-lock" sub={settings.autoLock ? `After ${settings.autoLock === 60 ? '1 hour' : `${settings.autoLock} minute${settings.autoLock > 1 ? 's' : ''}`} without activity` : 'Never'} onClick={() => setStep('autolock')} />
+        {bioKind && (
+          <Row
+            icon="shield"
+            title={hasBio ? `${BIO_NAME[bioKind]} unlock is on` : `Unlock with ${BIO_NAME[bioKind]}`}
+            sub={hasBio ? 'Tap to turn off' : bioKind === 'biometric' ? 'Fingerprint or face unlock on this phone' : 'Instead of typing your PIN or passcode'}
+            onClick={async () => {
+              try {
+                if (hasBio) await db.removeBiometric()
+                else await db.addBiometric()
+                fog.toast(hasBio ? `${BIO_NAME[bioKind]} unlock is off` : `${BIO_NAME[bioKind]} unlock is on`)
+                refresh()
+              } catch (e) {
+                if (e !== 'cancelled') fog.toast(`Couldn't turn on ${BIO_NAME[bioKind]} unlock`)
+              }
+            }}
+          />
+        )}
         {db.passkeySupported() && (
           <Row
             icon="key"
@@ -306,7 +407,7 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
             }}
           />
         )}
-        <Row icon="pencil" title="Change passcode" onClick={() => setStep('set')} />
+        <Row icon="pencil" title={canPin ? 'Change PIN or passcode' : 'Change passcode'} onClick={() => setStep('set')} />
         <Row icon="lockOn" title="Lock now" onClick={fog.lockNow} />
         <Row
           icon="close"
@@ -795,11 +896,11 @@ function Main() {
               <Button kind="ghost" onClick={() => (fog.updateSettings({ lockPrompted: true }), setProtect(null))}>
                 Not now
               </Button>
-              <Button onClick={() => (fog.updateSettings({ lockPrompted: true }), setProtect('set'))}>Set a passcode</Button>
+              <Button onClick={() => (fog.updateSettings({ lockPrompted: true }), setProtect('set'))}>Set up app lock</Button>
             </>
           }
         >
-          Your keys and messages are stored on this device. With a passcode{fog.isDesktop ? '' : ' (or Touch ID / Face ID)'}, they're encrypted so nobody with access to this device can read them.{' '}You can change this later in Settings.
+          Your keys and messages are stored on this device. With app lock, they're encrypted so nobody with access to this device can read them.{' '}You can change this later in Settings.
         </Dialog>
       )}
       {protect === 'set' && <AppLockDialog onClose={() => setProtect(null)} />}
@@ -1422,7 +1523,7 @@ function Settings({ onClose }: { onClose: () => void }) {
       <Section title="Privacy">
         <Row icon="check" title="Read receipts" sub="Let people see when you've read their messages" right={<Toggle label="Read receipts" on={settings.readReceipts} onChange={(v) => fog.updateSettings({ readReceipts: v })} />} />
         <Row icon="pencil" title="Typing indicators" sub="Show when you're typing" right={<Toggle label="Typing indicators" on={settings.typing} onChange={(v) => fog.updateSettings({ typing: v })} />} />
-        <Row icon="lockOn" title="App lock" sub={lockOn ? 'On: passcode required to open Fog' : 'Off'} onClick={() => setDialog('lock')} />
+        <Row icon="lockOn" title="App lock" sub={lockOn ? 'On: unlock required to open Fog' : 'Off'} onClick={() => setDialog('lock')} />
         <Row icon="block" title="Blocked accounts" sub={blocked.length ? `${blocked.length} blocked` : 'None'} onClick={() => setDialog('blocked')} />
         <Row
           icon="link"

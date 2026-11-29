@@ -2,7 +2,7 @@
 // Everything that touches crypto goes through `serial` so ratchet state is saved in order.
 import { useSyncExternalStore } from 'react'
 import init, { Account, link_agree, link_keypair, new_mnemonic, solve_pow, valid_mnemonic, verify as verifySig } from './core/fog_core.js'
-import { isUnlocked, kv, kvClear, lockEnabled, StorageError } from './db'
+import { isUnlocked, kv, kvClear, lockEnabled, lockPrivacy, StorageError } from './db'
 import { chime, dropLocal, MAX_FILE, SERVER, prepare, prepareSticker, upload, download, type Att, type Kind } from './media'
 
 import { hostedService, TERMS_VERSION } from './hostedTerms'
@@ -439,6 +439,7 @@ export async function boot() {
   await init()
   // App lock: wait for the passcode or passkey before reading anything.
   if (await lockEnabled()) {
+    lockPrivacy(true)
     set({ phase: 'unlock' })
     await waitFor(isUnlocked)
     set({ phase: 'loading' })
@@ -634,11 +635,14 @@ export const lockNow = () => location.reload()
 // Auto-lock after inactivity (only when the app lock is on).
 let lastActive = Date.now()
 for (const e of ['pointerdown', 'keydown', 'wheel', 'touchstart']) addEventListener(e, () => (lastActive = Date.now()), { passive: true })
-setInterval(async () => {
+const autoLock = async () => {
   const mins = state.settings.autoLock
   const inCall = !!document.querySelector('[role=dialog][aria-label^="Call with"]')
   if (acct && ['app', 'terms', 'delete'].includes(state.phase) && mins > 0 && !inCall && Date.now() - lastActive > mins * 60_000 && (await lockEnabled())) lockNow()
-}, 15_000)
+}
+setInterval(autoLock, 15_000)
+// Back from another app: check right away, not up to 15 s later with the chats on screen.
+document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && void autoLock())
 
 export const phrase = () => acct?.phrase ?? ''
 export const safetyNumber = (peer: string) => acct?.safety_number(peer) ?? ''

@@ -1,6 +1,6 @@
 // Fog's native apps (desktop, iOS, Android) are the web client in a native window. They load only
 // bundled files, and the page can call only the native commands below (show a notification, set the
-// unread count, get the phone's push token, open a web link in the browser...). No other Tauri APIs are
+// unread count, get the phone's push token, open a web link in the browser, app lock secrets...). No other Tauri APIs are
 // granted (no capabilities). On desktop, updates are handled here, outside the page: signed releases from GitHub,
 // verified against the public key in tauri.conf.json before anything installs. iPhones update
 // through TestFlight; the Android app offers new APKs itself (plugin/).
@@ -18,7 +18,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![notify, set_unread, push_token, open_url, call_active]);
+        .invoke_handler(tauri::generate_handler![notify, set_unread, push_token, open_url, call_active, lock_secret, lock_biometry, lock_forget, lock_privacy]);
     #[cfg(mobile)]
     let builder = builder
         .plugin(tauri_plugin_fog::init())
@@ -135,6 +135,47 @@ async fn call_active(app: AppHandle, on: bool, video: bool) {
     tauri_plugin_fog::call_active(&app, on, video).await;
     #[cfg(desktop)]
     let _ = (app, on, video);
+}
+
+/// App lock, phones: a secret only this phone's Keychain / Keystore can produce (`bio`: behind Face ID,
+/// Touch ID or a fingerprint). Binds the PIN to the device and wraps the data key for biometric unlock.
+/// Desktop: not available (the page falls back to a passcode alone, or a passkey in the browser).
+#[tauri::command]
+async fn lock_secret(app: AppHandle, bio: bool, create: bool) -> Result<String, String> {
+    #[cfg(mobile)]
+    return tauri_plugin_fog::lock_secret(&app, bio, create).await;
+    #[cfg(desktop)]
+    {
+        let _ = (app, bio, create);
+        Err("unsupported".into())
+    }
+}
+
+#[tauri::command]
+async fn lock_biometry(app: AppHandle) -> String {
+    #[cfg(mobile)]
+    return tauri_plugin_fog::lock_biometry(&app).await;
+    #[cfg(desktop)]
+    {
+        let _ = app;
+        String::new()
+    }
+}
+
+#[tauri::command]
+async fn lock_forget(app: AppHandle) {
+    #[cfg(mobile)]
+    tauri_plugin_fog::lock_forget(&app).await;
+    #[cfg(desktop)]
+    let _ = app;
+}
+
+#[tauri::command]
+async fn lock_privacy(app: AppHandle, on: bool) {
+    #[cfg(mobile)]
+    tauri_plugin_fog::lock_privacy(&app, on).await;
+    #[cfg(desktop)]
+    let _ = (app, on);
 }
 
 /// Phones: invite links (https://getfog.org/app/#add=<account id>) tapped in other apps open Fog

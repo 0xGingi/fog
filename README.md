@@ -127,7 +127,9 @@ bunx tauri ios build               # needs Xcode
 
 **Updates.** iPhones update through TestFlight, and the Google Play beta through Play. The Android APK checks the latest release at launch and offers to download and install a newer one; Android installs it only if it's signed with the same key as the installed app. The Play build (`FOG_PLAY=1`, the `.aab` in the release workflow's artifacts, uploaded to Play by hand) leaves that updater out, as Play requires.
 
-**Not there yet:** passkey unlock isn't available in the phone apps (passcode lock works). Muted chats still get the generic "New message" push, since the server can't know which chat a message belongs to.
+**App lock** on phones: a PIN (6+ digits) or passcode, tied to the phone's Keychain / Keystore so a copied database can't be guessed elsewhere, plus optional Face ID, Touch ID or fingerprint unlock.
+
+**Not there yet:** muted chats still get the generic "New message" push, since the server can't know which chat a message belongs to.
 
 **Release secrets.** The release workflow builds the phone apps when these repository secrets exist:
 

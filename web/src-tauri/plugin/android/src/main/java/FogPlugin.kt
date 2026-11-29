@@ -39,10 +39,23 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.app.ServiceCompat
 import org.json.JSONObject
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
 import java.net.URL
+import java.security.KeyStore
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
 import kotlin.concurrent.thread
 
 private const val RELEASES = "https://github.com/0xGingi/fog/releases/latest/download"
+private const val DEVICE_KEY = "fog-applock-device"
+private const val BIO_KEY = "fog-applock-bio"
 
 @TauriPlugin
 class FogPlugin(private val activity: Activity) : Plugin(activity) {
@@ -107,6 +120,95 @@ class FogPlugin(private val activity: Activity) : Plugin(activity) {
             Log.w("Fog", "call service: ${e.message}")
         }
         invoke.resolve()
+    }
+
+    /**
+     * App lock secrets: HMAC under a key in the Android Keystore (hardware-backed, never leaves it), so
+     * the page gets the same 32 bytes every time, but only on this phone. `bio: false`: the device key,
+     * no prompt; it binds the PIN to this phone, so a copied database can't be brute-forced elsewhere.
+     * `bio: true`: a key usable only right after a strong (Class 3) fingerprint or face check, and
+     * destroyed by Android when a new fingerprint or face is enrolled. `create` replaces it.
+     */
+    @Command
+    fun secret(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val bio = args.optBoolean("bio", false)
+        try {
+            if (!bio) return invoke.resolve(JSObject().apply { put("secret", hmac(lockKey(DEVICE_KEY, false, false)!!)) })
+            val key = lockKey(BIO_KEY, true, args.optBoolean("create", false)) ?: return invoke.reject("no key", "invalidated")
+            val mac = Mac.getInstance("HmacSHA256").apply { init(key) }
+            activity.runOnUiThread {
+                val prompt = BiometricPrompt(activity as FragmentActivity, ContextCompat.getMainExecutor(activity), object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        try {
+                            invoke.resolve(JSObject().apply { put("secret", hmac(result.cryptoObject!!.mac!!)) })
+                        } catch (e: Exception) {
+                            invoke.reject(e.message, "failed")
+                        }
+                    }
+                    override fun onAuthenticationError(code: Int, msg: CharSequence) {
+                        val cancelled = code == BiometricPrompt.ERROR_USER_CANCELED || code == BiometricPrompt.ERROR_NEGATIVE_BUTTON || code == BiometricPrompt.ERROR_CANCELED
+                        invoke.reject(msg.toString(), if (cancelled) "cancelled" else "failed")
+                    }
+                })
+                val info = BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Unlock Fog")
+                    .setNegativeButtonText("Cancel")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    .build()
+                prompt.authenticate(info, BiometricPrompt.CryptoObject(mac))
+            }
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            forgetKey(BIO_KEY)
+            invoke.reject("biometrics changed", "invalidated")
+        } catch (e: Exception) {
+            invoke.reject(e.message, "failed")
+        }
+    }
+
+    /** "biometric" when a strong fingerprint or face unlock is set up, else "". */
+    @Command
+    fun biometry(invoke: Invoke) {
+        val ok = BiometricManager.from(activity).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
+        invoke.resolve(JSObject().apply { put("kind", if (ok) "biometric" else "") })
+    }
+
+    @Command
+    fun forget(invoke: Invoke) {
+        forgetKey(BIO_KEY)
+        invoke.resolve()
+    }
+
+    /** App lock on: keep Fog's chats out of the recent apps thumbnail (Android 13+; screenshots still work). */
+    @Command
+    fun privacy(invoke: Invoke) {
+        val on = invoke.getArgs().optBoolean("on", false)
+        activity.runOnUiThread { if (Build.VERSION.SDK_INT >= 33) activity.setRecentsScreenshotEnabled(!on) }
+        invoke.resolve()
+    }
+
+    private fun keystore() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    private fun forgetKey(alias: String) = runCatching { keystore().deleteEntry(alias) }
+    private fun hmac(mac: Mac) = Base64.encodeToString(mac.doFinal("fog/applock".toByteArray()), Base64.NO_WRAP)
+    private fun hmac(key: SecretKey) = hmac(Mac.getInstance("HmacSHA256").apply { init(key) })
+
+    /** The key under `alias`, made if missing (or replaced, with `fresh`). A missing biometric key that isn't being made: null. */
+    private fun lockKey(alias: String, bio: Boolean, fresh: Boolean): SecretKey? {
+        val ks = keystore()
+        if (fresh) ks.deleteEntry(alias)
+        (ks.getKey(alias, null) as SecretKey?)?.let { return it }
+        if (bio && !fresh) return null
+        val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+        if (bio) {
+            spec.setUserAuthenticationRequired(true).setInvalidatedByBiometricEnrollment(true)
+            if (Build.VERSION.SDK_INT >= 30) spec.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+            else {
+                @Suppress("DEPRECATION")
+                spec.setUserAuthenticationValidityDurationSeconds(-1)
+            }
+        }
+        // ponytail: TEE-backed; StrongBox (setIsStrongBoxBacked) with a fallback if hardware attacks matter.
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore").apply { init(spec.build()) }.generateKey()
     }
 
     /**
