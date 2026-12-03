@@ -23,6 +23,9 @@ const MAIN_INFO: &[u8] = b"fog/main-device/v1";
 /// Chat backups: an AES-256 key from the phrase, so a backup opens with the phrase alone (on a new
 /// phone after losing the old one) and with nothing else. The server only ever holds ciphertext.
 const BACKUP_INFO: &[u8] = b"fog/backup/v1";
+/// Sealed sender: a second lock on sealed messages to us, under a key only our contacts hold. It comes
+/// from the phrase so a restored account still opens what contacts send; linked devices are handed it.
+const WRAP_INFO: &[u8] = b"fog/seal-wrap/v1";
 /// Saved-state format marker. State saved before multi-device has no prefix (and is device 1).
 const STATE_V2: &[u8] = b"\xF0FG2";
 
@@ -84,6 +87,35 @@ pub fn link_agree(private: &[u8], their_public: &[u8]) -> R<Vec<u8>> {
     let private = PrivateKey::deserialize(private).map_err(err)?;
     let public = PublicKey::from_djb_public_key_bytes(their_public).map_err(err)?;
     Ok(private.calculate_agreement(&public).map_err(err)?.into())
+}
+
+/// A Kyber-1024 public key or ciphertext as libsignal serializes it: a type byte, then 1568 bytes.
+pub const LINK_KEM_LEN: usize = 1569;
+
+/// Linking: a throwaway Kyber-1024 key pair for the new device, as 1569-byte public ++ secret.
+/// X25519 alone would let whoever kept the transfer open it once they have a quantum computer.
+#[wasm_bindgen]
+pub fn link_kem_keypair() -> Vec<u8> {
+    let kp = kem::KeyPair::generate(kem::KeyType::Kyber1024, &mut rand::rng());
+    let mut out = kp.public_key.serialize().to_vec();
+    out.extend_from_slice(&kp.secret_key.serialize());
+    out
+}
+
+/// Linking, main device: encapsulate to the new device's Kyber public key.
+/// Returns the 32-byte shared secret ++ the 1569-byte ciphertext to send.
+#[wasm_bindgen]
+pub fn link_kem_encap(their_public: &[u8]) -> R<Vec<u8>> {
+    let (secret, ct) = kem::PublicKey::deserialize(their_public).map_err(err)?.encapsulate(&mut rand::rng()).map_err(err)?;
+    let mut out = secret.to_vec();
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Linking, new device: the 32-byte shared secret from the main device's ciphertext.
+#[wasm_bindgen]
+pub fn link_kem_decap(secret: &[u8], ct: &[u8]) -> R<Vec<u8>> {
+    Ok(kem::SecretKey::deserialize(secret).map_err(err)?.decapsulate(&ct.into()).map_err(err)?.into())
 }
 
 /// Our stores are in memory, so libsignal's async calls resolve on first poll.
@@ -361,6 +393,14 @@ impl Account {
             return Err(err("only the main device has this key"));
         }
         Ok(phrase_seed(&self.st.phrase, BACKUP_INFO)?.1.to_vec())
+    }
+
+    /// The 32-byte key contacts wrap sealed messages to us with (main device only; it passes it on).
+    pub fn wrap_key(&self) -> R<Vec<u8>> {
+        if !self.is_main() {
+            return Err(err("only the main device has this key"));
+        }
+        Ok(phrase_seed(&self.st.phrase, WRAP_INFO)?.1.to_vec())
     }
 
     /// Public half of the main-device key (base64url, same format as an account id).
@@ -895,6 +935,11 @@ mod tests {
         assert_ne!(a.backup_key().unwrap(), phrase_seed(&phrase, ID_INFO).unwrap().1.to_vec(), "not the identity key");
         let linked = Account::create_linked(&a.link_identity().unwrap(), 2, 0.0).unwrap();
         assert!(linked.backup_key().is_err(), "linked devices never get it");
+        // The sealed-sender wrap key: also from the phrase alone, and a key of its own.
+        assert_eq!(a.wrap_key().unwrap(), b.wrap_key().unwrap());
+        assert_eq!(a.wrap_key().unwrap().len(), 32);
+        assert_ne!(a.wrap_key().unwrap(), a.backup_key().unwrap());
+        assert!(linked.wrap_key().is_err(), "linked devices are handed it, they can't derive it");
     }
 
     #[test]
@@ -907,6 +952,13 @@ mod tests {
         assert_eq!(main_side.len(), 32);
         let other = link_keypair();
         assert_eq!(link_agree(&other[..32], &lk[32..]).unwrap(), link_agree(&lk[..32], &other[32..]).unwrap());
+        // The post-quantum half: only the new device's Kyber secret opens what the main device sends.
+        let kem = link_kem_keypair();
+        let sent = link_kem_encap(&kem[..LINK_KEM_LEN]).unwrap();
+        assert_eq!(sent.len(), 32 + LINK_KEM_LEN);
+        assert_eq!(link_kem_decap(&kem[LINK_KEM_LEN..], &sent[32..]).unwrap(), &sent[..32]);
+        assert_ne!(link_kem_decap(&link_kem_keypair()[LINK_KEM_LEN..], &sent[32..]).unwrap(), &sent[..32]);
+        assert!(link_kem_encap(&kem[..100]).is_err() && link_kem_decap(&kem[LINK_KEM_LEN..], &sent[..100]).is_err());
 
         let mut laptop = Account::create_linked(&alice.link_identity().unwrap(), 2, T).unwrap();
         assert_eq!(laptop.id(), alice.id());

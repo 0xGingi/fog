@@ -1,7 +1,7 @@
 // Client engine: keys, server connection, Signal sessions, chats, groups.
 // Everything that touches crypto goes through `serial` so ratchet state is saved in order.
 import { useSyncExternalStore } from 'react'
-import init, { Account, link_agree, link_keypair, new_mnemonic, solve_pow, valid_mnemonic, verify as verifySig } from './core/fog_core.js'
+import init, { Account, link_agree, link_kem_decap, link_kem_encap, link_kem_keypair, link_keypair, new_mnemonic, solve_pow, valid_mnemonic, verify as verifySig } from './core/fog_core.js'
 import { isUnlocked, kv, kvClear, lockEnabled, lockPrivacy, StorageError } from './db'
 import { chime, dropLocal, MAX_FILE, SERVER, prepare, prepareSticker, upload, download, type Att, type Kind } from './media'
 
@@ -111,7 +111,7 @@ export type Chat = {
   /** From someone we haven't accepted yet: no receipts, no ringing, no notifications. */
   request?: boolean
 }
-export type Person = { username?: string | null; name?: string; avatar?: string; sent?: number; /** Their sealed-sender access key. */ ak?: string; /** Safety number confirmed in person. */ verified?: boolean; /** A bot, and what it offers. */ bot?: BotInfo; /** Their devices the server says were unlinked (ids aren't reused): sealed messages from one are refused. */ gone?: number[] }
+export type Person = { username?: string | null; name?: string; avatar?: string; sent?: number; /** Their sealed-sender access key. */ ak?: string; /** Their sealed-sender wrap key (never sent to the server), and which of their devices open wrapped messages. */ wk?: string; wd?: number[]; /** Safety number confirmed in person. */ verified?: boolean; /** A bot, and what it offers. */ bot?: BotInfo; /** Their devices the server says were unlinked (ids aren't reused): sealed messages from one are refused. */ gone?: number[] }
 export type Profile = { name: string; avatar?: string; v: number; bot?: BotInfo }
 export type Settings = { readReceipts: boolean; typing: boolean; sounds: boolean; theme: 'system' | 'light' | 'dark'; textSize: number; linkPreviews: boolean; relayCalls: boolean; autoLock: number; lockPrompted?: boolean; /** Encrypted chat backup to the server (main device; on unless turned off). */ backup?: boolean; /** Desktop app: native notifications. */ notifications?: boolean; /** Show the sender and text in notifications (off: just "New message"). */ previews?: boolean; /** Desktop layout: chat list width, or folded to an avatar rail. */ sidebar?: number; sidebarCollapsed?: boolean }
 export type State = {
@@ -154,7 +154,7 @@ type Payload = (
   /** 'screen': the sender started (`on`) or stopped sharing their screen, so the other side shows it whole.
    *  Group calls: 'ring', 'hello' (joined) and 'leave' go to the whole group; offers and answers go
    *  device to device with `gc`, the group the call is in. */
-  | { t: 'call'; id: string; k: 'offer' | 'answer' | 'end' | 'decline' | 'busy' | 'elsewhere' | 'screen' | 'ring' | 'hello' | 'leave'; sdp?: string; video?: boolean; to?: number; on?: boolean; gc?: string }
+  | { t: 'call'; id: string; k: 'offer' | 'answer' | 'end' | 'decline' | 'busy' | 'elsewhere' | 'screen' | 'ring' | 'hello' | 'leave'; sdp?: string; video?: boolean; to?: number; on?: boolean; gc?: string; /** Offers and answers: the sender's key for sealing call media (callseal.ts). */ ek?: string }
   | { t: 'receipt'; ids: string[]; s: 'delivered' | 'read' }
   | { t: 'typing' }
   | { t: 'reset' }
@@ -171,7 +171,7 @@ type Payload = (
   | { t: 'auto'; q: string; cmd: string; opt: string; val: string; /** everything typed after the command */ args?: string }
   | { t: 'autoans'; q: string; o: { l: string; v: string }[] }
   | { t: 'delete'; id: string }
-  | { t: 'profile'; name: string; avatar?: string; ak?: string; bot?: BotInfo }
+  | { t: 'profile'; name: string; avatar?: string; ak?: string; /** Our sealed-sender wrap key. */ wk?: string; bot?: BotInfo }
   /** "Your access key stopped working, please re-share it." */
   | { t: 'akreq' }
   | { t: 'group'; name: string; avatar?: string; members: string[]; owner: string; v: number; sig: string }
@@ -183,7 +183,7 @@ type Payload = (
   | { t: 'sent'; chat: string; p: Payload }
   /** We read a chat up to `at` on another device. */
   | { t: 'read'; chat: string; at: number }
-  | { t: 'acct'; profile?: Profile; blocked?: string[]; ak?: string; /** When that key was made (older apps leave it out). */ akAt?: number }
+  | { t: 'acct'; profile?: Profile; blocked?: string[]; ak?: string; /** When that key was made (older apps leave it out). */ akAt?: number; /** The account's sealed-sender wrap key, for linked devices from before it existed. */ wk?: string }
   | { t: 'chatmeta'; chat: string; pinned?: boolean; muted?: number; archived?: boolean; accepted?: boolean; deleted?: boolean }
 ) & { g?: string; /** Sender's view of the group: version + fingerprint. */ gv?: number; gh?: string }
 
@@ -410,7 +410,7 @@ mq.addEventListener('change', applyTheme)
 applyTheme()
 
 // ---------- boot ----------
-type Meta = { username: string | null; skipped?: boolean; settings?: Partial<Settings>; profile?: Profile; blocked?: string[]; ak?: string; akAt?: number; trust?: string }
+type Meta = { username: string | null; skipped?: boolean; settings?: Partial<Settings>; profile?: Profile; blocked?: string[]; ak?: string; akAt?: number; trust?: string; wk?: string; /** The wrap key has gone out to our contacts and other devices. */ wkOut?: boolean }
 
 let acceptedThisBoot = false
 export async function acceptTerms() {
@@ -453,6 +453,9 @@ export async function boot() {
     skipped = !!meta?.skipped
     myAk = meta?.ak ?? b64(crypto.getRandomValues(new Uint8Array(16)))
     akAt = meta?.akAt ?? 0
+    const savedWk = meta?.wk
+    myWk = acct.is_main ? b64(acct.wrap_key()) : isWk(savedWk) ? savedWk : ''
+    wkOut = !!meta?.wkOut
     pinnedTrust = meta?.trust ?? null
     set({ me: { id: acct.id, username: meta?.username ?? null, device: acct.device, main: acct.is_main }, profile: meta?.profile ?? state.profile })
   }
@@ -482,6 +485,9 @@ const loaded = new Promise<void>((r) => (markLoaded = r))
 export async function createAccount(phrase: string): Promise<void> {
   acct = Account.create(phrase, Date.now())
   myAk = b64(crypto.getRandomValues(new Uint8Array(16)))
+  myWk = b64(acct.wrap_key())
+  // A new account has nobody to tell yet; a restored one tells its contacts as it writes to them.
+  wkOut = true
   pinnedTrust = null
   await saveAccount()
   await kv('uploaded', null)
@@ -513,8 +519,37 @@ let myAk = ''
 /** When myAk was made, so a device that was offline can't bring back a key a block replaced. */
 let akAt = 0
 let pinnedTrust: string | null = null
+// Sealed sender, second lock. libsignal seals the sender's name to our identity key with X25519
+// alone, so whoever kept sealed messages (the server) could read who sent them once a quantum
+// computer exists. Contacts therefore wrap each sealed message once more, in AES-256-GCM under our
+// wrap key: 32 bytes from the recovery phrase that the server never sees, shared with contacts inside
+// Signal messages (next to the access key) and handed to our linked devices. Every contact holds it,
+// so it hides senders from the server, not from a contact who also had the server's records.
+// A device says it can open wrapped messages by putting `w: 1` in what it sends; a sender wraps only
+// for devices that said so in their latest message, so older apps keep getting what they can read.
+let myWk = ''
+let wkOut = false
+const isWk = (k: unknown): k is string => typeof k === 'string' && /^[A-Za-z0-9+/]{43}=$/.test(k)
+/** First byte of a wrapped sealed message (libsignal's own start 0x1_ or 0x2_), then iv + ciphertext. */
+const WRAPPED = 0xf1
+const wrapKey = (wk: string, use: 'encrypt' | 'decrypt') => crypto.subtle.importKey('raw', bytes(unb64(wk)), 'AES-GCM', false, [use])
+async function sealWrap(wk: string, sealed: Uint8Array) {
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  return new Uint8Array([WRAPPED, ...iv, ...new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await wrapKey(wk, 'encrypt'), bytes(sealed)))])
+}
+async function sealUnwrap(raw: Uint8Array) {
+  if (!myWk) throw new Error('no wrap key')
+  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(raw.subarray(1, 13)) }, await wrapKey(myWk, 'decrypt'), bytes(raw.subarray(13))))
+}
+/** A payload as it goes into a Signal message: padded JSON, saying whether this device opens wrapped sealed messages. */
+const onWire = (p: object) => pad(te.encode(JSON.stringify(myWk ? { ...p, w: 1 } : p)))
+/** Remember whether this device of `from` opens wrapped sealed messages, going by its latest message. */
+function noteWrap(from: string, dev: number, on: boolean) {
+  const wd = state.people[from]?.wd ?? []
+  if (from !== acct?.id && wd.includes(dev) !== on) setPerson(from, { wd: on ? [...wd, dev] : wd.filter((d) => d !== dev) })
+}
 function saveMeta() {
-  return kv<Meta>('meta', { username: state.me?.username ?? null, skipped, settings: state.settings, profile: state.profile, blocked: state.blocked, ak: myAk, akAt, trust: pinnedTrust ?? undefined })
+  return kv<Meta>('meta', { username: state.me?.username ?? null, skipped, settings: state.settings, profile: state.profile, blocked: state.blocked, ak: myAk, akAt, trust: pinnedTrust ?? undefined, wk: myWk || undefined, wkOut })
 }
 
 export function skipUsername() {
@@ -537,7 +572,7 @@ export function updateSettings(patch: Partial<Settings>) {
 export function setProfile(patch: Partial<Omit<Profile, 'v'>>) {
   set({ profile: { ...state.profile, ...patch, v: Date.now() } })
   saveMeta()
-  mirror({ t: 'acct', profile: state.profile, ak: myAk, akAt })
+  mirror({ t: 'acct', profile: state.profile, ak: myAk, akAt, wk: myWk || undefined })
   const ids = new Set<string>()
   for (const c of Object.values(state.chats)) if (c.messages.some((m) => m.mine) && !c.group?.left) others(c).forEach((m) => ids.add(m))
   ids.forEach((id) => shareProfile(id).catch(() => {}))
@@ -829,6 +864,11 @@ async function onPush(m: any) {
       // Only the main device does on every connect: a linked one that was offline may still hold the
       // key from before a block replaced it, and would hand it back to the blocked person.
       if (acct!.is_main || newAk) await rpc({ t: 'access', key: myAk }).catch(() => {})
+      // First run with a wrap key: tell our other devices and (with our profile) everyone we write to.
+      if (acct!.is_main && !wkOut) {
+        wkOut = true
+        setProfile({})
+      }
       registerPush()
       // A restore that didn't finish (or failed) goes first: a backup made before it would replace the old one.
       if (acct!.is_main) void (async () => ((await kv('restore')) ? (await tryRestore()) && backupSoon() : backupSoon()))()
@@ -930,16 +970,24 @@ function topUp(count: number, kyber: number) {
 // The new device shows a QR code: a link channel on the server plus a one-time public key. The main
 // device scans it, gets the server's approval for a new device slot, uploads your chat history as an
 // encrypted blob, and sends the identity key, that approval and the blob's key to the new device,
-// encrypted to its one-time key (X25519 + HKDF + AES-GCM). The server relays ciphertext only.
+// encrypted to its one-time keys: X25519 and Kyber-1024 together (then HKDF + AES-GCM), so a recording
+// of the transfer stays shut even to someone who later breaks X25519 with a quantum computer. The
+// Kyber public key is too big for a QR code: the new device leaves it on its link channel and the code
+// carries its hash, so the server can't swap it. The server relays ciphertext only.
 const wsBase = () => `${SERVER.protocol === 'https:' ? 'wss' : 'ws'}://${SERVER.host}`
 const b64url = (u: Uint8Array) => b64(u).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 const unb64url = (s: string) => unb64(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4))
 type Bytes = Uint8Array<ArrayBuffer>
 const bytes = (u: Uint8Array) => new Uint8Array(u) as Bytes
+/** A Kyber-1024 public key or ciphertext, as the core serializes it. */
+const KEM = 1569
+const sha256b = async (u: Uint8Array) => new Uint8Array(await crypto.subtle.digest('SHA-256', bytes(u)))
 async function linkKey(secret: Uint8Array) {
   const base = await crypto.subtle.importKey('raw', bytes(secret), 'HKDF', false, ['deriveKey'])
-  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: te.encode('fog/link/v1') }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: te.encode('fog/link/v3') }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
 }
+/** Both shared secrets (either one alone opens nothing), tied to the keys this exchange used. */
+const linkSecret = (x: Uint8Array, kem: Uint8Array, eph: Uint8Array, pub: Uint8Array) => new Uint8Array([...x, ...kem, ...eph, ...pub])
 /** Six digits both screens show, from the link's shared secret: they only match if nobody else got in between. */
 async function linkCode(secret: Uint8Array) {
   const h = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes(new Uint8Array([...te.encode('fog/link/code'), ...secret]))))
@@ -953,28 +1001,35 @@ async function linkSealWith(key: CryptoKey, data: Uint8Array) {
   return new Uint8Array([...iv, ...ct])
 }
 const linkOpenWith = async (key: CryptoKey, raw: Uint8Array) => new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(raw.subarray(0, 12)) }, key, bytes(raw.subarray(12))))
-async function linkSeal(theirPub: Uint8Array, data: Uint8Array) {
+/** Main device. Wire format: ephemeral X25519 public key, Kyber ciphertext, then iv + AES-GCM ciphertext. */
+async function linkSeal(theirPub: Uint8Array, theirKem: Uint8Array, data: Uint8Array) {
   const eph = link_keypair()
-  const secret = link_agree(eph.subarray(0, 32), theirPub)
+  const kem = link_kem_encap(theirKem)
+  const secret = linkSecret(link_agree(eph.subarray(0, 32), theirPub), kem.subarray(0, 32), eph.subarray(32), theirPub)
   const key = await linkKey(secret)
-  return { body: new Uint8Array([...eph.subarray(32), ...(await linkSealWith(key, data))]), code: await linkCode(secret), key }
+  return { body: new Uint8Array([...eph.subarray(32), ...kem.subarray(32), ...(await linkSealWith(key, data))]), code: await linkCode(secret), key }
 }
-async function linkOpen(priv: Uint8Array, raw: Uint8Array) {
-  const secret = link_agree(priv, raw.subarray(0, 32))
+/** New device: `kp` is its X25519 pair (private ++ public), `kemSecret` its Kyber secret key. */
+async function linkOpen(kp: Uint8Array, kemSecret: Uint8Array, raw: Uint8Array) {
+  // An older main device sends no Kyber ciphertext: X25519 alone isn't accepted any more.
+  if (raw.length < 32 + KEM + 28) throw new Error('old_main')
+  const eph = raw.subarray(0, 32)
+  const secret = linkSecret(link_agree(kp.subarray(0, 32), eph), link_kem_decap(kemSecret, raw.subarray(32, 32 + KEM)), eph, kp.subarray(32))
   const key = await linkKey(secret)
-  return { data: await linkOpenWith(key, raw.subarray(32)), code: await linkCode(secret), key }
+  return { data: await linkOpenWith(key, raw.subarray(32 + KEM)), code: await linkCode(secret), key }
 }
 /**
- * What the new device shows (as a QR code and as text to paste). Since v2 it carries a second
- * channel: the main device first sends only a hello on the first one, both screens show the code,
- * and the account goes to the second one only after you confirm the code on the main device.
+ * What the new device shows (as a QR code and as text to paste): two link channels, its X25519
+ * public key and the hash of its Kyber public key. The main device first sends only a hello on the
+ * first channel, both screens show the code, and the account goes to the second one only after you
+ * confirm the code on the main device. (`second` and `kem` are missing in codes from older apps.)
  */
 export function parseLinkCode(code: string) {
-  const m = /fog-link:([0-9a-f]{32}):([A-Za-z0-9_-]{43})(?::([0-9a-f]{32}))?/.exec(code.trim())
-  return m ? { channel: m[1], pub: unb64url(m[2]), second: m[3] } : null
+  const m = /fog-link:([0-9a-f]{32}):([A-Za-z0-9_-]{43})(?::([0-9a-f]{32}))?(?::([A-Za-z0-9_-]{43}))?/.exec(code.trim())
+  return m ? { channel: m[1], pub: unb64url(m[2]), second: m[3], kem: m[4] } : null
 }
 
-type LinkPayload = { v: 1; identity: string; device: number; token: string; ak: string; username: string | null; skipped: boolean; profile: Profile; archive?: ArchiveRef }
+type LinkPayload = { v: 1; identity: string; device: number; token: string; ak: string; wk?: string; username: string | null; skipped: boolean; profile: Profile; archive?: ArchiveRef }
 type ArchiveRef = { id: string; key: string; gz: boolean }
 type Archive = { v: 1; chats: Record<string, Chat>; people: Record<string, Person>; stickers: Att[]; gifs?: Att[]; blocked: string[]; profile?: Profile }
 
@@ -1139,23 +1194,21 @@ async function mergeArchive(a: Archive) {
  */
 export async function linkThisDevice(onCode: (code: string) => void, onStep: (s: 'approve' | 'linking' | 'history') => void, signal: AbortSignal, confirm: (code: string) => Promise<boolean>) {
   const kp = link_keypair()
-  const a = linkChannel(signal)
+  const kem = link_kem_keypair()
+  const a = linkChannel(signal, kem.subarray(0, KEM))
   const b = linkChannel(signal)
   let data: Uint8Array
   try {
-    const [ca, cb] = await Promise.all([a.id, b.id])
-    onCode(`fog-link:${ca}:${b64url(kp.subarray(32))}:${cb}`)
-    const opened = await linkOpen(kp.subarray(0, 32), unb64(await a.body))
+    // A server from before Kyber linking never confirms the key.
+    const [ca, cb] = await Promise.race([Promise.all([a.id, b.id, a.kem]), new Promise<never>((_, rej) => setTimeout(() => rej(new Error('old_server')), 15_000))])
+    onCode(`fog-link:${ca}:${b64url(kp.subarray(32))}:${cb}:${b64url(await sha256b(kem.subarray(0, KEM)))}`)
+    const opened = await linkOpen(kp, kem.subarray(KEM), unb64(await a.body))
     a.close()
     // Someone who saw this screen's code could link it to *their* account; the matching code proves it's yours.
     if (!(await confirm(opened.code))) throw new Error('cancelled')
-    // A current main device sends just a hello first, and the account only once you've confirmed the
-    // code there too. An older one (v1) already sent everything.
-    const hello = JSON.parse(td.decode(opened.data))
-    if (hello.v === 2) {
-      onStep('approve')
-      data = await linkOpenWith(opened.key, unb64(await b.body))
-    } else data = opened.data
+    // The main device sent just a hello; the account comes only once you've confirmed the code there too.
+    onStep('approve')
+    data = await linkOpenWith(opened.key, unb64(await b.body))
   } finally {
     a.close()
     b.close()
@@ -1165,6 +1218,7 @@ export async function linkThisDevice(onCode: (code: string) => void, onStep: (s:
   acct = Account.create_linked(unb64(p.identity), p.device, Date.now())
   linkToken = p.token
   myAk = p.ak
+  myWk = isWk(p.wk) ? p.wk : ''
   pinnedTrust = null
   skipped = p.skipped
   await saveAccount()
@@ -1185,10 +1239,14 @@ export async function linkThisDevice(onCode: (code: string) => void, onStep: (s:
   set({ phase: 'app' })
 }
 
-/** One /link socket on the new device: its channel id, then the one transfer the main device sends to it. */
-function linkChannel(signal: AbortSignal) {
+/**
+ * One /link socket on the new device: its channel id, then the one transfer the main device sends
+ * to it. With `kemPub`, our Kyber public key is left on the channel for the main device (`kem`
+ * resolves once the server has it; a server too old to take it never answers, and the code expires).
+ */
+function linkChannel(signal: AbortSignal, kemPub?: Uint8Array) {
   const sock = new WebSocket(`${wsBase()}/link`)
-  const next = (t: 'channel' | 'provision') =>
+  const next = (t: 'channel' | 'kem' | 'provision') =>
     new Promise<string>((res, rej) => {
       sock.addEventListener('message', (e) => {
         const m = JSON.parse(e.data)
@@ -1197,12 +1255,15 @@ function linkChannel(signal: AbortSignal) {
       sock.addEventListener('close', () => rej(new Error(signal.aborted ? 'cancelled' : 'expired')))
     })
   const id = next('channel')
+  const kem = next('kem')
   const body = next('provision')
-  // Either may go unawaited if the other socket fails first.
+  if (kemPub) id.then(() => sock.send(JSON.stringify({ t: 'kem', key: b64(kemPub) })), () => {})
+  // Any may go unawaited if the other socket fails first.
   id.catch(() => {})
+  kem.catch(() => {})
   body.catch(() => {})
   signal.addEventListener('abort', () => sock.close())
-  return { id, body, close: () => sock.close() }
+  return { id, kem, body, close: () => sock.close() }
 }
 
 /**
@@ -1213,16 +1274,20 @@ function linkChannel(signal: AbortSignal) {
 export async function linkDevice(code: string, onStep: (s: 'sending' | 'waiting') => void, confirm: (check: string) => Promise<boolean>) {
   const c = parseLinkCode(code)
   if (!c) throw new Error('bad_code')
-  // Codes from older apps have one channel, so the account would have to go before the check.
-  if (!c.second) throw new Error('old_code')
-  const hello = await linkSeal(c.pub, te.encode(JSON.stringify({ v: 2 })))
+  // Codes from older apps have one channel (the account would have to go before the check) or no
+  // Kyber key (the transfer would be protected by X25519 alone).
+  if (!c.second || !c.kem) throw new Error('old_code')
+  const theirKem = unb64((await rpc({ t: 'link_kem', channel: c.channel }).catch((e) => Promise.reject(new Error(String(e.message).startsWith('bad request') ? 'old_server' : e.message)))).key)
+  // The server relayed this key; the hash came from the new device's own screen.
+  if (b64url(await sha256b(theirKem)) !== c.kem) throw new Error('bad_kem')
+  const hello = await linkSeal(c.pub, theirKem, te.encode(JSON.stringify({ v: 3 })))
   await rpc({ t: 'provision', channel: c.channel, body: b64(hello.body) })
   if (!(await confirm(hello.code))) throw new Error('cancelled')
   const { device, token } = await rpc({ t: 'link_begin' })
   onStep('sending')
   // ponytail: messages that arrive between this snapshot and the new device going live only reach this one.
   const archive = await makeArchive().catch(() => undefined)
-  const payload: LinkPayload = { v: 1, identity: b64(acct!.link_identity()), device, token, ak: myAk, username: state.me!.username, skipped, profile: state.profile, archive }
+  const payload: LinkPayload = { v: 1, identity: b64(acct!.link_identity()), device, token, ak: myAk, wk: myWk || undefined, username: state.me!.username, skipped, profile: state.profile, archive }
   await rpc({ t: 'provision', channel: c.second, body: b64(await linkSealWith(hello.key, te.encode(JSON.stringify(payload)))) })
   onStep('waiting')
   await Promise.race([waitFor(() => state.devices.some((d) => d.id === device && d.ready)), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 120_000))])
@@ -1281,7 +1346,7 @@ async function ensureSessions(peer: string, devices?: number[], ak?: string) {
 async function fixDevices(peer: string, m: { missing?: number[]; extra?: number[] }, ak?: string) {
   for (const d of m.extra ?? []) acct!.drop_session(peer, d)
   // Remembered, so the unlinked device can't carry on writing to us with its last sender certificate.
-  if (m.extra?.length) setPerson(peer, { gone: [...new Set([...(state.people[peer]?.gone ?? []), ...m.extra])].slice(-50) })
+  if (m.extra?.length) setPerson(peer, { gone: [...new Set([...(state.people[peer]?.gone ?? []), ...m.extra])].slice(-50), wd: state.people[peer]?.wd?.filter((d) => !m.extra!.includes(d)) })
   await ensureSessions(peer, m.missing ?? [], ak)
 }
 
@@ -1295,7 +1360,7 @@ function deliver(peer: string, p: Payload, opts: { openOk?: boolean } = {}) {
     const self = peer === acct!.id
     // fog-bot's allowlist: nothing at all (messages, profile, receipts) goes to anyone not on it.
     if (!self && bot?.reach && !bot.reach(peer)) throw new Error('not_allowed')
-    const bytes = pad(te.encode(JSON.stringify(p)))
+    const bytes = onWire(p)
     // Worth waking their phone for: messages and incoming calls, not receipts, typing or our own syncs.
     // (The server learns this one bit per message; Signal sends the same.)
     // Incoming calls ring (a 1:1 offer, or a group call starting); offers inside a group call don't.
@@ -1311,8 +1376,11 @@ function deliver(peer: string, p: Payload, opts: { openOk?: boolean } = {}) {
       if (!devices.length) return
       if (ak) {
         const c = await senderCert()
-        const msgs = devices.map((d) => ({ device: d, body: b64(acct!.seal(peer, d, bytes, c, Date.now())) }))
+        const sealed = devices.map((d) => ({ device: d, body: acct!.seal(peer, d, bytes, c, Date.now()) }))
         await saveAccount()
+        // The second lock, for each of their devices that opens it (see myWk).
+        const { wk, wd } = state.people[peer] ?? {}
+        const msgs = await Promise.all(sealed.map(async ({ device, body }) => ({ device, body: b64(wk && wd?.includes(device) ? await sealWrap(wk, body) : body) })))
         const r = await fetch(`${SERVER.origin}/sealed`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ to: peer, msgs, access: ak, urgent, call }) })
         if (r.ok) return
         if (r.status === 409) {
@@ -1340,7 +1408,7 @@ function deliver(peer: string, p: Payload, opts: { openOk?: boolean } = {}) {
         continue
       }
       if (akRequest) {
-        const req = pad(te.encode(JSON.stringify({ t: 'akreq' })))
+        const req = onWire({ t: 'akreq' })
         const again = targets().map((d) => ({ device: d, body: b64(acct!.encrypt(peer, d, req, Date.now())) }))
         await saveAccount()
         await rpc({ t: 'send', to: peer, msgs: again }).catch(() => {})
@@ -1430,7 +1498,7 @@ async function shareProfile(peer: string, openOk = false) {
   if (isBlocked(peer)) return
   const p = state.profile
   if (state.people[peer]?.sent === p.v) return
-  await deliver(peer, { t: 'profile', name: p.name, avatar: p.avatar, ak: myAk, bot: p.bot }, { openOk })
+  await deliver(peer, { t: 'profile', name: p.name, avatar: p.avatar, ak: myAk, wk: myWk || undefined, bot: p.bot }, { openOk })
   setPerson(peer, { sent: p.v })
 }
 
@@ -1816,7 +1884,7 @@ export function block(id: string) {
   if (!isBlocked(id)) set({ blocked: [...state.blocked, id] })
   rotateAccessKey()
   saveMeta()
-  mirror({ t: 'acct', blocked: state.blocked, ak: myAk, akAt })
+  mirror({ t: 'acct', blocked: state.blocked, ak: myAk, akAt, wk: myWk || undefined })
   if (state.chats[id]?.request) deleteChat(id)
   toast('Blocked')
 }
@@ -2286,7 +2354,9 @@ function receive(m: { id: number; from: string | null; dev?: number; sealed?: bo
         // inner Signal message must still decrypt under that sender's identity.
         if (!pinnedTrust) throw new Error('no trust root')
         // Certificates are checked at server receipt time, so messages that waited offline still open.
-        const out = acct!.unseal(unb64(m.body), unb64(pinnedTrust), m.ts)
+        let body = unb64(m.body)
+        if (body[0] === WRAPPED) body = await sealUnwrap(body)
+        const out = acct!.unseal(body, unb64(pinnedTrust), m.ts)
         from = td.decode(out.subarray(0, 43))
         dev = out[43]
         if (state.people[from]?.gone?.includes(dev)) throw new Error('from an unlinked device')
@@ -2317,6 +2387,7 @@ function receive(m: { id: number; from: string | null; dev?: number; sealed?: bo
     // Blocked (sealed, so we only know now): dropped. Same for anything that isn't a payload object:
     // a valid Signal message can still carry `null` or `[]`.
     const valid = !isBlocked(from) && !!decoded && typeof decoded === 'object' && !Array.isArray(decoded) && typeof decoded.t === 'string'
+    if (valid) noteWrap(from, dev, (decoded as { w?: unknown }).w === 1)
     try {
       // From another of our own devices: only sync messages, never chat traffic.
       if (valid && from === acct!.id) await handleSync(m, dev, decoded)
@@ -2419,6 +2490,8 @@ async function handleSync(m: { id: number; ts: number }, dev: number, p: Payload
         if (acct!.is_main) rpc({ t: 'access', key: myAk }).catch(() => {})
       }
     }
+    // Linked before wrap keys existed: this is where we get ours (it never changes afterwards).
+    if (!myWk && isWk(p.wk)) myWk = p.wk
     await saveMeta()
   } else if (p.t === 'chatmeta' && okChat(p.chat) && state.chats[p.chat]) {
     const chat = p.chat
@@ -2610,7 +2683,7 @@ async function handlePayload(m: { id: number; ts: number }, from: string, dev: n
     // Not awaited: we're inside the receive queue.
     if (isTrusted(from)) setPerson(from, { sent: undefined }), void shareProfile(from).catch(() => {})
   } else if (p.t === 'profile') {
-    setPerson(from, { name: str(p.name, 64).trim() || undefined, avatar: imgUrl(p.avatar, 120_000), ak: typeof p.ak === 'string' && /^[A-Za-z0-9+/]{22}==$/.test(p.ak) ? p.ak : undefined, bot: readBot(p.bot) })
+    setPerson(from, { name: str(p.name, 64).trim() || undefined, avatar: imgUrl(p.avatar, 120_000), ak: typeof p.ak === 'string' && /^[A-Za-z0-9+/]{22}==$/.test(p.ak) ? p.ak : undefined, wk: isWk(p.wk) ? p.wk : state.people[from]?.wk, bot: readBot(p.bot) })
   }
   if (p.t !== 'typing' && p.t !== 'call') await saveChats()
   if (receipt) deliver(from, inGroup ? { ...receipt, g: chat } : receipt).catch(() => {})

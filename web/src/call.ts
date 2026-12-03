@@ -1,9 +1,12 @@
 // Voice/video calls, 1:1 and in groups. WebRTC media is encrypted end to end (DTLS-SRTP); the
 // offers/answers, and with them the DTLS fingerprints, travel inside the Signal session, so nobody
-// can sit in the middle. Group calls are a mesh (everyone connects to everyone, up to 8 people),
+// can sit in the middle. On top of that every frame is sealed with a key that also travelled inside
+// the Signal session (callseal.ts), so a recorded call stays shut to a future quantum computer.
+// Group calls are a mesh (everyone connects to everyone, up to 8 people),
 // always through our TURN relay, so nobody in the call learns anyone else's IP address.
 import { useSyncExternalStore } from 'react'
 import * as fog from './fog'
+import { answerKey, offerKey, prepare, seal, sealableVideo, sealConfig, sealing } from './callseal'
 
 export type Call = {
   id: string
@@ -57,7 +60,8 @@ export const useCall = () =>
   )
 
 let pc: RTCPeerConnection | null = null
-let offer: string | null = null
+/** The offer we're ringing for: its SDP and the caller's media key (missing from older apps). */
+let offer: { sdp: string; ek?: unknown } | null = null
 let timer = 0
 let stopTone: (() => void) | null = null
 
@@ -203,14 +207,19 @@ function gathered(p: RTCPeerConnection) {
   })
 }
 
+/** A few seconds into a connection: if its media turns out not to be sealed after all (callseal.ts), `fail`. */
+const checkSeal = (p: RTCPeerConnection, fail: () => void) => setTimeout(async () => p.connectionState === 'connected' && !(await sealing(p)) && fail(), 6000)
+
 // STUN/TURN come from our own server (never a third party). "Relay all calls" forces media through
 // TURN so the other side never learns your IP address.
 async function connect(stream: MediaStream) {
   const p = (pc = new RTCPeerConnection({
+    ...sealConfig,
     iceServers: await fog.iceServers(),
     iceTransportPolicy: fog.getState().settings.relayCalls ? 'relay' : 'all',
   }))
   stream.getTracks().forEach((t) => p.addTrack(t, stream))
+  prepare(p)
   const remote = new MediaStream()
   p.ontrack = (e) => {
     remote.addTrack(e.track)
@@ -221,6 +230,7 @@ async function connect(stream: MediaStream) {
     if (p.connectionState === 'connected' && call?.phase !== 'active') {
       tone(null)
       patch({ phase: 'active', started: Date.now() })
+      checkSeal(p, () => p === pc && (signal('end'), finish("Couldn't secure this call")))
     }
     if (p.connectionState === 'failed') finish("Couldn't connect")
     if (p.connectionState === 'disconnected') setTimeout(() => p === pc && p.connectionState === 'disconnected' && finish('Connection lost'), 6000)
@@ -240,12 +250,13 @@ export async function startCall(peer: string, video: boolean) {
   const id = crypto.randomUUID()
   set({ id, peer, out: true, video, phase: 'ringing', muted: false, camOff: false, local: stream })
   const p = await connect(stream)
+  sealableVideo(p)
   await p.setLocalDescription(await p.createOffer())
   await gathered(p)
   if (current()?.id !== id) return
   tone('ringback')
   timer = window.setTimeout(() => current()?.id === id && current()?.phase === 'ringing' && (signal('end'), finish('No answer')), 45_000)
-  fog.sendSignal(peer, { id, k: 'offer', sdp: p.localDescription!.sdp, video }).catch(() => finish("Couldn't reach them"))
+  fog.sendSignal(peer, { id, k: 'offer', sdp: p.localDescription!.sdp, video, ek: offerKey(p) }).catch(() => finish("Couldn't reach them"))
 }
 
 export async function accept(video = call?.video ?? false) {
@@ -263,15 +274,18 @@ export async function accept(video = call?.video ?? false) {
   }
   // They hung up while we were asking for the mic/camera: finish() couldn't stop what we didn't have yet.
   if (!live(c.id) || !offer) return stopAll(stream)
-  const sdp = offer
+  const { sdp, ek: theirs } = offer
   patch({ phase: 'connecting', local: stream, video })
   const p = await connect(stream)
   if (!live(c.id)) return (p.close(), pc === p && (pc = null))
   await p.setRemoteDescription({ type: 'offer', sdp })
+  sealableVideo(p)
+  const ek = answerKey(p, theirs)
+  seal(p, theirs)
   await p.setLocalDescription(await p.createAnswer())
   await gathered(p)
   if (!live(c.id)) return (p.close(), pc === p && (pc = null))
-  fog.sendSignal(c.peer, { id: c.id, k: 'answer', sdp: p.localDescription!.sdp, to: c.dev }).catch(() => finish("Couldn't reach them"))
+  fog.sendSignal(c.peer, { id: c.id, k: 'answer', sdp: p.localDescription!.sdp, to: c.dev, ek }).catch(() => finish("Couldn't reach them"))
   fog.callHandled(c.id)
 }
 
@@ -376,7 +390,7 @@ fog.setCallHandler((from, dev, p) => {
     // Strangers don't ring: their call shows up as a missed call in a message request.
     if (!fog.isTrusted(from)) return void fog.addCallRecord(from, { out: false, video: !!p.video, missed: true })
     if (call) return void fog.sendSignal(from, { id: p.id, k: 'busy', to: dev }).catch(() => {})
-    offer = p.sdp
+    offer = { sdp: p.sdp, ek: p.ek }
     set({ id: p.id, peer: from, out: false, video: !!p.video, phase: 'ringing', muted: false, camOff: false, dev })
     tone('ring')
     const id = p.id
@@ -398,7 +412,10 @@ fog.setCallHandler((from, dev, p) => {
     tone(null)
     clearTimeout(timer)
     patch({ phase: 'connecting', dev })
-    pc?.setRemoteDescription({ type: 'answer', sdp: p.sdp }).catch(() => finish("Couldn't connect"))
+    const conn = pc
+    const sdp = p.sdp
+    // Sealing goes on before the answer is applied, so not one frame leaves unsealed.
+    if (conn) Promise.resolve().then(() => (seal(conn, p.ek), conn.setRemoteDescription({ type: 'answer', sdp }))).catch(() => finish("Couldn't connect"))
   }
   if (p.k === 'screen') patch({ peerSharing: p.on === true })
   if (p.k === 'end') finish(call.started ? 'Call ended' : call.out ? 'Call ended' : 'Missed')
@@ -448,10 +465,11 @@ async function groupPc(key: string, who: string, dev: number) {
   // The same limit for everyone, however they ask to connect (hello or a direct offer).
   if (gpeers.size + 1 >= MAX_GROUP_CALL || !call?.joined || call.phase === 'ended') return null
   // Always relayed: a group can include people you've never met.
-  const p = new RTCPeerConnection({ iceServers, iceTransportPolicy: 'relay' })
+  const p = new RTCPeerConnection({ ...sealConfig, iceServers, iceTransportPolicy: 'relay' })
   gpeers.set(key, { pc: p, who, dev })
   const local = call?.local
   local?.getTracks().forEach((t) => p.addTrack(screenTrack && t.kind === 'video' ? screenTrack : t, local))
+  prepare(p)
   const stream = new MediaStream()
   p.ontrack = (e) => {
     stream.addTrack(e.track)
@@ -461,6 +479,7 @@ async function groupPc(key: string, who: string, dev: number) {
     if (gpeers.get(key)?.pc !== p) return
     if (p.connectionState === 'connected') {
       setPeer(key, { connected: true })
+      checkSeal(p, () => gpeers.get(key)?.pc === p && dropPeer(key))
       if (call && !call.started) (tone(null), clearTimeout(timer), patch({ phase: 'active', started: Date.now() }))
     }
     if (p.connectionState === 'failed' || p.connectionState === 'closed') dropPeer(key)
@@ -522,7 +541,7 @@ async function acceptGroup(video: boolean) {
   timer = window.setTimeout(() => current()?.id === c.id && !current()?.started && finish("Couldn't connect"), 30_000)
 }
 
-async function groupSignal(from: string, dev: number, p: { id: string; k: string; gc?: string; sdp?: string; video?: boolean; on?: boolean }) {
+async function groupSignal(from: string, dev: number, p: { id: string; k: string; gc?: string; sdp?: string; video?: boolean; on?: boolean; ek?: string }) {
   const gid = p.gc!
   // Only members of the group (and only while we're in it ourselves).
   if (!fog.inGroupCall(gid, from) || fog.isBlocked(from)) return
@@ -543,10 +562,11 @@ async function groupSignal(from: string, dev: number, p: { id: string; k: string
     if (!call.joined || gpeers.has(key) || gpeers.size + 1 >= MAX_GROUP_CALL) return
     const pcx = await groupPc(key, from, dev)
     if (!pcx) return
+    sealableVideo(pcx)
     await pcx.setLocalDescription(await pcx.createOffer())
     await gathered(pcx)
     if (current()?.id !== p.id) return
-    fog.sendSignal(from, { id: p.id, k: 'offer', sdp: pcx.localDescription!.sdp, gc: gid, to: dev, video: call.video }).catch(() => dropPeer(key))
+    fog.sendSignal(from, { id: p.id, k: 'offer', sdp: pcx.localDescription!.sdp, gc: gid, to: dev, video: call.video, ek: offerKey(pcx) }).catch(() => dropPeer(key))
     if (call.sharing) sharing(true)
     return
   }
@@ -555,15 +575,20 @@ async function groupSignal(from: string, dev: number, p: { id: string; k: string
     const pcx = await groupPc(key, from, dev)
     if (!pcx) return
     await pcx.setRemoteDescription({ type: 'offer', sdp: p.sdp })
+    sealableVideo(pcx)
+    const ek = answerKey(pcx, p.ek)
+    seal(pcx, p.ek)
     await pcx.setLocalDescription(await pcx.createAnswer())
     await gathered(pcx)
     if (current()?.id !== p.id) return
-    fog.sendSignal(from, { id: p.id, k: 'answer', sdp: pcx.localDescription!.sdp, gc: gid, to: dev }).catch(() => dropPeer(key))
+    fog.sendSignal(from, { id: p.id, k: 'answer', sdp: pcx.localDescription!.sdp, gc: gid, to: dev, ek }).catch(() => dropPeer(key))
     if (call.sharing) sharing(true)
     return
   }
   if (p.k === 'answer' && typeof p.sdp === 'string' && p.sdp.length <= 30_000) {
-    gpeers.get(key)?.pc.setRemoteDescription({ type: 'answer', sdp: p.sdp }).catch(() => dropPeer(key))
+    const conn = gpeers.get(key)?.pc
+    const sdp = p.sdp
+    if (conn) Promise.resolve().then(() => (seal(conn, p.ek), conn.setRemoteDescription({ type: 'answer', sdp }))).catch(() => dropPeer(key))
     return
   }
   if (p.k === 'screen') return setPeer(key, { sharing: p.on === true })

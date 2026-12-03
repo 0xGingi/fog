@@ -32,6 +32,8 @@ services:
       - "443:443/udp"
     environment:
       FOG_DOMAIN: ${FOG_DOMAIN}
+      # TLS key exchanges accepted (see deploy/Caddyfile). Post-quantum only unless you add x25519.
+      FOG_TLS_CURVES: ${FOG_TLS_CURVES:-x25519mlkem768}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

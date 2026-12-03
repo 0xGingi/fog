@@ -1,5 +1,13 @@
 # Automatic HTTPS (Let's Encrypt) for the domain. No access logs: we don't keep IPs.
 {$FOG_DOMAIN} {
+	# Post-quantum key exchange only (X25519 + ML-KEM-768, TLS 1.3): traffic recorded today stays shut
+	# to a future quantum computer. Clients that can't do it get a TLS error: iOS and macOS before 26,
+	# Chrome before 131, Firefox before 132, old curl. To let them in with classical X25519, set
+	# FOG_TLS_CURVES="x25519mlkem768 x25519" in .env and restart caddy.
+	tls {
+		protocols tls1.3
+		curves {$FOG_TLS_CURVES:x25519mlkem768}
+	}
 	encode zstd gzip
 	header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
 	reverse_proxy fog:8787

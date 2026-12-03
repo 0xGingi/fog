@@ -587,7 +587,20 @@ function LinkStep({ onBack }: { onBack: () => void }) {
     const confirm = (c: string) => new Promise<boolean>((answer) => (setCheck({ code: c, answer }), setStep('confirm')))
     fog
       .linkThisDevice(setCode, setStep, ctl.signal, confirm)
-      .catch((e) => !ctl.signal.aborted && setErr(e.message === 'expired' ? 'This code expired.' : e.message === 'cancelled' ? 'Linking cancelled. Nothing was copied to this device.' : e.message))
+      .catch(
+        (e) =>
+          !ctl.signal.aborted &&
+          setErr(
+            (
+              {
+                expired: 'This code expired.',
+                cancelled: 'Linking cancelled. Nothing was copied to this device.',
+                old_main: 'Update Fog on your main device, then try again. Nothing was copied to this device.',
+                old_server: "This Fog server needs updating before it can link devices.",
+              } as Record<string, string>
+            )[e.message] ?? e.message,
+          ),
+      )
     return () => ctl.abort()
   }, [attempt])
   const qr = useMemo(() => code && `data:image/svg+xml;utf8,${encodeURIComponent(renderSVG(code, { border: 2, blackColor: '#15202b', whiteColor: '#ffffff' }))}`, [code])
@@ -1782,6 +1795,8 @@ const linkError = (e: string) =>
     main_only: 'Only your main device can link devices.',
     bad_code: "That isn't a Fog link code.",
     old_code: 'Update Fog on the new device, then show a new code.',
+    old_server: 'This Fog server needs updating before it can link devices.',
+    bad_kem: "That code doesn't match what the server passed on. Nothing was sent. Show a new code and try again.",
     cancelled: 'Linking cancelled. Nothing was sent.',
   })[e] ?? "Couldn't link that device. Check your connection and try again."
 

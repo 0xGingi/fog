@@ -1,7 +1,7 @@
 // End-to-end protocol check against a running server: `bun e2e.ts` (server on 127.0.0.1:8787).
 // Accounts register, find each other by username, exchange Signal-encrypted messages, and link
 // extra devices.
-import { initSync, Account, new_mnemonic, solve_pow, link_keypair, link_agree } from './src/core/fog_core.js'
+import { initSync, Account, new_mnemonic, solve_pow, link_keypair, link_agree, link_kem_keypair, link_kem_encap, link_kem_decap } from './src/core/fog_core.js'
 
 initSync({ module: await Bun.file(new URL('./src/core/fog_core_bg.wasm', import.meta.url)).arrayBuffer() })
 const HOST = process.env.FOG_HOST ?? '127.0.0.1:8787'
@@ -172,7 +172,7 @@ assert((await client(alice, { noMainSig: true })).ready.error === 'bad_auth', 'd
 
 async function hkdf(secret: Uint8Array) {
   const base = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveBits'])
-  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: te.encode('fog/link/v1') }, base, 256))
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: te.encode('fog/link/v3') }, base, 256))
 }
 /** Link a new device to `main` the way the app does: anonymous link socket, approval, encrypted transfer. */
 async function link(main: Client, mainAcct: Account): Promise<{ acct: Account; c: Client }> {
@@ -181,21 +181,31 @@ async function link(main: Client, mainAcct: Account): Promise<{ acct: Account; c
   sock.onmessage = (e) => got.push(JSON.parse(e.data as string))
   await until(() => got.length)
   const channel = got[0].id
-  const mine = link_keypair() // the new device's QR code carries the channel and mine[32..]
-  // Main device: approve a slot, then encrypt the identity key to the new device.
+  const mine = link_keypair() // the new device's QR code carries the channel, mine[32..] and the hash of its Kyber key
+  const KEM = 1569
+  const kem = link_kem_keypair()
+  assert((await main.rpc({ t: 'link_kem', channel })).error === 'gone', 'no Kyber key on the channel yet')
+  sock.send(JSON.stringify({ t: 'kem', key: b64(kem.subarray(0, KEM)) }))
+  await until(() => got.length > 1)
+  assert(got[1].t === 'kem', 'server confirms the Kyber key')
+  // Main device: fetch the Kyber key, approve a slot, then encrypt the identity key to the new device.
+  const theirKem = unb64((await main.rpc({ t: 'link_kem', channel })).key)
+  assert(b64(theirKem) === b64(kem.subarray(0, KEM)), 'main device gets the new device\'s Kyber key')
   const { device, token, error } = await main.rpc({ t: 'link_begin' })
   assert(!error, `link_begin (${error})`)
   const eph = link_keypair()
-  const key = await crypto.subtle.importKey('raw', await hkdf(link_agree(eph.subarray(0, 32), mine.subarray(32))), 'AES-GCM', false, ['encrypt'])
+  const enc = link_kem_encap(theirKem)
+  const secret = (x: Uint8Array, k: Uint8Array) => new Uint8Array([...x, ...k, ...eph.subarray(32), ...mine.subarray(32)])
+  const key = await crypto.subtle.importKey('raw', await hkdf(secret(link_agree(eph.subarray(0, 32), mine.subarray(32)), enc.subarray(0, 32))), 'AES-GCM', false, ['encrypt'])
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const payload = te.encode(JSON.stringify({ identity: b64(mainAcct.link_identity()), device, token }))
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, payload))
-  assert(!(await main.rpc({ t: 'provision', channel, body: b64(new Uint8Array([...eph.subarray(32), ...iv, ...ct])) })).error, 'provision relayed')
-  await until(() => got.length > 1)
-  // New device: decrypt with its private key.
-  const raw = unb64(got[1].body)
-  const k2 = await crypto.subtle.importKey('raw', await hkdf(link_agree(mine.subarray(0, 32), raw.subarray(0, 32))), 'AES-GCM', false, ['decrypt'])
-  const p = JSON.parse(td.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.subarray(32, 44) }, k2, raw.subarray(44))))
+  assert(!(await main.rpc({ t: 'provision', channel, body: b64(new Uint8Array([...eph.subarray(32), ...enc.subarray(32), ...iv, ...ct])) })).error, 'provision relayed')
+  await until(() => got.length > 2)
+  // New device: decrypt with its X25519 and Kyber private keys.
+  const raw = unb64(got[2].body)
+  const k2 = await crypto.subtle.importKey('raw', await hkdf(secret(link_agree(mine.subarray(0, 32), raw.subarray(0, 32)), link_kem_decap(kem.subarray(KEM), raw.subarray(32, 32 + KEM)))), 'AES-GCM', false, ['decrypt'])
+  const p = JSON.parse(td.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.subarray(32 + KEM, 44 + KEM) }, k2, raw.subarray(44 + KEM))))
   const acct = Account.create_linked(unb64(p.identity), p.device, Date.now())
   assert(acct.id === mainAcct.id && acct.device === device, 'linked device has the account identity')
   const c = await client(acct, { token: p.token })

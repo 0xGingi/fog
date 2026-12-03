@@ -11,7 +11,7 @@ import { parseArgs } from 'node:util'
 import { renderANSI } from 'uqr'
 import { toMarkdown, type Entity } from './markdown'
 
-const VERSION = '0.5.4'
+const VERSION = '0.6.0'
 const USAGE = `fog-telegram ${VERSION}: bridge your Telegram account into Fog, through a fog-bot.
 
   fog-telegram login [--api-id N --api-hash H]   sign in to Telegram (phone, code, 2FA password);

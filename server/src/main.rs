@@ -76,8 +76,9 @@ struct App {
     online: Mutex<HashMap<String, Online>>,
     /// Linking: an approved device slot waiting for the new device's first login (one per account).
     links: Mutex<HashMap<String, Link>>,
-    /// Linking: the new device's anonymous socket, waiting for the encrypted transfer.
-    channels: Mutex<HashMap<String, (mpsc::UnboundedSender<String>, Instant)>>,
+    /// Linking: the new device's anonymous socket, waiting for the encrypted transfer, and the
+    /// Kyber public key it left for the main device (checked there against a hash in the link code).
+    channels: Mutex<HashMap<String, (mpsc::UnboundedSender<String>, Instant, Option<String>)>>,
     blobs: PathBuf,
     /// Upload slots handed out over the authenticated socket: id -> (max size, expiry).
     uploads: Mutex<HashMap<String, (u64, Instant)>>,
@@ -201,7 +202,7 @@ type Shared = Arc<App>;
 
 #[tokio::main]
 async fn main() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let db_path = std::env::var("FOG_DB").unwrap_or("fog.db".into());
     let db = Connection::open(&db_path).expect("open db");
     // `fog-server rotate-server-cert <trust-root.key>`: issue a new sealed-sender server certificate.
@@ -465,26 +466,51 @@ fn check_devices(db: &Connection, to: &str, skip: Option<u32>, msgs: &[DeviceMsg
 }
 
 /// Linking, new-device side: an anonymous socket that receives one end-to-end encrypted transfer
-/// from the main device (which scanned this channel's id from a QR code), then closes.
+/// from the main device (which scanned this channel's id from a QR code), then closes. The new
+/// device may first leave its Kyber public key here for the main device to fetch (`link_kem`).
 async fn link_upgrade(ws: WebSocketUpgrade, headers: HeaderMap, ConnectInfo(peer): ConnectInfo<SocketAddr>, State(app): State<Shared>) -> Response {
     let ip = client_ip(&app, &headers, peer);
     if !app.limits.allow(&format!("link:{}", ip_key(ip)), 0.1, 10.0) || !app.limits.allow(&format!("link48:{}", ip_key48(ip)), 0.5, 50.0) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    ws.max_message_size(1024).on_upgrade(move |mut sock| async move {
+    ws.max_message_size(4096).on_upgrade(move |mut sock| async move {
         let id: String = rand::random::<[u8; 16]>().iter().map(|b| format!("{b:02x}")).collect();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         {
             let mut ch = app.channels.lock().unwrap();
-            ch.retain(|_, (_, at)| at.elapsed() < LINK_CHANNEL_LIFE);
+            ch.retain(|_, (_, at, _)| at.elapsed() < LINK_CHANNEL_LIFE);
             if ch.len() >= 10_000 {
                 return;
             }
-            ch.insert(id.clone(), (tx, Instant::now()));
+            ch.insert(id.clone(), (tx, Instant::now(), None));
         }
         if send(&mut sock, json!({"t": "channel", "id": id})).await.is_ok() {
-            if let Ok(Some(body)) = tokio::time::timeout(LINK_CHANNEL_LIFE, rx.recv()).await {
-                let _ = send(&mut sock, json!({"t": "provision", "body": body})).await;
+            let expire = tokio::time::sleep(LINK_CHANNEL_LIFE);
+            tokio::pin!(expire);
+            loop {
+                tokio::select! {
+                    _ = &mut expire => break,
+                    body = rx.recv() => {
+                        if let Some(body) = body {
+                            let _ = send(&mut sock, json!({"t": "provision", "body": body})).await;
+                        }
+                        break;
+                    }
+                    m = sock.recv() => match m {
+                        Some(Ok(Message::Text(t))) => {
+                            let m: Value = serde_json::from_str(&t).unwrap_or_default();
+                            let Some(key) = m["key"].as_str().filter(|k| m["t"] == "kem" && small_b64(k, 2200).is_ok()) else { break };
+                            if let Some(c) = app.channels.lock().unwrap().get_mut(&id) {
+                                c.2 = Some(key.to_owned());
+                            }
+                            if send(&mut sock, json!({"t": "kem"})).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        _ => break,
+                    },
+                }
             }
         }
         app.channels.lock().unwrap().remove(&id);
@@ -1366,6 +1392,8 @@ enum Req {
     Devices,
     /// Main device: approve linking one new device. Returns its device id and a one-time token.
     LinkBegin,
+    /// Main device: the Kyber public key the new device left on its link channel.
+    LinkKem { channel: String },
     /// Main device: hand the encrypted transfer to the new device's link channel.
     Provision { channel: String, body: String },
     /// Main device: remove any linked device. Linked devices: remove themselves.
@@ -1410,7 +1438,8 @@ fn handle(app: &App, cx: &Ctx, text: &str) -> Value {
         Req::Send { .. } => ("send", 20.0, 200.0),
         Req::Lookup { .. } | Req::Profile { .. } => ("lookup", 1.0, 60.0),
         Req::Bundle { .. } | Req::Bundles { .. } => ("bundle", 1.0, 100.0),
-        Req::Devices => ("devices", 1.0, 30.0),
+        // Fetching a link channel's Kyber key is a read: it doesn't use up the allowance for linking itself.
+        Req::Devices | Req::LinkKem { .. } => ("devices", 1.0, 30.0),
         Req::LinkBegin | Req::Provision { .. } | Req::Unlink { .. } => ("link", 0.05, 10.0),
         Req::Upload { .. } => ("upload", 0.5, 60.0),
         Req::Keys { .. } => ("keys", 0.2, 10.0),
@@ -1470,6 +1499,13 @@ fn handle(app: &App, cx: &Ctx, text: &str) -> Value {
             Ok(json!({}))
         }
         Req::Ice => Ok(ice(app, me, cx.host)),
+        Req::LinkKem { channel } => {
+            if cx.device != MAIN_DEVICE || !has_main_key(&app.db.lock().unwrap(), me) {
+                Err("main_only".into())
+            } else {
+                app.channels.lock().unwrap().get(&channel).and_then(|c| c.2.clone()).map(|key| json!({ "key": key })).ok_or_else(|| "gone".to_string())
+            }
+        }
         Req::Provision { channel, body } => {
             if cx.device != MAIN_DEVICE || !has_main_key(&app.db.lock().unwrap(), me) {
                 Err("main_only".into())
@@ -1477,7 +1513,7 @@ fn handle(app: &App, cx: &Ctx, text: &str) -> Value {
                 Err("too_large".into())
             } else {
                 match app.channels.lock().unwrap().remove(&channel) {
-                    Some((tx, _)) => tx.send(body).map(|_| json!({})).map_err(|_| "gone".to_string()),
+                    Some((tx, ..)) => tx.send(body).map(|_| json!({})).map_err(|_| "gone".to_string()),
                     None => Err("gone".into()),
                 }
             }
@@ -1778,7 +1814,7 @@ fn rpc_db(db: &Connection, app: &App, cx: &Ctx, req: Req) -> Result<Value, Strin
             db.execute("INSERT OR REPLACE INTO push_tokens(account, device, kind, token) VALUES(?, ?, ?, ?)", params![me, cx.device, kind, token]).map_err(e)?;
             Ok(json!({}))
         }
-        Req::Send { .. } | Req::Ice | Req::Cert | Req::Provision { .. } | Req::Away { .. } => unreachable!("handled in handle()"),
+        Req::Send { .. } | Req::Ice | Req::Cert | Req::LinkKem { .. } | Req::Provision { .. } | Req::Away { .. } => unreachable!("handled in handle()"),
     }
 }
 
@@ -2228,9 +2264,15 @@ mod tests {
         assert!(!valid_username("a-b-c"));
     }
 
+    #[test]
+    fn outbound_tls_offers_the_post_quantum_hybrid_first() {
+        let groups = rustls::crypto::aws_lc_rs::default_provider().kx_groups;
+        assert_eq!(groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+    }
+
     /// An App over an in-memory database with the production schema (as migrated).
     fn test_app() -> App {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE accounts(id TEXT PRIMARY KEY, username TEXT UNIQUE, keys TEXT NOT NULL, created INTEGER NOT NULL, access TEXT, backup TEXT);

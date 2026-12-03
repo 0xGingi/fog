@@ -210,10 +210,13 @@ jobs:
         env:
           FOG_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FOG_ANDROID_KEYSTORE_PASSWORD }}
         run: |
-          bunx tauri android build --apk --target aarch64 --target armv7 --target x86_64
+          # Gradle downloads its plugins from Maven Central on every run (tag runs can't share a cache),
+          # which sometimes answers 429 Too Many Requests: wait and try again before failing.
+          retry() { for i in 1 2 3; do "$@" && return; echo "::warning::attempt $i failed, retrying in 60 s"; sleep 60; done; return 1; }
+          retry bunx tauri android build --apk --target aarch64 --target armv7 --target x86_64
           apk=$(find src-tauri/gen/android/app/build/outputs/apk/universal/release -name '*.apk' | head -1)
           cp "$apk" "$GITHUB_WORKSPACE/Fog-Android.apk"
-          FOG_PLAY=1 bunx tauri android build --aab --target aarch64 --target armv7 --target x86_64
+          retry env FOG_PLAY=1 bunx tauri android build --aab --target aarch64 --target armv7 --target x86_64
           aab=$(find src-tauri/gen/android/app/build/outputs/bundle -name '*.aab' | head -1)
           cp "$aab" "$GITHUB_WORKSPACE/Fog-Android.aab"
           # Guard: the Play bundle must not be able to install packages (Play rejects self-updaters).
