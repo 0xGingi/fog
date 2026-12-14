@@ -12,7 +12,7 @@
     "desktop": "tauri build"
   },
   "dependencies": {
-    "@fontsource-variable/onest": "^5.3.1",
+    "@fontsource-variable/onest": "^5.3.2",
     "jsqr": "1.4.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -20,12 +20,12 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@tauri-apps/cli": "^2.13.0",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1"
+    "vite": "^8.4.2"
   }
 }
