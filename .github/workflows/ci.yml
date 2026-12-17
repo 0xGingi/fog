@@ -54,3 +54,9 @@ jobs:
           FOG_DB="$RUNNER_TEMP/fog.db" FOG_BLOBS="$RUNNER_TEMP/blobs" FOG_STUN=off ./target/release/fog-server &
           for _ in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/8787) 2>/dev/null && break; sleep 1; done
           cd web && bun e2e.ts
+      - name: Device catch-up, notifications and encrypted local storage
+        working-directory: web
+        run: bun test inbox.test.ts && bun inbox.e2e.ts && bun applock-check.ts
+      - name: Group permissions, offline delivery and Sender Keys
+        working-directory: web
+        run: bun test groups.test.ts && bun groups.e2e.ts

@@ -1,9 +1,10 @@
 // Shared UI primitives: icons, avatar, buttons, menus, dialogs, drawers, toasts.
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { toast, useFog } from './fog'
+import { retrySync, toast, useFog } from './fog'
 
 const paths: Record<string, string> = {
   menu: 'M4 7h16M4 12h16M4 17h16',
+  more: 'M12 5h.01M12 12h.01M12 19h.01',
   back: 'M15 5l-7 7 7 7',
   pencil: 'M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4',
   send: 'M5 12l14-7-5 15-2.5-6.5L5 12z',
@@ -53,6 +54,10 @@ const paths: Record<string, string> = {
   bookmark: 'M7 4h10v16l-5-4-5 4z',
   bellOff: 'M6 16V11a6 6 0 019.5-4.9M18 11v5l1.5 2H8M10 20.5a2 2 0 004 0M4 4l16 16',
   archive: 'M4 5h16v4H4zM5 9v10h14V9M10 13h4',
+  offline: 'M3 3l18 18M3 9a14 14 0 012.9-1.8M9 5.4A14 14 0 0121 9M6 12.5a9 9 0 013.2-1.9M14 10.3a9 9 0 014 2.2M9 16a4.3 4.3 0 016 0M12 19h.01',
+  sync: 'M20 10a8 8 0 00-14-4L4 8m0-5v5h5M4 14a8 8 0 0014 4l2-2m0 5v-5h-5',
+  history: 'M3.5 10a8.5 8.5 0 118.5 10.5A8.4 8.4 0 015 17M3 5.5V10h4.5M12 7.5V12l3 2',
+  sparkle: 'M10 4l2.1 6L18 12l-5.9 2L10 20l-2-6-6-2 6-2zM19 2v6m-3-3h6M19 16v5m-2.5-2.5h5',
   timer: 'M12 21a8 8 0 100-16 8 8 0 000 16zM12 9v4l2.5 2M10 3h4',
   mic: 'M12 15a3 3 0 003-3V6a3 3 0 00-6 0v6a3 3 0 003 3zM6 11a6 6 0 0012 0M12 17v4',
   forward: 'M14 7l5 5-5 5M19 12h-9a5 5 0 00-5 5v1',
@@ -144,6 +149,43 @@ export function IconButton({ icon, label, onClick, className = '' }: { icon: str
 
 export function Spinner({ className = 'size-4' }: { className?: string }) {
   return <span className={`inline-block animate-spin rounded-full border-2 border-current border-r-transparent ${className}`} aria-hidden />
+}
+
+/** Don't flash a banner for a quick reconnect. The relay also queues receipts
+ * and device changes, so show progress rather than calling every item a message. */
+export function InboxProgress({ compact, mobile }: { compact?: boolean; mobile?: boolean }) {
+  const sync = useFog((s) => s.sync)
+  const [shown, setShown] = useState(false)
+  const active = !!sync
+  useEffect(() => {
+    if (!active) return setShown(false)
+    const timer = setTimeout(() => setShown(true), 400)
+    return () => clearTimeout(timer)
+  }, [active])
+  if (!sync || (!shown && !sync.paused)) return null
+  const percent = sync.total ? Math.min(99, Math.floor(100 * sync.saved / sync.total)) : undefined
+  if (compact) return sync.paused
+    ? <IconButton className="mx-auto text-danger" icon="sync" label="Retry saving messages" onClick={retrySync} />
+    : <span role="progressbar" aria-label="Syncing messages" aria-valuenow={percent} className="mx-auto py-2 text-lamp"><Spinner /></span>
+  return (
+    <div className={`shrink-0 px-4 py-2 text-[13px] ${mobile ? 'border-b border-line bg-panel md:hidden' : 'mb-1'}`}>
+      {sync.paused ? (
+        <div className="flex items-center gap-3">
+          <button className="min-h-10 rounded-xl bg-lamp/15 px-3 font-semibold text-ink hover:bg-lamp/25" onClick={retrySync}>Retry</button>
+          <p role="alert" className="flex-1">Sync paused. Free up space to save messages.</p>
+        </div>
+      ) : (
+        <div role="progressbar" aria-label="Syncing messages" aria-valuenow={percent} className="flex items-center gap-2 text-muted">
+          <Spinner className="size-3.5 shrink-0 text-lamp motion-reduce:animate-none" />
+          <span>Syncing messages…</span>
+          {percent !== undefined && <>
+            <span className="tabular-nums">{percent}%</span>
+            <span className="h-1 flex-1 overflow-hidden rounded-full bg-line"><span className="block h-full rounded-full bg-lamp transition-[width] motion-reduce:transition-none" style={{ width: percent + '%' }} /></span>
+          </>}
+        </div>
+      )}
+    </div>
+  )
 }
 
 export function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boolean) => void; label: string }) {
@@ -316,7 +358,7 @@ export function Dialog({ title, children, onClose, actions }: { title: string; c
   const box = useRef<HTMLDivElement>(null)
   useFocusTrap(box)
   useEffect(() => {
-    const key = (e: KeyboardEvent) => e.key === 'Escape' && (e.stopPropagation(), onClose())
+    const key = (e: KeyboardEvent) => e.key === 'Escape' && !document.querySelector('[role=menu]') && (e.stopPropagation(), onClose())
     window.addEventListener('keydown', key, true)
     return () => window.removeEventListener('keydown', key, true)
   }, [onClose])

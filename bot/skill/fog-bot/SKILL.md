@@ -191,7 +191,7 @@ Use it for "that button isn't yours" style answers.
 
 **More:** history `GET /v1/chats/{chat}/messages?limit=50&before=id`; chat info and members
 `GET /v1/chats/{chat}`; pins `PUT|DELETE /v1/chats/{chat}/pins/{id}`; groups
-`POST /v1/groups {name, members}`, `PATCH /v1/chats/{chat} {name, add, remove}`; polls
+`POST /v1/groups {name, members}`, `PATCH /v1/chats/{chat} {name, add, remove}` for owners and admins. Owners can also pass a single account ID or @username as `promote`, `demote` or `transfer`. Transfer ownership before leaving a group with other members. Groups can have up to 100 members including the owner. For polls, use
 `{poll: {question, options, multiple}}` on a send; `GET /v1/users/@name`.
 
 ## 5. Errors

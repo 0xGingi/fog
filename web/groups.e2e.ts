@@ -1,0 +1,568 @@
+// bun groups.e2e.ts after building the release relay and WASM. The relay, accounts and
+// SQLite stores are disposable. Every client runs the app engine in its own process.
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Database } from 'bun:sqlite'
+import { Account, initSync, new_mnemonic, SenderChain } from './src/core/fog_core.js'
+import { MAX_GROUP, readGroup } from './src/groups'
+
+initSync({ module: await Bun.file(new URL('./src/core/fog_core_bg.wasm', import.meta.url)).arrayBuffer() })
+if (process.argv[2] === 'client') await client(process.argv[3])
+else await suite()
+
+async function client(dir: string) {
+  await import('../bot/shim')
+  const { openStore } = await import('../bot/store')
+  const { useStore, kv } = await import('./src/db')
+  const { hasKey } = await import('./src/senderKeys')
+  const fog = await import('./src/fog')
+  useStore(openStore(dir))
+  fog.setBotHooks({})
+  await fog.boot()
+  let linked: Promise<void>
+  const sealed: Record<string, number> = {}
+  const accessKeys = new Set<string>()
+  const original = Account.prototype.seal_group
+  Account.prototype.seal_group = function (peer, ...args) {
+    sealed[peer] = (sealed[peer] ?? 0) + 1
+    return original.call(this, peer, ...args)
+  }
+  // Reproduce the old wire contract with real sessions. A 0.6 client didn't
+  // advertise group support, retained the outer v1 update only, and ignored v2.
+  let legacy = false
+  let modernContact = ''
+  const encode = (p: unknown) => fog.pad(new TextEncoder().encode(JSON.stringify(p)))
+  const unpack = (p: Uint8Array) => JSON.parse(new TextDecoder().decode(fog.unpad(p)))
+  const outgoing = (peer: string, bytes: Uint8Array | number[]) => {
+    if (!legacy || peer === modernContact) return bytes
+    const p = unpack(Uint8Array.from(bytes))
+    delete p.gr
+    return encode(p)
+  }
+  const incoming = (bytes: Uint8Array) => {
+    if (!legacy) return bytes
+    const p = unpack(bytes)
+    if (p.t === 'group' && p.grant) return encode({ t: 'ignored' })
+    delete p.next
+    return encode(p)
+  }
+  const { encrypt, seal, decrypt, unseal } = Account.prototype
+  Account.prototype.encrypt = function (peer, device, bytes, now) { return encrypt.call(this, peer, device, outgoing(peer, bytes), now) }
+  Account.prototype.seal = function (peer, device, bytes, cert, now) { return seal.call(this, peer, device, outgoing(peer, bytes), cert, now) }
+  Account.prototype.decrypt = function (...args) { return incoming(decrypt.call(this, ...args)) }
+  Account.prototype.unseal = function (...args) {
+    const bytes = unseal.call(this, ...args)
+    return legacy ? new Uint8Array([...bytes.subarray(0, 44), ...incoming(bytes.subarray(44))]) : bytes
+  }
+  let fail = ''
+  const attempts: string[] = []
+  // Hold one encrypted delivery so a reply to the new roster can overtake it.
+  const fetchNow = globalThis.fetch
+  let held: { peer: string; gate: ReturnType<typeof Promise.withResolvers<void>> } | undefined
+  globalThis.fetch = Object.assign(async (input: any, init?: RequestInit) => {
+    if (String(input).endsWith('/sealed') && typeof init?.body === 'string') {
+      const { urgent, to } = JSON.parse(init.body)
+      if (urgent) {
+        attempts.push(to)
+        if (to === fail) return new Response('temporary error', { status: 503 })
+      }
+      if (held && to === held.peer) await held.gate.promise
+    }
+    return fetchNow(input, init)
+  }, fetchNow)
+  let snapshot: unknown
+  const actions = {
+    legacy(contact = '') { legacy = true; modernContact = contact },
+    fail(peer: string) { fail = peer; attempts.length = 0 },
+    attempts() { return attempts },
+    alerts: fog.setGroupAlerts,
+    mute: fog.muteChat,
+    hold(peer: string) { held = { peer, gate: Promise.withResolvers<void>() } },
+    release() { held?.gate.resolve(); held = undefined },
+    async checkpoint(id: string) { snapshot = await kv('chat:' + id) },
+    async loseChatWrite(id: string) { await kv('chat:' + id, snapshot) },
+    async loseReceivingKeys(id: string) { await kv('received-keys:' + id, null) },
+    async register() {
+      if (!fog.getState().me) await fog.createAccount(new_mnemonic())
+      await fog.waitOnline()
+      fog.skipUsername()
+      return fog.getState().me!.id
+    },
+    async info(id: string, peer?: string) {
+      const s = fog.getState()
+      const c = s.chats[id]
+      const ak = peer && s.people[peer]?.ak
+      if (ak) accessKeys.add(ak)
+      const tx = await kv<{ id: string }>('sender-key:' + id)
+      const waiting = await kv<{ g: string }[]>('waiting-broadcasts')
+      const last = c?.messages.findLast((m) => m.mine)
+      return {
+        alerts: c ? fog.alertMode(c) : null, awaiting: c?.awaiting, recovering: !!c?.recovering, capable: peer && s.people[peer]?.gd,
+        last: last && { status: last.status, recipients: fog.recipients(last), pending: fog.outstanding(last), relayed: last.relayed, counts: fog.deliveryCount(last) },
+        conn: s.conn, threads: c?.threads, waiting: waiting?.filter((w) => w.g === id).length ?? 0, group: c?.group, name: c?.name, pending: fog.pendingGroupChanges(id), request: c?.request,
+        texts: c?.messages.filter((m) => !m.sys).map((m) => m.text), key: tx?.id, confirmed: !!peer && !!tx && hasKey(id, tx.id, peer, 1),
+        wrapped: peer && !!s.people[peer]?.wk, access: ak && [...accessKeys].indexOf(ak) + 1, supported: peer && s.people[peer]?.wd,
+        sealed: peer ? sealed[peer] ?? 0 : 0, devices: s.devices.length, device: s.me?.device }
+    },
+    create: fog.createGroup,
+    thread: fog.createThread,
+    renameThread: fog.renameThread,
+    change: fog.updateGroup,
+    accept: fog.acceptRequest,
+    leave: fog.leaveGroup,
+    remove: fog.deleteChat,
+    async say(id: string, text: string, opts = {}) {
+      const mid = await fog.sendMessage(id, text, opts)
+      return fog.getState().chats[id].messages.find((m) => m.id === mid)?.status
+    },
+    linkCode: () => new Promise<string>((resolve, reject) => {
+      linked = fog.linkThisDevice(resolve, () => {}, new AbortController().signal, async () => true)
+      linked.catch(reject)
+    }),
+    link: (code: string) => fog.linkDevice(code, () => {}, async () => true),
+    linked: () => linked,
+    unlink: fog.unlinkDevice,
+  }
+  process.on('message', async ({ seq, op, args }: any) => {
+    try {
+      const result = await (actions as any)[op](...args)
+      process.send!({ seq, result })
+    } catch (e) {
+      process.send!({ seq, error: String(e) })
+    }
+  })
+  process.send!({ ready: true })
+}
+
+async function until(check: () => Promise<unknown>, label: string) {
+  for (let i = 0; i < 250; i++) {
+    if (await check()) return
+    await Bun.sleep(40)
+  }
+  throw new Error('Timed out waiting for ' + label)
+}
+
+// Seed offline fixtures directly in our temporary relay database. Their signed key bundles
+// are real. Issuing 97 loopback signups would spend a minute on the connection rate limit
+// before testing a single message. Live clients above use the complete registration flow.
+function offlineMembers(dir: string, count: number) {
+  const db = new Database(join(dir, 'relay.db'))
+  try {
+    const account = db.prepare("INSERT INTO accounts(id, keys, created, main) VALUES(?, '{}', ?, ?)")
+    const device = db.prepare("INSERT INTO devices(account, id, keys, created, seen) VALUES(?, 1, ?, ?, ?)")
+    return db.transaction(() => Array.from({ length: count }, () => {
+      const a = Account.create(new_mnemonic(), Date.now())
+      try {
+        account.run(a.id, Date.now(), a.main_public())
+        device.run(a.id, a.keys(0, 0), Date.now(), Date.now())
+        return { id: a.id, state: a.save() }
+      } finally {
+        a.free()
+      }
+    }))()
+  } finally {
+    db.close()
+  }
+}
+
+// Verify the actual queue for every offline account, including the inner Sender
+// Key signatures and both rosters. A successful relay response alone is insufficient.
+async function verifyOffline(dir: string, members: ReturnType<typeof offlineMembers>, owner: string, group: string, expected: string[]) {
+  const db = new Database(join(dir, 'relay.db'), { readonly: true })
+  const unpack = (b: Uint8Array) => JSON.parse(new TextDecoder().decode(b.subarray(0, b.lastIndexOf(0x80))))
+  try {
+    const rows = db.query<{ body: string }, [string, string]>('SELECT body FROM messages WHERE recipient = ? AND sender = ? ORDER BY id')
+    for (const fixture of members) {
+      const account = Account.load(fixture.state)
+      let chain: SenderChain | undefined
+      let hash: string | undefined
+      const texts: string[] = []
+      const sizes: number[] = []
+      try {
+        for (const { body } of rows.all(fixture.id, owner)) {
+          const p = unpack(account.decrypt(owner, 1, Buffer.from(body, 'base64')))
+          if (p.g !== group) continue
+          if (p.t === 'group') {
+            const signed = await readGroup(owner, p)
+            assert.ok(signed && signed.group.members.includes(fixture.id))
+            sizes.push(signed.group.members.length)
+            hash = signed.group.hash
+          } else if (p.t === 'sk') {
+            assert.ok(hash && p.key)
+            const ciphertext = Buffer.from(p.body, 'base64')
+            if (chain?.id !== SenderChain.message_id(ciphertext)) {
+              chain?.free()
+              chain = SenderChain.accept(owner, 1, Buffer.from(p.key, 'base64'))
+            }
+            const inner = unpack(chain.decrypt(ciphertext))
+            assert.equal(inner.g, group)
+            assert.equal(inner.gh, hash)
+            assert.equal(inner.sender, owner)
+            if (inner.t === 'text') texts.push(inner.text)
+          } else assert.notEqual(p.t, 'text', 'unexpected pairwise text for an offline member')
+        }
+        assert.deepEqual(sizes, [members.length + 3, members.length + 3, members.length + 2])
+        assert.deepEqual(texts, expected)
+      } finally {
+        chain?.free()
+        account.free()
+      }
+    }
+  } finally {
+    db.close()
+  }
+  console.log('ok ', members.length, 'offline accounts verified the signed rosters and decrypted every broadcast')
+}
+
+function freeHost() {
+  const port = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } })
+  const host = '127.0.0.1:' + port.port
+  port.stop(true)
+  return host
+}
+
+async function suite() {
+  const dir = mkdtempSync(join(tmpdir(), 'fog-groups-'))
+  const host = freeHost()
+  const origin = 'http://' + host
+  const procs = new Set<ReturnType<typeof Bun.spawn>>()
+  const relay = async () => {
+    const target = process.env.CARGO_TARGET_DIR || join(import.meta.dir, '../target')
+    const p = Bun.spawn([join(target, 'release/fog-server')], {
+      env: { FOG_ADDR: host, FOG_DB: join(dir, 'relay.db'), FOG_BLOBS: join(dir, 'blobs'), FOG_POW_BITS: '3', FOG_STUN: 'off' },
+      stdout: 'ignore', stderr: 'inherit',
+    })
+    procs.add(p)
+    await until(() => fetch(origin).then(() => true, () => false), 'local relay')
+    return p
+  }
+  const launch = async (name: string) => {
+    let seq = 0
+    const calls = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>()
+    const ready = Promise.withResolvers<void>()
+    const p = Bun.spawn([process.execPath, import.meta.path, 'client', join(dir, name)], {
+      env: { ...process.env, FOG_SERVER: origin }, stdout: 'inherit', stderr: 'inherit',
+      ipc(msg: any) {
+        if (msg.ready) return ready.resolve()
+        const job = calls.get(msg.seq)!
+        calls.delete(msg.seq)
+        if (msg.error) job.reject(new Error(msg.error))
+        else job.resolve(msg.result)
+      },
+    })
+    procs.add(p)
+    void p.exited.then(() => {
+      const err = new Error(name + ' exited')
+      ready.reject(err)
+      calls.forEach((call) => call.reject(err))
+    })
+    await ready.promise
+    const call = (op: string, ...args: any[]) => new Promise<any>((resolve, reject) => {
+      const n = ++seq
+      const timer = setTimeout(() => reject(new Error(name + ' timed out on ' + op)), 60_000)
+      calls.set(n, { resolve: (v) => { clearTimeout(timer); resolve(v) }, reject: (e) => { clearTimeout(timer); reject(e) } })
+      p.send({ seq: n, op, args })
+    })
+    return {
+      call, stop: async () => { p.kill(); await p.exited },
+      info: (g: string, peer?: string) => call('info', g, peer),
+      wait: (g: string, label: string, test: (s: any) => boolean) => until(async () => test(await call('info', g)), name + ' ' + label),
+    }
+  }
+  try {
+    let server = await relay()
+    let a = await launch('alice')
+    const b = await launch('bob')
+    let c = await launch('carol')
+    const [alice, bob, carol] = await Promise.all([a, b, c].map((p) => p.call('register')))
+    const g = await a.call('create', 'Team', [bob, carol])
+    for (const p of [b, c]) {
+      await p.wait(g, 'invitation', (s) => s.group?.v === 1)
+      await p.call('accept', g)
+    }
+    assert.equal(await a.call('leave', g), false)
+    server.kill()
+    await server.exited
+    await a.wait(g, 'offline', (s) => s.conn !== 'online')
+    await a.call('checkpoint', g)
+    await a.call('change', g, { remove: [carol] })
+    assert.ok((await a.info(g)).pending >= 2)
+    // Simulate a crash between the durable enqueue and the local chat write.
+    await a.call('loseChatWrite', g)
+    await a.stop()
+    server = await relay()
+    a = await launch('alice')
+    assert.equal(await a.call('register'), alice)
+    assert.ok(!(await a.info(g)).group.members.includes(carol))
+    await c.wait(g, 'removal after sender restart', (s) => s.group?.left)
+    await b.wait(g, 'updated roster', (s) => s.group?.members.length === 2)
+    await a.call('change', g, { add: [carol] })
+    await c.wait(g, 'reinstate', (s) => s.group?.v === 3 && !s.group.left)
+    assert.equal(await b.call('say', g, 'Welcome back'), 'sent')
+    await c.wait(g, 'message after rejoin', (s) => s.texts.includes('Welcome back'))
+    console.log('ok  offline removal, restart, reinvite and delivery')
+
+    const mixed = await a.call('create', 'Mixed', [bob, carol])
+    for (const p of [b, c]) {
+      await p.wait(mixed, 'mixed invite', (s) => !!s.group)
+      await p.call('accept', mixed)
+    }
+    // Bob has heard from an upgraded device of Carol's before. Alice has not.
+    await c.call('legacy', bob)
+    await c.call('say', mixed, 'Before upgrading')
+    await a.wait(mixed, 'legacy message', (s) => s.texts.includes('Before upgrading'))
+    await b.wait(mixed, 'legacy message', (s) => s.texts.includes('Before upgrading'))
+    await a.call('change', mixed, { promote: bob })
+    await b.wait(mixed, 'promoted on new client', (s) => s.group.admins?.includes(bob))
+    await c.wait(mixed, 'retired on old client', (s) => s.group.left && !s.group.grant)
+    assert.ok((await a.info(mixed)).awaiting.includes(carol))
+    await a.call('say', mixed, 'Held through update')
+    await b.wait(mixed, 'unaffected recipient', (s) => s.texts.includes('Held through update'))
+    assert.deepEqual((await a.info(mixed)).last.pending, [carol])
+    assert.ok(!(await c.info(mixed)).texts.includes('Held through update'))
+    await b.call('change', mixed, { name: 'Newest proof' })
+    await a.wait(mixed, 'delegated proof', (s) => s.name === 'Newest proof')
+    // Wait for the old client to consume and ack even the updates it ignored.
+    // Otherwise the relay itself can give the upgrade a fresh roster on boot.
+    const inbox = new Database(join(dir, 'relay.db'), { readonly: true })
+    try {
+      await until(async () => !inbox.query('SELECT 1 FROM messages WHERE recipient = ? LIMIT 1').get(carol), 'legacy relay acks')
+    } finally { inbox.close() }
+    await c.stop()
+    await a.call('hold', carol)
+    c = await launch('carol')
+    await c.call('register')
+    await c.wait(mixed, 'waiting for proof', (s) => s.recovering)
+    assert.equal(await b.call('say', mixed, 'While waiting'), 'sent')
+    await c.wait(mixed, 'held until verified', (s) => s.waiting === 1 && !s.texts.includes('While waiting'))
+    await a.call('release')
+    await c.wait(mixed, 'automatic upgrade with proof signed by admin', (s) => !s.recovering && s.name === 'Newest proof' && !s.group.left && !s.waiting && s.texts.includes('Held through update') && s.texts.includes('While waiting'))
+    await a.wait(mixed, 'upgrade acknowledgment', (s) => !s.last.pending.length && s.last.counts.delivered === 2)
+    console.log('ok  mixed versions, recovered signed roster, waiting delivery and receipts')
+
+    // Refuse one sealed request. Only that account should see another send
+    // after the sender restarts, even if a receipt was lost.
+    await a.call('fail', carol)
+    assert.equal(await a.call('say', mixed, 'Partially sent'), 'failed')
+    await b.wait(mixed, 'successful partial send', (s) => s.texts.includes('Partially sent'))
+    assert.deepEqual((await a.info(mixed)).last.pending, [carol])
+    assert.deepEqual((await a.call('attempts')).sort(), [bob, carol].sort())
+    await a.stop()
+    a = await launch('alice')
+    await a.call('register')
+    await c.wait(mixed, 'retry across restart', (s) => s.texts.includes('Partially sent'))
+    await a.wait(mixed, 'both receipts', (s) => s.last.counts.delivered === 2 && !s.last.pending.length)
+    assert.deepEqual(await a.call('attempts'), [carol])
+    await a.call('change', mixed, { remove: [carol] })
+    await c.wait(mixed, 'real removal', (s) => s.group.left)
+    assert.deepEqual((await a.info(mixed)).last.recipients.sort(), [bob, carol].sort())
+    console.log('ok  original recipients and partial send across restart')
+
+    // When the owner transfers and immediately leaves, no current member may
+    // have both the new software and the proof. The successor can still update.
+    const handoff = await a.call('create', 'Successor', [carol])
+    await c.wait(handoff, 'invitation for handoff', (s) => !!s.group)
+    await c.call('accept', handoff)
+    await c.call('legacy')
+    await c.call('say', handoff, 'Ready')
+    await a.wait(handoff, 'legacy member before handoff', (s) => s.texts.includes('Ready'))
+    // The only roster 0.6 sees is the retirement at promotion, one version
+    // earlier than the signed transfer it needs when it updates.
+    await a.call('change', handoff, { promote: carol })
+    await c.wait(handoff, 'handoff retirement', (s) => s.group.left && !s.group.grant)
+    await a.call('change', handoff, { transfer: carol })
+    assert.equal(await a.call('leave', handoff), true)
+    await c.wait(handoff, 'departure before upgrade', (s) => s.group.gone?.includes(alice))
+    await c.stop()
+    c = await launch('carol')
+    await c.call('register')
+    await c.wait(handoff, 'ownership restored', (s) => s.group?.owner === carol && !s.group.left && s.group.members.length === 1)
+    await a.wait(handoff, 'former owner remains out', (s) => s.group.left && !s.group.members.includes(alice))
+    assert.ok((await c.info(mixed)).group.left)
+    console.log('ok  successor upgrades after outgoing owner leaves')
+
+    const thread = await a.call('thread', g, 'Plans')
+    await b.wait(g, 'discussion thread', (s) => s.threads?.[thread]?.name === 'Plans')
+    await a.call('change', g, { promote: bob })
+    await b.wait(g, 'promotion', (s) => s.group?.admins?.includes(bob))
+    await a.stop()
+    await b.call('change', g, { name: 'Team 2' })
+    await b.call('renameThread', g, thread, 'Admin plans')
+    await c.wait(g, 'thread renamed by an admin', (s) => s.threads?.[thread]?.name === 'Admin plans')
+    await c.wait(g, 'admin update', (s) => s.name === 'Team 2')
+    a = await launch('alice')
+    await a.call('register')
+    await a.wait(g, 'admin update while offline', (s) => s.name === 'Team 2' && s.threads?.[thread]?.name === 'Admin plans')
+    await a.call('change', g, { transfer: carol })
+    await b.wait(g, 'handoff', (s) => s.group?.owner === carol)
+    await c.wait(g, 'handoff', (s) => s.group?.owner === carol)
+    await assert.rejects(a.call('change', g, { name: 'Not allowed' }))
+    await c.call('change', g, { demote: bob })
+    await b.wait(g, 'demotion', (s) => !s.group.admins.includes(bob))
+    await assert.rejects(b.call('change', g, { name: 'Not allowed' }))
+    console.log('ok  delegated edit with owner offline, transfer and revocation')
+
+    const declined = await a.call('create', 'Unsolicited', [carol])
+    await c.wait(declined, 'request', (s) => s.request)
+    await a.call('change', declined, { transfer: carol })
+    await c.wait(declined, 'handoff before accepting', (s) => s.group?.owner === carol && s.request)
+    await c.call('remove', declined)
+    assert.equal((await c.info(declined)).group, undefined)
+    assert.equal((await c.info(declined)).pending, 0)
+
+    const deleted = await a.call('create', 'Old group', [bob, carol])
+    const delayed = await a.call('create', 'Delayed group', [bob])
+    await c.wait(deleted, 'invite before deletion', (s) => !!s.group)
+    await c.call('accept', deleted)
+    await b.wait(delayed, 'original invite', (s) => !!s.group)
+    await b.call('accept', delayed)
+    server.kill()
+    await server.exited
+    for (const p of [a, c]) await p.wait(deleted, 'offline again', (s) => s.conn !== 'online')
+    await c.call('remove', deleted)
+    assert.ok((await c.info(deleted)).pending >= 1)
+    await c.stop()
+    await a.call('change', deleted, { name: 'Queued before the departure' })
+    assert.equal(await a.call('say', delayed, 'Before invitation'), 'failed')
+    await a.call('change', delayed, { add: [carol] })
+    server = await relay()
+    await a.wait(deleted, 'rename queued at relay', (s) => !s.pending)
+    c = await launch('carol')
+    assert.equal(await c.call('register'), carol)
+    await a.wait(deleted, 'leave delivered after deletion', (s) => !s.group.members.includes(carol))
+    await b.wait(delayed, 'pending message', (s) => s.texts.includes('Before invitation'))
+    await c.wait(delayed, 'later invitation', (s) => !!s.group)
+    assert.equal((await c.info(deleted)).group, undefined)
+    assert.deepEqual((await c.info(delayed)).texts, [])
+    await a.call('change', deleted, { add: [carol] })
+    await c.wait(deleted, 'new request after voluntary departure', (s) => s.request && s.group && !s.group.left)
+    await c.call('accept', deleted)
+    console.log('ok  delayed chat deletion, voluntary rejoin and original audience on retry')
+
+    // Exercise the public API with an isolated account and a restricted allowlist.
+    const api = 'http://' + freeHost()
+    const botDir = join(dir, 'bot')
+    const bot = (op: string, ...args: string[]) => {
+      const p = Bun.spawn([process.execPath, join(import.meta.dir, '../bot/main.ts'), op, '--dir', botDir, '--server', origin, '--port', new URL(api).port, ...args], {
+        stdout: 'ignore', stderr: 'inherit',
+      })
+      procs.add(p)
+      return p
+    }
+    assert.equal(await bot('init', '--name', 'Helper').exited, 0)
+    const token = (await Bun.file(join(botDir, 'token')).text()).trim()
+    const helper = bot('run', '--allow', [alice, bob].join(','))
+    await until(async () => fetch(api + '/health').then(async (r) => (await r.json()).connected, () => false), 'bot API')
+    const request = async (method: string, route: string, data?: unknown, status = 200) => {
+      const response = await fetch(api + '/v1/' + route, { method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(data) })
+      const result = await response.json()
+      assert.equal(response.status, status, method + ' ' + route + ' ' + JSON.stringify(result))
+      return result
+    }
+    const me = await request('GET', 'me')
+    const created = await request('POST', 'groups', { name: 'Test bot', members: [alice, bob] })
+    const route = 'chats/' + encodeURIComponent(created.id)
+    assert.equal(created.owner, me.id)
+    assert.equal((await request('POST', route + '/leave', {}, 409)).error, 'transfer_required')
+    assert.deepEqual((await request('PATCH', route, { promote: bob })).admins, [bob])
+    assert.deepEqual((await request('PATCH', route, { demote: bob })).admins, [])
+    await request('PATCH', route, { promote: bob, transfer: alice }, 400)
+    await request('PATCH', route, { add: [carol] }, 403)
+    assert.equal((await request('PATCH', route, { transfer: alice })).owner, alice)
+    await a.wait(created.id, 'bot handoff', (s) => s.group?.owner === alice)
+    await a.call('accept', created.id)
+    await request('PATCH', route, { name: 'No longer owner' }, 403)
+    await a.call('change', created.id, { promote: me.id })
+    await until(async () => (await request('GET', route)).admins.includes(me.id), 'bot promotion')
+    await request('PATCH', route, { transfer: bob }, 403)
+    await request('PATCH', route, { remove: [alice] }, 403)
+    await request('PATCH', route, { name: 'Admin edit', remove: [bob] })
+    await b.wait(created.id, 'bot removal', (s) => s.group?.left)
+    await request('POST', route + '/leave')
+    await a.wait(created.id, 'bot departure', (s) => s.group?.members.length === 1)
+    helper.kill()
+    await helper.exited
+    console.log('ok  bot API, allowlist, owner guard and delegated permissions')
+
+    const size = Number(process.env.FOG_GROUP_TEST_SIZE || MAX_GROUP)
+    assert.ok(size >= 52 && size <= MAX_GROUP)
+    const extras = offlineMembers(dir, size - 3)
+    const big = await a.call('create', 'Large group', [bob, carol, ...extras.map((a) => a.id)])
+    for (const p of [b, c]) {
+      await p.wait(big, 'large group invite', (s) => s.group?.members.length === size)
+      await p.call('accept', big)
+    }
+    assert.equal(await a.call('say', big, 'First'), 'sent')
+    await c.wait(big, 'initial sender key message', (s) => s.texts.includes('First'))
+    await until(async () => (await a.info(big, bob)).confirmed, 'sender key acknowledgement')
+    const before = await a.info(big, bob)
+    assert.equal(await a.call('say', big, 'Second'), 'sent')
+    await b.wait(big, 'steady-state sender key message', (s) => s.texts.includes('Second'))
+    const after = await a.info(big, bob)
+    assert.ok(after.sealed > before.sealed && before.key === after.key, JSON.stringify([before, after].map(({ supported, wrapped, access, confirmed, sealed, key }) => ({ supported, wrapped, access, confirmed, sealed, same: key === after.key }))))
+    await b.call('loseReceivingKeys', big)
+    assert.equal(await a.call('say', big, 'Recover me'), 'sent')
+    await b.wait(big, 'pairwise recovery after losing local keys', (s) => s.texts.includes('Recover me'))
+    assert.equal(await a.call('say', big, 'Reprovision'), 'sent')
+    await b.wait(big, 'fresh key distribution', (s) => s.texts.includes('Reprovision'))
+    await until(async () => (await a.info(big, bob)).confirmed, 'new key acknowledgement')
+    assert.equal(await a.call('say', big, 'Private', { only: bob }), 'sent')
+    await b.wait(big, 'one-member delivery', (s) => s.texts.includes('Private'))
+    console.log('ok ', size, 'members, initial distribution and sealed sender key delivery')
+
+    const laptop = await launch('laptop')
+    await b.call('link', await laptop.call('linkCode'))
+    await laptop.call('linked')
+    assert.equal((await laptop.info(big)).key, undefined)
+    await b.call('alerts', big, 'mentions')
+    await laptop.wait(big, 'linked mentions only', (s) => s.alerts === 'mentions')
+    await laptop.call('mute', big, Date.now() + 60000)
+    await b.wait(big, 'linked mute', (s) => s.alerts === 'mute')
+    await b.call('mute', big, 0)
+    await laptop.wait(big, 'linked unmute', (s) => s.alerts === 'mentions')
+    await b.call('say', big, 'Message for Alice', { only: alice })
+    await laptop.wait(big, 'linked private audience', (s) => s.last?.relayed && s.last.status === 'sent' && s.last.recipients.length === 1 && s.last.recipients[0] === alice)
+    console.log('ok  linked notification preferences and private audience')
+    assert.equal(await a.call('say', big, 'New device'), 'sent')
+    await laptop.wait(big, 'distribution for newly linked device', (s) => s.texts.includes('New device'))
+    const oldAccess = (await a.info(big, bob)).access
+    await b.call('unlink', (await laptop.info(big)).device)
+    await b.wait(big, 'unlink', (s) => s.devices === 1)
+    await until(async () => (await a.info(big, bob)).access > oldAccess, 'updated sealed delivery key')
+    const prior = (await a.info(big)).key
+    assert.equal(await a.call('say', big, 'Device list changed'), 'sent')
+    await b.wait(big, 'delivery after unlink', (s) => s.texts.includes('Device list changed'))
+    assert.equal(await a.call('say', big, 'After unlink'), 'sent')
+    await c.wait(big, 'rotation after unlink', (s) => s.texts.includes('After unlink'))
+    const unlinkKey = (await a.info(big)).key
+    assert.ok(unlinkKey && unlinkKey !== prior)
+    await a.call('hold', carol)
+    const rename = a.call('change', big, { name: 'Large group 2' })
+    await b.wait(big, 'earlier roster delivery', (s) => s.name === 'Large group 2')
+    assert.equal(await b.call('say', big, 'Racing reply'), 'sent')
+    await c.wait(big, 'deferred reply', (s) => s.waiting === 1 && s.name === 'Large group' && !s.texts.includes('Racing reply'))
+    await c.stop()
+    c = await launch('carol')
+    assert.equal(await c.call('register'), carol)
+    assert.equal((await c.info(big)).waiting, 1)
+    await a.call('release')
+    await rename
+    await c.wait(big, 'message racing the signed update', (s) => s.name === 'Large group 2' && !s.waiting && s.texts.includes('Racing reply'))
+    console.log('ok  a reply that overtakes the signed roster survives a restart and arrives after verification')
+    await a.call('change', big, { remove: [carol] })
+    await c.wait(big, 'large group removal', (s) => s.group.left)
+    assert.equal(await a.call('say', big, 'Rotated'), 'sent')
+    await b.wait(big, 'new chain', (s) => s.texts.includes('Rotated'))
+    assert.notEqual((await a.info(big)).key, unlinkKey)
+    const broadcasts = ['First', 'Second', 'Recover me', 'Reprovision', 'New device', 'Device list changed', 'After unlink']
+    assert.deepEqual((await c.info(big)).texts, [...broadcasts, 'Racing reply'])
+    await verifyOffline(dir, extras, alice, big, [...broadcasts, 'Rotated'])
+    console.log('ok  linked device provisioning, removal, key rotation and private delivery')
+  } finally {
+    for (const p of procs) if (p.exitCode === null && !p.signalCode) p.kill()
+    await Promise.all([...procs].map((p) => p.exited))
+    rmSync(dir, { recursive: true, force: true })
+  }
+}

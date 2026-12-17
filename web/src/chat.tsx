@@ -1,21 +1,22 @@
 // The conversation view: header, message list, composer (text, emoji, files, voice), dialogs.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as fog from './fog'
+import { hasMention } from './chatPreferences'
 import { chatAvatar, chatTitle, msgStatus, others, personName, SAVED, timerLabel, useFog, type Chat, type LinkPreview, type Msg, type Poll } from './fog'
 import { MAX_GROUP_CALL, startCall, startGroupCall } from './call'
 import { fmtDur, fmtSize, MAX_FILE, MAX_NOTE, previewThumb, record, recordVideoNote, type Att, type Recording, type VideoNoteRec } from './media'
 import { Bubble, dayLabel, fullDate, MediaViewer, snippet, Sticker, sysText, Ticks, TextViewer } from './bubble'
-import { Avatar, BotBadge, Button, copy, Dialog, Icon, IconButton, Menu, MenuItem, Spinner, type MenuAt } from './ui'
+import { Avatar, BotBadge, Button, copy, Dialog, Icon, IconButton, InboxProgress, Menu, MenuItem, Spinner, type MenuAt } from './ui'
 
 const REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🙏', '🔥']
 const PAGE = 80
 
 // ---------- chat pane ----------
-export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
+export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => void; onDelete: () => void }) {
   const chat = useFog((s) => s.chats[id])
+  const syncing = useFog((s) => !!s.sync)
   const person = useFog((s) => s.people[id])
   const people = useFog((s) => s.people)
-  const conn = useFog((s) => s.conn)
   const jump = useFog((s) => s.jump)
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
@@ -41,7 +42,8 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
   const [flash, setFlash] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
   const [search, setSearch] = useState<{ q: string; i: number } | null>(null)
-  const [info, setInfo] = useState<Msg | null>(null)
+  const [infoId, setInfo] = useState<string>()
+  const info = infoId && chat?.messages.find((m) => m.id === infoId)
   const [pinIdx, setPinIdx] = useState(0)
   const typing = chat?.typing && chat.typing.until > Date.now() ? chat.typing : null
   // Threads: the open one replaces the main conversation; its messages never show in the main one.
@@ -56,10 +58,11 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
   const [naming, setNaming] = useState<{ root?: Msg; rename?: string } | null>(null)
   const [threadList, setThreadList] = useState<MenuAt | null>(null)
   const me = fog.getState().me?.id
-  const canRename = !!th && (th.by === me || chat?.group?.owner === me)
+  const canRename = !!th && (th.by === me || (!!me && fog.manages(chat?.group, me)))
   // Mesh calls get heavy past a handful of people: everyone sends to everyone.
-  const groupCall = (video: boolean) =>
-    (chat?.group?.members.length ?? 0) > MAX_GROUP_CALL ? fog.toast(`Group calls are for up to ${MAX_GROUP_CALL} people`) : startGroupCall(id, video)
+  const memberCount = chat?.group ? fog.activeMembers(chat.group).length : 0
+  const canCallGroup = !!chat?.group && !chat.group.left && !chat.request && memberCount > 1 && memberCount <= MAX_GROUP_CALL
+  const groupCall = (video: boolean) => canCallGroup && startGroupCall(id, video)
   const count = msgs.length
   const prevCount = useRef(count)
 
@@ -148,8 +151,8 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
   const rootOf = (mid: string) => Object.values(chat.threads ?? {}).find((t) => t.root === mid)
   const sel = selected ? chat.messages.filter((m) => selected.has(m.id)) : []
   const subtitle =
-    conn !== 'online'
-      ? 'Connecting…'
+    chat.recovering
+      ? 'Restoring group access…'
       : typing
         ? chat.group
           ? `${personName(typing.by, people[typing.by])} is typing…`
@@ -161,7 +164,7 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
           : person?.bot
             ? `bot${person.username ? ` · @${person.username}` : ''}`
           : chat.group
-          ? `${chat.group.members.length} members`
+          ? `${memberCount} ${memberCount === 1 ? 'member' : 'members'}`
           : person?.name && person.username
             ? `@${person.username}`
             : 'End-to-end encrypted'
@@ -259,7 +262,7 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
               <IconButton icon="phone" label="Voice call" onClick={() => startCall(id, false)} />
             </>
           )}
-          {chat.group && !chat.group.left && !chat.request && (
+          {canCallGroup && (
             <>
               <IconButton icon="video" label="Group video call" onClick={() => groupCall(true)} />
               <IconButton icon="phone" label="Group voice call" onClick={() => groupCall(false)} className="max-sm:hidden" />
@@ -279,6 +282,8 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
           <IconButton icon="info" label="Chat info" onClick={onInfo} className="max-sm:hidden" />
         </header>
       )}
+      <InboxProgress mobile />
+      {!fog.isLocalChat(id) && <SyncBanner chat={chat} />}
       {!!chat.pins?.length && !selected && !th && (
         <PinnedBar
           chat={chat}
@@ -306,7 +311,7 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
           }}
           className="scroll-thin absolute inset-0 overflow-x-hidden overflow-y-auto"
         >
-          <div role="log" aria-live="polite" aria-label="Messages" className="flex min-h-full flex-col justify-end px-2 py-3 sm:px-4 lg:px-5">
+          <div role="log" aria-live={syncing ? 'off' : 'polite'} aria-label="Messages" className="flex min-h-full flex-col justify-end px-2 py-3 sm:px-4 lg:px-5">
             {th?.root && byId(th.root) && (
               <button onClick={() => fog.jumpTo(th.root!)} className="mb-3 self-center rounded-2xl bg-black/20 px-4 py-2 text-left text-[13.5px] text-white backdrop-blur-md transition hover:bg-black/30 dark:bg-white/10">
                 <span className="block opacity-75">Thread started from</span>
@@ -336,7 +341,7 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
                       Unread messages
                     </div>
                   )}
-                  {m.sys?.k === 'call' ? (
+                  {m.sys?.k === 'call' && (!m.sys.call?.group || canCallGroup) ? (
                     <button
                       onClick={() => (m.sys!.call!.group ? groupCall(!!m.sys!.call!.video) : startCall(id, !!m.sys!.call!.video))}
                       title="Call back"
@@ -357,7 +362,7 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
                       replied={byId(m.reply)}
                       joinPrev={!!near(prev) && m.id !== firstUnread}
                       joinNext={!!near(next) && next?.id !== firstUnread}
-                      fresh={m.ts > mountedAt.current}
+                      fresh={!syncing && m.ts > mountedAt.current}
                       flash={flash === m.id}
                       lifted={menu?.touch === true && menu.m.id === m.id}
                       selecting={!!selected}
@@ -396,7 +401,7 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
         )}
       </div>
 
-      {chat.request ? (
+      {chat.request && (!left || chat.recovering) ? (
         <RequestBar chat={chat} title={title} />
       ) : !chat.group && fog.isBlocked(id) ? (
         <div data-slide className="flex shrink-0 items-center justify-center gap-3 border-t border-line bg-panel px-4 py-3 pb-[max(0.75rem,var(--safe-bottom))] text-sm text-muted">
@@ -405,10 +410,12 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
             Unblock
           </Button>
         </div>
+      ) : chat.recovering ? (
+        <RecoveringGroup id={id} />
       ) : left ? (
         <div data-slide className="flex shrink-0 items-center justify-center gap-3 border-t border-line bg-panel px-4 py-3 pb-[max(0.75rem,var(--safe-bottom))] text-sm text-muted">
           You're no longer a member of this group.
-          <Button kind="danger" className="h-9 px-3 text-sm" onClick={() => fog.deleteChat(id)}>
+          <Button kind="danger" className="h-9 px-3 text-sm" onClick={onDelete}>
             Delete chat
           </Button>
         </div>
@@ -491,7 +498,7 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
             />
           )}
           <MenuItem icon="forward" label="Forward" onClick={() => (setForwarding([menu.m.id]), setMenu(null))} />
-          {menu.m.mine && !fog.isLocalChat(id) && <MenuItem icon="info" label="Info" onClick={() => (setInfo(menu.m), setMenu(null))} />}
+          {menu.m.mine && !fog.isLocalChat(id) && <MenuItem icon="info" label="Info" onClick={() => (setInfo(menu.m.id), setMenu(null))} />}
           <MenuItem icon="select" label="Select" onClick={() => (setSelected(new Set([menu.m.id])), setMenu(null))} />
           <MenuItem icon="trash" label="Delete" danger onClick={() => (setDeleting([menu.m]), setMenu(null))} />
         </Menu>
@@ -533,7 +540,7 @@ export function ChatPane({ id, onInfo }: { id: string; onInfo: () => void }) {
         />
       )}
       {viewing && <MediaViewer chat={chat} start={viewing} onClose={() => setViewing(null)} />}
-      {info && <MessageInfo chat={chat} m={info} onClose={() => setInfo(null)} />}
+      {info && <MessageInfo chat={chat} m={info} onClose={() => setInfo(undefined)} />}
       {textFile?.att && <TextViewer a={textFile.att} onClose={() => setTextFile(null)} />}
       {files && (
         <AttachDialog
@@ -599,14 +606,14 @@ function NameThread({ initial, rename, onClose, onDone }: { initial: string; ren
 
 /** Shown instead of the composer for message requests (like Signal). */
 function RequestBar({ chat, title }: { chat: Chat; title: string }) {
-  const sender = chat.group ? chat.group.owner : chat.id
+  const sender = chat.group ? chat.group.invitedBy ?? chat.group.owner : chat.id
   return (
     <div data-slide className="shrink-0 border-t border-line bg-panel px-4 pt-3 pb-[max(0.75rem,var(--safe-bottom))]">
       <p className="mx-auto max-w-xl text-center text-sm text-muted">
         {chat.group ? `${personName(sender)} added you to “${title}”.` : `${title} wants to message you.`} They won't know you've seen their messages until you accept.
       </p>
       <div className="mx-auto mt-3 flex max-w-xl gap-2">
-        <Button kind="soft" className="flex-1 !text-danger" onClick={() => fog.block(sender)}>
+        <Button kind="soft" className="flex-1 !text-danger" onClick={() => { fog.block(sender); if (chat.group) void fog.deleteChat(chat.id) }}>
           Block
         </Button>
         <Button kind="soft" className="flex-1" onClick={() => fog.deleteChat(chat.id)}>
@@ -652,33 +659,113 @@ function PinnedBar({ chat, idx, onOpen }: { chat: Chat; idx: number; onOpen: (id
   )
 }
 
+function RecoveringGroup({ id }: { id: string }) {
+  const online = useFog((s) => s.conn === 'online')
+  const [sent, setSent] = useState(false)
+  useEffect(() => {
+    if (!sent) return
+    const timer = setTimeout(() => setSent(false), 5000)
+    return () => clearTimeout(timer)
+  }, [sent])
+  return (
+    <div data-slide className="flex shrink-0 items-center justify-center gap-3 border-t border-line bg-panel px-4 py-3 pb-[max(0.75rem,var(--safe-bottom))] text-sm">
+      <div role="status">
+        <p className="font-semibold">{online ? 'Updating this group' : 'Waiting for connection'}</p>
+        <p className="text-muted">Fog will restore access when a member confirms the latest group details. You can keep using other chats.</p>
+      </div>
+      {online && <Button kind="soft" disabled={sent} className="shrink-0" onClick={() => { fog.recoverGroups(id); setSent(true) }}>{sent ? 'Retrying…' : 'Retry'}</Button>}
+    </div>
+  )
+}
+
+/** Keep delivery feedback visible while the composer stays usable offline. */
+function SyncBanner({ chat }: { chat: Chat }) {
+  const offline = useFog((s) => s.conn !== 'online')
+  const pending = useFog(() => fog.pendingGroupChanges(chat.id))
+  const [retrying, setRetrying] = useState(false)
+  const waiting = useMemo(() => {
+    const peers = new Set<string>()
+    let failed = 0
+    for (const m of chat.messages) {
+      if (!m.mine || m.relayed || m.status !== 'failed') continue
+      if (!m.sealFail && fog.canRetry(chat, m)) failed++
+      for (const peer of fog.outstanding(m)) if (chat.awaiting?.includes(peer)) peers.add(peer)
+    }
+    return { upgrades: peers.size, failed }
+  }, [chat])
+  if (chat.recovering || (chat.group?.left && !pending) || (!offline && !pending && !waiting.failed && !waiting.upgrades)) return null
+  const sync = pending > 0 || waiting.failed > 0
+  const label = offline ? 'Waiting for connection' : sync ? 'Changes syncing' : 'Waiting for Fog 0.7'
+  const detail = offline ? 'Fog will retry automatically.'
+    : pending ? `Updating ${pending} ${pending === 1 ? 'account' : 'accounts'}.`
+    : waiting.failed ? 'Unsent messages will retry automatically.'
+    : `${waiting.upgrades} ${waiting.upgrades === 1 ? 'member needs' : 'members need'} to update. Messages will send then.`
+  return (
+    <div className="flex shrink-0 items-center justify-center gap-3 border-b border-line bg-raised px-4 py-2 text-sm">
+      <Icon name={offline ? 'offline' : sync ? 'sync' : 'timer'} className="size-5 shrink-0 text-muted" />
+      <div role="status" className="min-w-0">
+        <span className="block font-medium">{label}</span>
+        <span className="block text-[13px] text-muted">{detail}</span>
+      </div>
+      {!offline && sync && (
+        <button className="shrink-0 rounded-lg px-2 py-1.5 font-semibold text-lamp hover:bg-hover disabled:opacity-60" disabled={retrying}
+          onClick={() => {
+            setRetrying(true)
+            void fog.retryGroupChanges(chat.id).finally(() => setRetrying(false))
+          }}>
+          {retrying ? 'Retrying…' : 'Retry'}
+        </button>
+      )}
+    </div>
+  )
+}
+
 function MessageInfo({ chat, m, onClose }: { chat: Chat; m: Msg; onClose: () => void }) {
   const people = useFog((s) => s.people)
-  const status = msgStatus(chat, m)
-  const label = { sending: 'Sending', sent: 'Sent to server', delivered: 'Delivered', read: 'Read', failed: 'Not sent' }
+  const online = useFog((s) => s.conn === 'online')
+  const status = msgStatus(chat, m, online)
+  const label = { waiting: 'Waiting for connection', sending: 'Sending', sent: 'Sent', delivered: 'Delivered', read: 'Read', failed: 'Not sent', upgrade: 'Waiting for update', left: 'No longer available' }
+  const { total, delivered, read } = fog.deliveryCount(m)
+  const recipients = fog.recipients(m).map((id) => ({ id, state: fog.recipientStatus(chat, m, id) }))
+  const order = { failed: 0, upgrade: 1, left: 2, sending: 3, sent: 4, delivered: 5, read: 6 }
+  recipients.sort((a, b) => order[a.state] - order[b.state])
   return (
-    <Dialog title="Message info" onClose={onClose} actions={<Button onClick={onClose}>Done</Button>}>
+    <Dialog title="Message info" onClose={onClose} actions={
+      <>
+        {online && !m.sealFail && fog.canRetry(chat, m) && <Button kind="ghost" onClick={() => void fog.retry(chat.id, m)}>Retry</Button>}
+        <Button onClick={onClose}>Done</Button>
+      </>
+    }>
       <p className="mt-1 rounded-xl bg-raised px-3 py-2 text-ink">
-        <span className="line-clamp-3">{snippet(m)}</span>
+        <span className="line-clamp-3 [overflow-wrap:anywhere]">{snippet(m)}</span>
       </p>
-      <p className="mt-3 text-sm">Sent {fullDate(m.ts)}</p>
+      <p className="mt-3 text-sm">{fullDate(m.ts)}</p>
       {m.ttl && <p className="text-sm">Disappears {timerLabel(m.ttl)} after it's read</p>}
       {!chat.group ? (
         <p className="mt-2 flex items-center gap-2 text-ink">
-          <Ticks status={status} /> {label[status ?? 'sent']}
+          <Ticks status={status} /> {status === 'sent' ? 'Sent to server' : label[status ?? 'sent']}
         </p>
       ) : (
-        <div className="mt-3 space-y-1">
-          {others(chat).map((p) => (
-            <div key={p} className="flex items-center gap-3 text-ink">
-              <Avatar id={p} name={personName(p, people[p])} src={people[p]?.avatar} size={32} />
-              <span className="min-w-0 flex-1 truncate">{personName(p, people[p])}</span>
-              <span className="flex items-center gap-1 text-sm text-muted">
-                <Ticks status={m.rc?.[p] ?? (m.status === 'sent' ? 'sent' : m.status)} />
-                {m.rc?.[p] === 'read' ? 'Read' : m.rc?.[p] === 'delivered' ? 'Delivered' : 'Sent'}
-              </span>
+        <div className="mt-4">
+          {fog.audience(m) ? (
+            <div role="status" className="flex flex-wrap items-center justify-between gap-1">
+              <span className="font-semibold text-ink">{total ? `Delivered to ${delivered} of ${total}` : 'No other recipients'}</span>
+              {total > 0 && <span className="text-sm">Read by {read}</span>}
             </div>
-          ))}
+          ) : <p className="text-sm">The original recipient list is unavailable for this older message. Only confirmed receipts are shown.</p>}
+          {m.relayed && status === 'failed' && <p className="mt-1 text-sm">The device that sent this message handles retries.</p>}
+          <div className="scroll-thin mt-2 max-h-[40dvh] space-y-1 overflow-y-auto">
+            {recipients.map(({ id, state }) => (
+              <div key={id} className="flex min-h-10 items-center gap-2.5 text-ink">
+                <Avatar id={id} name={personName(id, people[id])} src={people[id]?.avatar} size={32} />
+                <span className="min-w-0 flex-1 truncate">{personName(id, people[id])}</span>
+                <span className={`flex items-center gap-1 text-sm ${state === 'failed' ? 'text-danger' : 'text-muted'}`}>
+                  {state !== 'left' && <Ticks status={!online && state === 'failed' && !m.sealFail ? 'waiting' : state} />}
+                  {!online && state === 'failed' && !m.sealFail ? 'Waiting' : label[state]}
+                </span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </Dialog>
@@ -700,7 +787,7 @@ function Intro({ title, group }: { title: string; group: boolean }) {
 
 // ---------- dialogs ----------
 function DeleteDialog({ msgs, chat, title, onClose, onDone }: { msgs: Msg[]; chat: Chat; title: string; onClose: () => void; onDone: () => void }) {
-  const canEveryone = !chat.group?.left && msgs.every((m) => m.mine && m.status !== 'failed' && m.status !== 'sending')
+  const canEveryone = !chat.group?.left && msgs.every((m) => m.mine && (m.status !== 'failed' || !!m.audience?.length) && m.status !== 'sending')
   const [everyone, setEveryone] = useState(true)
   const n = msgs.length
   return (
@@ -1259,7 +1346,7 @@ function Composer(props: {
     setCmdBot(null)
     onSent()
     // In a group, a command is addressed to its bot (bots there may only answer when mentioned).
-    const men = members.filter((p) => (handle(p) && t.includes(handle(p)!)) || (t.startsWith('/') && p === toBot))
+    const men = members.filter((p) => hasMention(t, handle(p)) || (t.startsWith('/') && p === toBot))
     fog.sendMessage(id, t, { reply: reply?.id, men, link: link && link !== 'loading' ? link : undefined, th: thread ?? undefined })
     setLink(null)
     setDismissed(null)

@@ -19,7 +19,15 @@ export function openStore(dir: string): Store & { db: Database; gate?: (key: str
   // Attachment keys are uuids or blob-id.key-prefix: safe as file names once the key itself can't escape.
   const path = (k: string) => join(files, k.slice(4).replace(/[^A-Za-z0-9._-]/g, '_'))
   const isFile = (k: string) => k.startsWith('att:')
+  const commit = db.transaction((rows: ReadonlyMap<string, unknown>) => {
+    for (const [k, v] of rows) {
+      if (isFile(k)) throw new Error('Attachments must use the file store')
+      if (v === null) del.run(k)
+      else put.run(k, serialize(v, { binaryType: 'nodebuffer' }))
+    }
+  })
   const store: Store & { db: Database; gate?: (key: string) => boolean } = {
+    async batch(rows) { commit(rows) },
     db,
     async get(k) {
       if (isFile(k)) {

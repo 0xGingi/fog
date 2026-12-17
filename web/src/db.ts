@@ -20,7 +20,15 @@ const idb = () =>
   }))
 
 /** Somewhere else to keep the records instead of IndexedDB: the bot daemon (bot/store.ts) uses a folder. */
-export type Store = { get(key: string): Promise<unknown>; put(key: string, value: unknown): Promise<void>; del(key: string): Promise<void>; keys(): Promise<string[]>; clear(): Promise<void> }
+export type Store = {
+  get(key: string): Promise<unknown>
+  put(key: string, value: unknown): Promise<void>
+  del(key: string): Promise<void>
+  /** Commit all records together or leave every record unchanged. */
+  batch(records: ReadonlyMap<string, unknown>): Promise<void>
+  keys(): Promise<string[]>
+  clear(): Promise<void>
+}
 let store: Store | null = null
 export const useStore = (s: Store) => void (store = s)
 
@@ -106,12 +114,52 @@ const isSealed = (v: any): v is Sealed => v && typeof v === 'object' && v.__fog 
  * Converting a key for the lock (read, seal or unseal, write back) waits its turn the same way.
  */
 const queues = new Map<string, Promise<unknown>>()
-function inTurn<T>(key: string, f: () => Promise<T>): Promise<T> {
-  const run = (queues.get(key) ?? Promise.resolve()).then(f, f)
+function inTurn<T>(key: string | string[], f: () => Promise<T>): Promise<T> {
+  // Reserve every key together, before awaiting any prior write. Two overlapping
+  // batches cannot deadlock, and a single-key write cannot overtake a batch.
+  const keys = typeof key === 'string' ? [key] : key
+  const ready = typeof key === 'string' ? queues.get(key) ?? Promise.resolve() : Promise.all(keys.map((k) => queues.get(k)))
+  const run = ready.then(f)
   const tail = run.catch(() => {})
-  queues.set(key, tail)
-  void tail.then(() => queues.get(key) === tail && queues.delete(key))
+  for (const k of keys) queues.set(k, tail)
+  void tail.then(() => {
+    for (const k of keys) if (queues.get(k) === tail) queues.delete(k)
+  })
   return run
+}
+
+let generation = 0
+/** Save the chats and the key state used to open them together. Encrypt first,
+ * then open a single transaction with no async gaps between its writes. */
+export function kvBatch(records: ReadonlyMap<string, unknown>) {
+  const epoch = generation
+  const rows = new Map(records)
+  return inTurn([...rows.keys()], async () => {
+    try {
+      if (dek && migrating !== 'off') {
+        await Promise.all([...rows].map(async ([key, value]) => {
+          if (value !== null) rows.set(key, await seal(key, value))
+        }))
+      }
+      const db = store ? null : await idb()
+      if (epoch !== generation) throw new StorageError('Store cleared')
+      if (store) return await store.batch(rows)
+      await new Promise<void>((resolve, reject) => {
+        const tx = db!.transaction('kv', 'readwrite')
+        const table = tx.objectStore('kv')
+        tx.oncomplete = () => resolve()
+        tx.onabort = () => reject(tx.error)
+        try {
+          for (const [k, v] of rows) v === null ? table.delete(k) : table.put(v, k)
+        } catch (e) {
+          tx.abort()
+          reject(e)
+        }
+      })
+    } catch (e) {
+      throw new StorageError(String(e))
+    }
+  })
 }
 
 /** get (value omitted), put (value), or delete (null). Transparent encryption when the app lock is on. */
@@ -125,10 +173,15 @@ export async function kv<T>(key: string, value?: T | null): Promise<T | undefine
   }
   // Seal before opening the transaction: IndexedDB transactions don't survive awaiting other work.
   // While the lock is being turned off, new writes go in plaintext (the key is about to be dropped).
-  return inTurn(key, async () => raw<T>(key, value !== null && dek && key !== LOCK && migrating !== 'off' ? await seal(key, value) : value))
+  const epoch = generation
+  return inTurn(key, async () => {
+    const row = value !== null && dek && key !== LOCK && migrating !== 'off' ? await seal(key, value) : value
+    if (epoch === generation) return raw<T>(key, row)
+  })
 }
 
 export async function kvClear() {
+  generation++
   lockOn = Promise.resolve(false)
   dek = dekRaw = null
   migrating = null

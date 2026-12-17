@@ -44,6 +44,10 @@ const UPLOAD_BYTES_PER_IP_DAY: u64 = 32 * 1024 * 1024 * 1024;
 /// Free space the blob volume keeps (it holds the database too): uploads are refused before it fills.
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_QUEUED_PER_RECIPIENT: i64 = 10_000;
+// Bound both the work per client checkpoint and how far the relay can get ahead
+// of a phone saving its backlog. Older clients still get individual messages.
+const SYNC_PAGE: usize = 64;
+const SYNC_WINDOW: usize = 4;
 /// Bytes of undelivered messages per recipient.
 const MAX_QUEUED_BYTES: i64 = 256 * 1024 * 1024;
 /// One-time prekeys kept per device (the apps keep about 100 EC and 40 Kyber up there).
@@ -1055,6 +1059,9 @@ struct Auth {
     dkey: Option<String>,
     #[serde(default)]
     dsig: Option<String>,
+    /// Opt in to paged replay and acknowledgements of explicit message ids.
+    #[serde(default)]
+    sync: bool,
 }
 
 fn main_device() -> u32 {
@@ -1169,7 +1176,7 @@ async fn conn(app: Shared, mut sock: WebSocket, host: String, ip: IpAddr) -> Res
     // dead entry would look like an open app and its pushes would stop.
     let _leave = Leave { app: app.clone(), key: key.clone(), tx: tx.clone() };
 
-    let (username, registered, prekeys, kyber, upto) = {
+    let (username, registered, prekeys, kyber, upto, queued) = {
         let db = app.db.lock().unwrap();
         // Unlinked after authorize() but before it joined the online list (so unlinking couldn't end
         // it): it gets nothing. Checked under the same lock as the queue read, so from here on an
@@ -1189,26 +1196,26 @@ async fn conn(app: Shared, mut sock: WebSocket, host: String, ip: IpAddr) -> Res
             .map_err(|e| e.to_string())?;
         let _ = db.execute("UPDATE devices SET seen=? WHERE account=? AND id=?", params![now_ms(), me, device]);
         // The backlog is what's queued now; anything newer comes through the outbox.
-        let upto: i64 = db
-            .query_row("SELECT coalesce(max(id), 0) FROM messages WHERE recipient=? AND device=?", params![me, device], |r| r.get(0))
+        let (upto, queued): (i64, i64) = db
+            .query_row("SELECT coalesce(max(id), 0), count(*) FROM messages WHERE recipient=? AND device=?", params![me, device], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(|e| e.to_string())?;
-        (username.clone().flatten(), username.is_some(), prekeys, kyber, upto)
+        (
+            username.clone().flatten(),
+            username.is_some(),
+            prekeys,
+            kyber,
+            upto,
+            queued,
+        )
     };
-    send(&mut sock, json!({"t": "ready", "registered": registered, "device": device, "username": username, "prekeys": prekeys, "kyber": kyber, "pow": app.pow_bits, "trust": B64.encode(&app.trust_root)})).await?;
-    // A page (about a megabyte) at a time, so a full queue is never held in memory whole.
-    let mut after = 0;
-    'replay: while !end.is_cancelled() {
-        let page = queue_page(&app.db.lock().unwrap(), &me, device, after, upto).map_err(|e| e.to_string())?;
-        let Some(last) = page.last() else { break };
-        after = last["id"].as_i64().unwrap_or(upto);
-        for m in page {
-            // Unlinked (or replaced) partway through: the rest of the backlog isn't sent.
-            if end.is_cancelled() {
-                break 'replay;
-            }
-            send(&mut sock, m).await?;
-        }
+    let mut ready = json!({"t": "ready", "registered": registered, "device": device, "username": username, "prekeys": prekeys, "kyber": kyber, "pow": app.pow_bits, "trust": B64.encode(&app.trust_root)});
+    if auth.sync {
+        ready["sync"] = json!({"total": queued, "now": now_ms()});
     }
+    send(&mut sock, ready).await?;
+    let mut after = 0;
+    let mut replaying = queued > 0;
+    let mut outstanding = Vec::new();
     // A login for an account that doesn't exist yet stays only long enough to sign up.
     let mut signed_up = registered;
     let grace = tokio::time::sleep(SIGNUP_GRACE);
@@ -1216,6 +1223,33 @@ async fn conn(app: Shared, mut sock: WebSocket, host: String, ip: IpAddr) -> Res
 
     loop {
         tokio::select! {
+            // Keep reading RPCs while replaying. In particular pings, device
+            // lookups and acks must work before the last page reaches a phone.
+            // Live deliveries wait in rx until the login snapshot has been sent.
+            () = std::future::ready(()), if replaying && outstanding.len() < SYNC_WINDOW && !end.is_cancelled() => {
+                let page = queue_page(&app.db.lock().unwrap(), &me, device, after, upto).map_err(|e| e.to_string())?;
+                if let Some(last) = page.last() {
+                    after = last["id"].as_i64().unwrap_or(upto);
+                }
+                replaying = !page.is_empty() && after < upto;
+                if auth.sync {
+                    if !page.is_empty() {
+                        outstanding.push(after);
+                    }
+                    // A page can be empty when the remaining rows expired or
+                    // another connection acknowledged them during sign-in.
+                    if !end.is_cancelled() {
+                        send(&mut sock, json!({"t": "sync", "msgs": page, "done": !replaying})).await?;
+                    }
+                } else {
+                    for m in page {
+                        if end.is_cancelled() {
+                            break;
+                        }
+                        send(&mut sock, m).await?;
+                    }
+                }
+            },
             incoming = sock.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => {
                     // Link previews do network IO, so they run off the socket loop and reply via the outbox.
@@ -1242,13 +1276,16 @@ async fn conn(app: Shared, mut sock: WebSocket, host: String, ip: IpAddr) -> Res
                         }
                     }
                     let reply = handle(&app, &Ctx { me: &me, device, main: main_key.as_deref(), host: &host, nonce: &nonce, ip }, &text);
+                    if let Some(id) = reply["acked"].as_i64() {
+                        outstanding.retain(|last| *last != id);
+                    }
                     if let Err(e) = send(&mut sock, reply).await { break Err(e) }
                 }
                 Some(Ok(Message::Close(_))) | None => break Ok(()),
                 Some(Ok(_)) => {}
                 Some(Err(e)) => break Err(e.to_string()),
             },
-            out = rx.recv() => match out {
+            out = rx.recv(), if !replaying => match out {
                 // Ended while this was waiting: not sent (the next turn of the loop closes up).
                 Some(_) if end.is_cancelled() => {}
                 Some(text) => if let Err(e) = sock.send(Message::Text(text.into())).await { break Err(e.to_string()) },
@@ -1272,12 +1309,12 @@ async fn conn(app: Shared, mut sock: WebSocket, host: String, ip: IpAddr) -> Res
     }
 }
 
-/// Up to about a megabyte of a device's queue: messages after `after`, up to `upto`, oldest first.
+/// One bounded page of a device's queue after `after`, up to `upto`, oldest first.
 fn queue_page(db: &Connection, me: &str, device: u32, after: i64, upto: i64) -> rusqlite::Result<Vec<Value>> {
-    let mut st = db.prepare_cached("SELECT id, sender, sender_device, body, ts FROM messages WHERE recipient=? AND device=? AND id>? AND id<=? ORDER BY id LIMIT 500")?;
-    let mut rows = st.query(params![me, device, after, upto])?;
+    let mut st = db.prepare_cached("SELECT id, sender, sender_device, body, ts FROM messages WHERE recipient=? AND device=? AND id>? AND id<=? ORDER BY id LIMIT ?")?;
+    let mut rows = st.query(params![me, device, after, upto, SYNC_PAGE as i64])?;
     let (mut page, mut bytes) = (vec![], 0);
-    while bytes < 1024 * 1024 {
+    while bytes < 256 * 1024 {
         let Some(r) = rows.next()? else { break };
         let from: String = r.get(1)?;
         let body: String = r.get(3)?;
@@ -1373,6 +1410,7 @@ enum Req {
         call: bool,
     },
     Ack { id: i64 },
+    AckBatch { ids: Vec<i64> },
     /// Reserve a one-time slot to upload an encrypted attachment of at most `size` bytes.
     Upload {
         size: u64,
@@ -1449,7 +1487,7 @@ fn handle(app: &App, cx: &Ctx, text: &str) -> Value {
         // Roomy: an older app whose clock runs fast renews before every sealed send. Minting one is cheap.
         Req::Cert => ("cert", 1.0, 60.0),
         Req::Access { .. } => ("access", 0.1, 10.0),
-        Req::Ack { .. } => ("ack", 50.0, 2000.0),
+        Req::Ack { .. } | Req::AckBatch { .. } => ("ack", 50.0, 2000.0),
         Req::Push { .. } => ("push", 0.2, 10.0),
         Req::Away { .. } => ("away", 1.0, 60.0),
         Req::Backup { .. } => ("backup", 0.01, 10.0),
@@ -1460,7 +1498,7 @@ fn handle(app: &App, cx: &Ctx, text: &str) -> Value {
     }
     // Keys are free to make, so everything but signing up needs a registered (proof-of-work) account,
     // and the lookups worth scripting (usernames, prekey bundles) are also capped per network.
-    if !matches!(rpc.req, Req::Keys { .. } | Req::Ack { .. }) && !is_registered(app, me) {
+    if !matches!(rpc.req, Req::Keys { .. } | Req::Ack { .. } | Req::AckBatch { .. }) && !is_registered(app, me) {
         return json!({"rid": rpc.rid, "error": "not_registered"});
     }
     if !device_exists(app, me, cx.device) {
@@ -1679,6 +1717,24 @@ fn rpc_db(db: &Connection, app: &App, cx: &Ctx, req: Req) -> Result<Value, Strin
         Req::Ack { id } => {
             db.execute("DELETE FROM messages WHERE id=? AND recipient=? AND device=?", params![id, me, cx.device]).map_err(e)?;
             Ok(json!({}))
+        }
+        Req::AckBatch { ids } => {
+            // Never delete through a high water mark. A client acknowledges
+            // only the exact ids committed locally, scoped to this device.
+            if ids.is_empty() || ids.len() > SYNC_PAGE || ids.iter().any(|id| *id <= 0) {
+                return Err("bad ack".into());
+            }
+            let tx = db.unchecked_transaction().map_err(e)?;
+            {
+                let mut del = tx
+                    .prepare_cached("DELETE FROM messages WHERE id=? AND recipient=? AND device=?")
+                    .map_err(e)?;
+                for id in &ids {
+                    del.execute(params![id, me, cx.device]).map_err(e)?;
+                }
+            }
+            tx.commit().map_err(e)?;
+            Ok(json!({ "acked": ids.last() }))
         }
         Req::Devices => {
             let mut st = db.prepare("SELECT id, name, created, seen, keys IS NOT NULL FROM devices WHERE account=? ORDER BY id").map_err(e)?;
@@ -2198,7 +2254,7 @@ mod tests {
             let page = queue_page(&db, "bob", 1, after, upto).unwrap();
             let Some(last) = page.last() else { break };
             after = last["id"].as_i64().unwrap();
-            assert!(page.len() <= 5, "about a megabyte a page");
+            assert!(page.len() <= 2, "one large body can cross the page limit");
             got.extend(page.iter().map(|m| m["id"].as_i64().unwrap()));
             pages += 1;
         }
@@ -2315,6 +2371,47 @@ mod tests {
         let end = tokio_util::sync::CancellationToken::new();
         app.online.lock().unwrap().insert(key.into(), Online { tx: tx.clone(), end: end.clone(), away: false });
         (tx, rx, end)
+    }
+
+    #[test]
+    fn replay_acknowledges_only_the_supplied_ids_on_this_device() {
+        let app = test_app();
+        let db = app.db.lock().unwrap();
+        let cx = Ctx {
+            me: "alice",
+            device: 2,
+            main: None,
+            host: "localhost",
+            nonce: "",
+            ip: "127.0.0.1".parse().unwrap(),
+        };
+        for (to, device) in [("alice", 1), ("bob", 2)] {
+            db.execute(
+                "INSERT INTO messages(recipient,device,sender,body,ts) VALUES(?,?,'','other',0)",
+                params![to, device],
+            )
+            .unwrap();
+        }
+        for _ in 0..=SYNC_PAGE {
+            db.execute("INSERT INTO messages(recipient,device,sender,body,ts) VALUES('alice',2,'','queued',0)", []).unwrap();
+        }
+        let page = queue_page(&db, "alice", 2, 0, 1000).unwrap();
+        assert_eq!(page.len(), SYNC_PAGE);
+        assert_eq!(page[0]["id"], 3);
+        let ack = |ids| rpc_db(&db, &app, &cx, Req::AckBatch { ids });
+        assert!(ack(vec![]).is_err());
+        assert!(ack(vec![3; SYNC_PAGE + 1]).is_err());
+        assert!(ack(vec![4, 0]).is_err());
+        assert_eq!(ack(vec![1, 2, 3, 5]).unwrap()["acked"], 5);
+        assert!(ack(vec![3, 5]).is_ok());
+        let remaining: Vec<i64> = db
+            .prepare("SELECT id FROM messages WHERE id <= 6 ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(remaining, [1, 2, 4, 6]);
     }
 
     #[test]

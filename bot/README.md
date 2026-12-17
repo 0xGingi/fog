@@ -37,10 +37,10 @@ With an allowlist, the bot only exists for the people on it. Everyone else:
 - never appears in the API: no events, chats or history, and the bot can't write to them (`403 not_allowed`);
 - can't add the bot to a group, or be in one with it. The bot takes part only in groups owned by someone on the
   list in which **every** member is on the list. Everything the bot posts in a group is encrypted to every member,
-  so if the owner adds someone who isn't on the list, the bot goes quiet there: the group drops out of
+  so if an admin or the owner adds someone who isn't on the list, the bot goes quiet there: the group drops out of
   `GET /v1/chats` and events, the newcomer gets no receipts or profile, and posting answers `403 not_allowed`
   ("this group has members who aren't on the bot's allowlist"). It comes back by itself once they leave, are
-  removed, or are added to the list. The bot can still leave such a group, or remove them if it owns it.
+  removed, or are added to the list. The bot can still leave such a group, or remove them if its role permits it.
 - never shows up inside other people's messages either: replies to them keep only the message id, their reactions,
   thread names and mentions are left out, and the API never gives their name (only their public @username).
 
@@ -160,9 +160,10 @@ oldest are dropped. Chat history keeps the last 2,000 messages of each chat.
   "poll": { "question": "…", "options": ["…", "…"], "multiple": false } }
 ```
 
-Answers `{message}` (and `messages` when several files went out). If it couldn't be delivered right now
-(the bot is offline, or the other side unreachable), the answer is `202` with `queued: true`: the message
-is kept and resent when the bot reconnects, and you can still edit it by its id. Text is up to 65,536
+Answers `{message}` (and `messages` when several files went out). A `202` response with `queued: true`
+means the bot kept the message. You can still edit it by its id. Fog retries temporary failures and
+resumes on reconnect. In groups, retries target only outstanding recipients from the original send
+who have remained in the group. Text is up to 65,536
 UTF-16 code units (JavaScript string length). `only_to` is ignored in DMs. Markdown covers headings, bold,
 italic, strikethrough, `||spoilers||`, inline code, fenced code with a language, lists (nested, numbered,
 `[ ]` tasks), quotes, tables and links (a link whose text isn't its address asks before opening). A backslash shows the next character as itself (`\*`, `\_`, `\#`).
@@ -199,7 +200,7 @@ Messages in a thread carry `thread`, and don't show in the main conversation.
 |---|---|
 | `GET /v1/chats/{chat}/threads` | `{threads: [{id, name, message_id?, by}]}` |
 | `POST /v1/chats/{chat}/threads` | `{name, message_id?}` starts one; answers `{thread}` |
-| `PATCH /v1/chats/{chat}/threads/{id}` | `{name}`: renamed by whoever started it, or the group's owner |
+| `PATCH /v1/chats/{chat}/threads/{id}` | `{name}` lets the thread creator, group owner or an admin rename it |
 | `GET /v1/chats/{chat}/messages?thread_id=…` | A thread's history (`?all` for every message in the chat) |
 
 ### Taps and suggestions
@@ -226,12 +227,18 @@ Answer within 15 minutes:
 
 | | |
 |---|---|
-| `GET /v1/chats` | Every chat: `{id, type, title, members?, owner?, pinned?, unread, last}` |
-| `GET /v1/chats/{chat}` | One chat, with group members (`User` + `is_bot`) and owner |
+| `GET /v1/chats` | Every chat: `{id, type, title, members?, owner?, admins?, left?, pinned?, unread, last}` |
+| `GET /v1/chats/{chat}` | One chat, with active group members (`User` + `is_bot`), the owner's ID and the list of admin IDs |
 | `POST /v1/groups` | `{name, members: [id or @username]}` creates a group the bot owns |
-| `PATCH /v1/chats/{chat}` | `{name?, add?, remove?}` (groups the bot owns; `add` only people on the allowlist) |
+| `PATCH /v1/chats/{chat}` | Owners and admins can send `{name?, add?, remove?}`. Only the owner can also set one of `promote`, `demote` or `transfer` per request. |
 | `POST /v1/chats/{chat}/leave` | Leave a group (also one that has someone off the allowlist in it) |
 | `GET /v1/users/{id or @username}` | `User` |
 | `POST /v1/users/{id}/block` | Block someone |
+
+Groups allow 100 members including the owner. The `add` and `remove` fields take arrays of IDs or @usernames. Admins can remove regular members. Only owners can remove admins. When an allowlist is in use, new members and role targets must be on it.
+
+Send `{"promote": "@sam"}` to make Sam an admin, `{"demote": "@sam"}` to return Sam to regular membership, or `{"transfer": "@sam"}` to give Sam ownership. A handoff makes the bot a regular member. Leaving as owner while others remain returns `409 transfer_required`. An unauthorized edit returns `403 not_admin` or `403 not_owner`. A successful update is saved locally and can still be pending delivery.
+
+Everyone needs Fog 0.7 or later once a group adds admins, transfers ownership or grows past 50 members.
 
 `GET /health` (no token) answers `{ok, connected}`.

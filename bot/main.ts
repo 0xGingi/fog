@@ -10,7 +10,7 @@ import wasmPath from '../web/src/core/fog_core_bg.wasm' with { type: 'file' }
 
 import { hostedService, TERMS_VERSION } from '../web/src/hostedTerms'
 
-const VERSION = '0.6.1'
+const VERSION = '0.7.0'
 const USAGE = `fog-bot ${VERSION}: run a Fog account as a bot, with a local HTTP API.
 
   fog-bot init [--server URL] [--username NAME] [--name "Display name"] [--owner @you] [--restore]
@@ -162,7 +162,8 @@ function isAlive(pid: number) {
   }
 }
 const core = await import('../web/src/core/fog_core.js')
-await core.default({ module_or_path: await Bun.file(wasmPath).arrayBuffer() })
+// Bun's file import gives us a path. The adjacent wasm-bindgen declaration describes the module's exports.
+await core.default({ module_or_path: await Bun.file(String(wasmPath)).arrayBuffer() })
 const fog = await import('../web/src/fog')
 const media = await import('../web/src/media')
 // Before anything connects (every command goes online): nothing is sent to anyone off the allowlist.
@@ -382,7 +383,7 @@ function chatInfo(id: string) {
     id,
     type: group ? 'group' : 'dm',
     title: c ? fog.chatTitle(c) : fog.personName(id),
-    ...(group ? { owner: group.owner, members: group.members.filter((m) => !group.gone?.includes(m) && allowed(m)).map(user), left: !!group.left } : {}),
+    ...(group ? { owner: group.owner, admins: (group.admins ?? []).filter((m) => !group.gone?.includes(m) && allowed(m)), members: fog.activeMembers(group).filter(allowed).map(user), left: !!group.left } : {}),
     ...(pins?.length ? { pinned: pins } : {}),
   }
 }
@@ -546,16 +547,14 @@ function open() {
 function allowed(id: string) {
   return open() || id === fog.getState().me?.id || config.allow.includes(id)
 }
-/** A group's current members (not those who left). */
-const current = (g: { members: string[]; gone?: string[] }) => g.members.filter((m) => !g.gone?.includes(m))
 /**
  * A chat the bot is in for someone allowed: a DM with them, or a group one of them owns in which every
  * current member is allowed. Everything the bot posts in a group is encrypted to every member, so it takes
- * part only while nobody in it is off the list; if the owner adds someone who isn't, it goes quiet there.
+ * part only while nobody in it is off the list; if an admin adds someone who isn't, it goes quiet there.
  */
 function chatAllowed(chat: string) {
   const c = fog.getState().chats[chat]
-  return open() || (!!c && !fog.isLocalChat(chat) && (c.group ? allowed(c.group.owner) && current(c.group).every(allowed) : allowed(chat)))
+  return open() || (!!c && !fog.isLocalChat(chat) && (c.group ? allowed(c.group.owner) && fog.activeMembers(c.group).every(allowed) : allowed(chat)))
 }
 /** An allowed chat the bot has accepted. */
 function chatShown(chat: string) {
@@ -727,6 +726,34 @@ const findMsg = (chat: string, id: string) => {
   const m = fog.getState().chats[chat]?.messages.find((x) => x.id === decodeURIComponent(id))
   if (!m) throw new HttpError(404, 'message_not_found')
   return m
+}
+
+/** Resolve group arguments, keeping roster ids usable even after an account was deleted. */
+async function groupUsers(values: unknown, known: string[] = []): Promise<string[]> {
+  if (values === undefined) return []
+  if (!Array.isArray(values) || values.length > fog.MAX_GROUP || values.some((v) => typeof v !== 'string' || !v)) throw bad('bad_members')
+  const ids: string[] = []
+  // The relay allows a burst of 60 lookups, then one a second. Pace a large
+  // import after an explicit throttle instead of retrying the entire batch.
+  const deadline = Date.now() + 110_000
+  for (const value of new Set<string>(values)) {
+    if (known.includes(value) || (ID.test(value) && people()[value]?.username !== undefined)) {
+      ids.push(value)
+      continue
+    }
+    for (;;) {
+      try {
+        ids.push((await fog.findPeer(value)).id)
+        break
+      } catch (e) {
+        if (e instanceof Error && e.message === 'offline') throw new HttpError(503, 'offline')
+        if (!(e instanceof Error) || e.message !== 'slow_down') throw new HttpError(404, 'user_not_found', `no user ${value}`)
+        if (Date.now() > deadline) throw new HttpError(429, 'slow_down')
+        await Bun.sleep(1000)
+      }
+    }
+  }
+  return ids
 }
 
 type Body = Record<string, any>
@@ -983,7 +1010,7 @@ const routes: Route[] = [
       const th = fog.getState().chats[chat].threads?.[tid]
       if (!th) throw new HttpError(404, 'thread_not_found')
       const me = fog.getState().me!.id
-      if (th.by !== me && fog.getState().chats[chat].group?.owner !== me) throw new HttpError(403, 'not_yours', 'threads are renamed by whoever started them, or the group owner')
+      if (th.by !== me && !fog.manages(fog.getState().chats[chat].group, me)) throw new HttpError(403, 'not_yours', 'only the thread creator or a group admin can rename it')
       const b = await body(req)
       await fog.renameThread(chat, tid, String(b.name ?? ''))
       return json({ thread: thread(chat, tid) })
@@ -1068,7 +1095,7 @@ const routes: Route[] = [
     async (req) => {
       const b = await body(req)
       if (typeof b.name !== 'string' || !b.name.trim()) throw bad('name_required')
-      const members = await Promise.all((Array.isArray(b.members) ? b.members : []).map(async (m: string) => (await fog.findPeer(String(m)).catch(() => { throw new HttpError(404, 'user_not_found', `no user ${m}`) })).id))
+      const members = await groupUsers(b.members)
       if (!members.every(allowed)) throw new HttpError(403, 'not_allowed', 'every member must be on the bot\'s allowlist')
       const id = await fog.createGroup(b.name.trim().slice(0, 64), members)
       noteChat(id)
@@ -1083,12 +1110,22 @@ const routes: Route[] = [
       const chat = await resolveChat(c, false, true)
       const g = fog.getState().chats[chat].group
       if (!g) throw bad('not_a_group')
-      if (g.owner !== fog.getState().me!.id) throw new HttpError(403, 'not_owner', 'only the group owner can change it')
+      const me = fog.getState().me!.id
+      if (!fog.manages(g, me)) throw new HttpError(403, 'not_admin', 'only a group admin can change it')
       const b = await body(req)
-      const ids = async (l: unknown) => (Array.isArray(l) ? Promise.all(l.map(async (m) => (await fog.findPeer(String(m))).id)) : undefined)
-      const add = await ids(b.add)
-      if (add && !add.every(allowed)) throw new HttpError(403, 'not_allowed', 'new members must be on the bot\'s allowlist')
-      await fog.updateGroup(chat, { name: typeof b.name === 'string' ? b.name.slice(0, 64) : undefined, add, remove: await ids(b.remove) })
+      const roles = (['promote', 'demote', 'transfer'] as const).filter((k) => b[k] !== undefined)
+      if (roles.length > 1) throw bad('one_role_change')
+      if (roles.length && me !== g.owner) throw new HttpError(403, 'not_owner', 'only the owner can change roles')
+      if (!chatAllowed(chat) && (!allowed(g.owner) || roles.length || b.add?.length || b.name !== undefined || !b.remove?.length)) throw new HttpError(403, 'not_allowed')
+      if (b.name !== undefined && (typeof b.name !== 'string' || !b.name.trim())) throw bad('name_required')
+      const add = await groupUsers(b.add)
+      const remove = await groupUsers(b.remove, g.members)
+      if (!add.every(allowed)) throw new HttpError(403, 'not_allowed', 'new members must be on the allowlist')
+      if (remove.some((m) => !fog.canRemove(g, me, m))) throw new HttpError(403, 'cannot_remove')
+      const role = roles[0]
+      const target = role && (await groupUsers([b[role]], g.members))[0]
+      if (target && !allowed(target)) throw new HttpError(403, 'not_allowed')
+      await fog.updateGroup(chat, { name: typeof b.name === 'string' ? b.name : undefined, add, remove, ...(role && { [role]: target }) })
       accept(chat)
       noteChat(chat)
       return json(chatInfo(chat))
@@ -1098,7 +1135,7 @@ const routes: Route[] = [
     'POST',
     /^\/v1\/chats\/([^/]+)\/leave$/,
     async (_r, _u, [c]) => {
-      await fog.leaveGroup(await resolveChat(c, false, true))
+      if (!(await fog.leaveGroup(await resolveChat(c, false, true)))) throw new HttpError(409, 'transfer_required', 'transfer ownership to another member before leaving')
       return json({ ok: true })
     },
   ],
@@ -1169,6 +1206,7 @@ const server = Bun.serve({
       return json({ error: 'not_found' }, 404)
     } catch (e) {
       if (e instanceof HttpError) return json({ error: e.code, message: e.message }, e.status)
+      if (e instanceof fog.GroupError) return json({ error: 'bad_group', message: e.message }, 400)
       console.error(e)
       return json({ error: 'internal', message: String((e as Error).message ?? e) }, 500)
     }

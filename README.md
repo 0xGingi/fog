@@ -31,10 +31,11 @@ Fog is a self-hostable, end-to-end encrypted messenger built on Signal's Rust `l
 ## Features
 
 - **Identity without PII:** Accounts are generated locally from a 24-word BIP39 recovery phrase. Claim an optional `@username`, share QR codes or invite links, and restore your identity on a new device from your phrase.
+- **Quiet catch-up** restores queued messages in batches when you reopen Fog. Unread counts and mentions update without replaying message sounds or notifications. Longer syncs show progress. You can keep using your chats while media downloads in the background.
 - **Rich messaging:** Replies (swipe or menu), reactions, edit, delete for everyone, forward, multi-select, polls, pinned messages, disappearing messages (timer starts on read), drafts, mark unread, mute, archive, `@mentions`, in-chat and global search (on this device; accents ignored, all words matched, covers links and polls), message info, Saved Messages (local notes), a built-in Fog Guide chat for new accounts (scripted, on the device only), and inline text formatting.
 - **Media & files:** Photos, video, round video messages, voice notes (with waveform and 1.5&times;/2&times; playback), audio, personal sticker packs (animated GIF/WebP/APNG too), a private saved-GIF collection (no GIF service involved), opt-in link previews, and any file type up to 2 GB (big ones upload in resumable chunks) with an inline plain-text/code viewer.
 - **Voice & video calls:** End-to-end encrypted 1:1 and group calls (up to 8 people) with screen sharing (fitted, zoomable, tap to hide the controls). Calls are relayed through your own server's TURN by default, so the people you call never see your IP address; group calls always are. On phones, an incoming call rings even when the app is closed.
-- **Private groups:** Up to 50 members over pairwise Signal sessions with signed group state and fork detection.
+- **[Private groups](#private-groups)** support up to 100 members, multiple admins, ownership transfer, signed membership updates and conflict warnings.
 - **Encrypted profiles & privacy controls:** Display name and avatar are shared end-to-end encrypted only with people you message. Includes Message Requests for strangers, silent blocking, safety number verification (numbers + QR scan), and an optional App Lock (passcode and/or passkey).
 - **Bots and AI agents:** Run any Fog account as a bot with [`fog-bot`](bot/README.md), which keeps the keys on your machine and gives your bot a local HTTP API (there's also a [skill](bot/skill/fog-bot/SKILL.md) that teaches AI agents to build on it). Bots get a badge, a `/` command menu (with choices and live suggestions), buttons, dropdowns, forms, cards, Markdown (tables, code, lists), replies that stream in as they're written, and messages only one group member sees. [Hermes Agent](https://github.com/NousResearch/hermes-agent) connects with the [hermes-fog](https://github.com/0xGingi/hermes-fog) plugin. The server can't tell a bot from a person.
 - **Telegram bridge:** [`fog-telegram`](telegram/README.md) brings your Telegram chats into Fog through a fog-bot you run, so the Fog server sees nothing new. Each Telegram chat becomes a Fog chat, both ways: formatted text, media, replies, edits, deletes, reactions and read receipts, with recent history copied in. Telegram still keeps those chats on its servers, and every bridged chat says so.
@@ -52,7 +53,7 @@ Fog is a self-hostable, end-to-end encrypted messenger built on Signal's Rust `l
 | **Sealed Sender** | Once two accounts are contacts, messages, receipts, typing indicators, and reactions are sent to a login-free `/sealed` endpoint gated by an E2EE-shared access key, using short-lived sender certificates. The server stores no sender for sealed traffic. libsignal seals the sender's name with X25519 alone, so each sealed message is wrapped once more in AES-256-GCM under the recipient's *wrap key*: 32 bytes derived from their recovery phrase, never sent to the server, and shared with contacts inside Signal messages. Someone holding the server's stored messages can't unseal senders later with a quantum computer unless they also were one of the recipient's contacts. Devices on an older Fog get sealed messages without the wrap. First messages to strangers are unsealed (as in Signal). |
 | **Metadata Padding** | Every message is padded to a multiple of 160 bytes before encryption, so the server can't tell a "k" from a sentence, or a receipt from a reaction, by size. |
 | **Attachments** | Any file up to 2 GB, padded to ~5% size buckets (Signal's scheme) and encrypted client-side with a fresh **AES-256-GCM** key per file. Files over 32 MB are sealed in 4 MB chunks (the chunk index is the nonce, and an end-of-file flag is authenticated), so reordered, swapped or truncated chunks fail to decrypt, only one chunk is in memory at a time, and uploads resume where they stopped. Only ciphertext is uploaded; the blob ID and key travel inside the Signal message. Non-inline MIME types are served as `application/octet-stream` so attached `.html` or `.svg` files cannot run script on the app origin. |
-| **Groups** | Encrypted pairwise to every member so the server sees ordinary 1:1 traffic and learns nothing about group membership. Group state (members, name, photo) is versioned and XEdDSA-signed by the owner; clients detect and warn on owner equivocation (forked member lists). |
+| **Groups** | Each device verifies signed snapshots of the name, photo, members and roles. The group ID identifies the founder. The outgoing owner signs each handoff, including the admin list it carries. Only the owner can sign later role changes. Larger groups use libsignal Sender Keys for broadcasts. Group IDs, rosters and key distributions stay inside the encryption. The relay still sees destinations, sizes and timing. |
 | **Voice & Video Calls** | WebRTC DTLS-SRTP media encryption with SDP offers/answers (including DTLS fingerprints) carried inside the Signal session so the server cannot MITM keys. WebRTC's own key exchange isn't post-quantum, so on top of it every audio and video frame is sealed with AES-256-GCM under per-call keys that also travel inside the Signal session (PQXDH + SPQR); a call whose frames turn out not to be sealed is ended. Video is sent as VP8 so frames can be sealed. Calling someone on an older Fog falls back to DTLS-SRTP alone. Self-hosted STUN/TURN means no third-party STUN provider learns who is calling; **Relay all calls** (on by default) hides your IP from the people you call. Group calls are a mesh of the same encrypted connections, always relayed: a group can include people you've never met. Their signalling (ring, join, leave) travels as end-to-end encrypted group messages, so the server doesn't learn who's in a call. |
 | **Chat Backup** | On the main device, once a day when something changed, the chat history (messages, contacts, groups, profile; attachments as their encrypted pointers) is gzipped and encrypted with **AES-256-GCM** under a key derived from the recovery phrase (HKDF-SHA256, `fog/backup/v1`), then uploaded like an attachment. The server keeps only the latest one and sees only its size. Restoring the account from the phrase on a new device downloads and decrypts it. Only an upload the account reserved as a backup can become one. Turning backups off deletes the server's copy. |
 | **Push Notifications** | Phone apps only. When a message or call arrives while Fog is closed or in the background, the server sends a push through Apple (APNs) or Google (FCM) that says only "New message": no sender, chat or content, which still travel only over the encrypted connection once Fog opens. Senders mark which messages are worth a push (messages and incoming calls, not receipts or typing), so the server learns that one bit about sealed messages, as in Signal. Apple or Google learn that your device got something, and when. Turn notifications off in Settings and the token is deleted from the server. Incoming calls ring: on iPhone a time-sensitive "Incoming call" notification with a ringtone the app generates on the device; on Android a full-screen ringing screen over the lock screen. Answering always needs the phone unlocked first, so nothing of Fog shows on a locked phone. (CallKit isn't used: Fog's calls run in the web view, whose microphone iOS cuts while the phone is locked.) |
@@ -69,6 +70,30 @@ Fog is a self-hostable, end-to-end encrypted messenger built on Signal's Rust `l
 > - *Key directory.* There's no key transparency log (a separate, large project). Instead, verify safety numbers with people who matter.
 > - *Post-quantum coverage.* Message content, attachments, backups, device linking, call media and the connection to the server (TLS with X25519 + ML-KEM-768 only) are protected against someone recording traffic now and decrypting it with a quantum computer later. What still rests on Curve25519, as in Signal: every signature (identity keys, logins, group state), which a quantum computer could forge once one exists but can't use to read the past; and sealed sender against one of your own contacts, since every contact holds your wrap key.
 > - *Linked devices hold the identity key.* As in Signal, so a stolen linked device can read what it already has and, if it also had the server's cooperation, could be re-added. Unlinking stops it receiving anything new; restoring your phrase on a new device signs out everything else.
+
+## Private groups
+
+Open **Group info** to see who manages the group. The limit of 100 includes the owner. In larger groups, **View all members** opens a searchable list. The ownership picker lists admins first and accepts a name or username. Group call controls appear for groups of two to eight people.
+
+- **Group activity** shows membership, role, name, photo and timer changes recorded in your chat history. New members do not receive the earlier history.
+- **Notifications** offers all messages, explicit @mentions only, or a mute that also silences mentions. A timed mute returns to the previous choice. Your settings sync privately to your linked devices. Calls are unchanged. The filter works after decryption. While the phone app is closed, generic push alerts can still appear because they contain no chat information.
+- **Message info** shows the original recipients and their individual delivery and read receipts. Later invitations leave that list unchanged. For messages from older versions with no saved list, Fog shows only known receipts.
+- **Waiting for connection** and **Changes syncing** appear inside the conversation. On reconnect, Fog retries queued changes and outstanding deliveries. A successful send to the relay counts as sent. A delivery receipt from the recipient counts as delivered. Retrying a partial send skips already successful recipients and members who have since left or rejoined.
+
+**Managing a group**
+
+- Owners can promote or demote admins and transfer ownership to another member. The previous owner stays as a regular member. Transfer ownership before leaving a group that still has other members. To bound the size of the signed history, a group supports up to 64 ownership transfers.
+- Owners and admins can edit the name or photo, add members, remove regular members and rename threads. Only the owner can remove another admin. An admin can work while the owner is offline.
+- Each device saves signed updates and departures for delivery to each account, even across restarts. Fog retries temporary failures. Deleted accounts and recipients outside a bot's allowlist are skipped. Open **Group info** to retry pending changes. A removal takes effect on each device when it learns of the change. People who leave keep their existing history. After leaving voluntarily, a fresh invitation asks them to accept again.
+- Two offline edits can conflict. Fog warns about conflicting snapshots. For simultaneous edits under the same permissions it prefers an owner's edit, then uses the signed state fingerprint to break ties. Check the member list before resending an edit.
+
+**Upgrading to 0.7.** Groups of up to 50 keep their original format until someone adds an admin or transfers ownership. Update all devices before using either feature or going past 50. Reducing group size later keeps the new format. You can revisit the release notes under **Settings → Help → What’s new**.
+
+A 0.6 client may show a removal message when the old group closes. Keep the chat and update Fog. The new client recognizes the founder's signed upgrade notice and asks for the current group details over encrypted sessions. It verifies the signatures and membership before restoring access. Recovery needs an available participant with the current signed state. If you transfer ownership and leave, keep the chat until your successor updates. Your device can resend the original signed handoff to that successor. Fog holds pending messages for members it knows need to update and sends them after confirmation. Keep the sending device available until delivery finishes. A real removal or voluntary departure does not trigger recovery.
+
+**Encryption.** Up to 50 members, Fog uses pairwise Signal sessions. For larger groups each sending device encrypts a broadcast once with a libsignal Sender Key. A device receives its starting key inside a pairwise session at the current message. After confirmation, each recipient device gets a separately sealed and wrapped copy. Private replies, calls, membership updates and oversized messages keep using pairwise sessions. Delivery still requires a copy for each device.
+
+Sending chains rotate on group changes, observed departures or device removals, after 1,000 messages, or after seven days. Sender Key records stay on the device and are excluded from backups and linked history. A restored device needs a new distribution. An active sender can retry a missed message over the pairwise session if it still recognizes that device's delivery. This recovery covers up to 32 recent messages per sending chain for five minutes.
 
 ## Desktop App
 
@@ -90,12 +115,13 @@ On macOS the bundle includes camera/microphone usage descriptions and entitlemen
 [`release.yml`](.github/workflows/release.yml) builds every platform when you push a version tag:
 
 ```sh
-git tag v0.2.0 && git push origin v0.2.0
+version=$(bun -p 'require("./web/src-tauri/tauri.conf.json").version') &&
+  git tag "v$version" && git push origin "v$version"
 ```
 
-The tag sets the app version, and the release is published with the installers as soon as every platform has built. Installers have version-free names (`Fog-macOS-arm64.dmg`, `Fog-Windows-x64-setup.exe`, `Fog-Linux-x64.AppImage`, …), so the landing page's download buttons (`releases/latest/download/<file>`) always serve the newest release. Running the workflow by hand from the Actions tab builds everything as workflow artifacts without making a release.
+The tag sets the app version. GitHub publishes the release as soon as the first installer is ready and adds the others as their builds finish. Installers have version-free names (`Fog-macOS-arm64.dmg`, `Fog-Windows-x64-setup.exe`, `Fog-Linux-x64.AppImage`, …), so the landing page's download buttons (`releases/latest/download/<file>`) always serve the newest release. Running the workflow by hand from the Actions tab builds everything as workflow artifacts without making a release.
 
-The crypto core is compiled to WebAssembly once and shared by every platform build. [`ci.yml`](.github/workflows/ci.yml) runs the Rust tests, the web build and the end-to-end protocol test on every push and pull request.
+The crypto core is compiled to WebAssembly once and shared by every platform build. [`ci.yml`](.github/workflows/ci.yml) runs the Rust tests, the web and desktop builds and the end-to-end protocol and group tests on every push and pull request.
 
 **macOS signing.** Without Apple credentials the app is ad-hoc signed: it runs, but macOS says it can't verify the developer on first open (right-click → Open, or `xattr -dr com.apple.quarantine /Applications/Fog.app`). To sign and notarize, add these repository secrets and the workflow uses them automatically:
 
@@ -168,6 +194,12 @@ With Docker Compose, put the key files in `./push/` next to `compose.yaml` (it's
 └── deploy/   Production Caddyfile (automatic HTTPS, no access logs) and coturn config.
 ```
 
+### Device sync
+
+Every device has its own encrypted delivery queue. A 0.7 client asks the relay for the number of queued items at login. The relay sends that snapshot in order, up to 64 items per page with at most four pages awaiting acknowledgement. Each page saves updated conversations and their decryption state together before acknowledging those exact items. If storage fills up, the client pauses and offers a retry. A reconnect resumes from the remaining queue.
+
+The relay separates new arrivals from the login snapshot so live messages can still notify normally. Existing phone pushes while Fog is closed are unchanged. Older clients continue to receive individual frames. When talking to an older relay, a 0.7 client groups those frames locally and catches up quietly.
+
 ## Local Development
 
 ### Prerequisites
@@ -211,7 +243,11 @@ To test chatting or calling yourself, open a second browser profile or a private
 cargo test
 
 # End-to-end protocol test against a running fog-server on 127.0.0.1:8787
-cd web && bun e2e.ts
+(cd web && bun e2e.ts)
+
+# Group and sync tests use disposable accounts and isolated loopback relays
+cargo build --release -p fog-server
+(cd web && bun run core && bun test groups.test.ts inbox.test.ts && bun applock-check.ts && bun inbox.e2e.ts && bun groups.e2e.ts)
 ```
 
 ## Self-Hosting
@@ -300,13 +336,10 @@ Every file must match. `index.html` names each script by its content hash, so a 
 
 Deliberate architectural shortcuts are marked `ponytail:` in the source code so they are easy to find and revisit.
 
-**Next up**
-- Signal Sender Keys for larger groups (>50 members) and multi-admin permissions
-
 *Not planned: GIF search from a catalog. Tenor's API is gone, and GIPHY and KLIPY require each device to contact them directly (no proxy), which would hand users' IPs and searches to an ad/tracking company. Fog has saved GIFs instead.*
 
-**Agents & bots**
-- Bots in group voice calls (listen and speak)
+**Deferred**
+- Bot participation in group voice calls (listening and speaking)
 
 ## License
 

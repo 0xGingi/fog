@@ -14,6 +14,9 @@ use libsignal_protocol::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
+mod groups;
+pub use groups::{GroupEnvelope, SenderChain};
+
 /// The main device (the one holding the recovery phrase) is always device 1; linked devices get 2..=MAX.
 const MAIN_DEVICE: u32 = 1;
 const ID_INFO: &[u8] = b"fog/identity/v1";

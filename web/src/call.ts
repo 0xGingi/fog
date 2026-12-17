@@ -449,9 +449,9 @@ fog.onState(() => {
   queueMicrotask(() => {
     const c = current()
     if (!c?.group || c.phase === 'ended') return
-    if (!fog.inGroupCall(c.group, fog.getState().me?.id ?? '')) return finish('You left the group')
-    for (const key of [...present]) if (!fog.inGroupCall(c.group, key.split('.')[0])) present.delete(key)
-    for (const [key, p] of [...gpeers]) if (!fog.inGroupCall(c.group, p.who)) dropPeer(key)
+    if (!fog.isGroupMember(c.group, fog.getState().me?.id ?? '')) return finish('You left the group')
+    for (const key of [...present]) if (!fog.isGroupMember(c.group, key.split('.')[0])) present.delete(key)
+    for (const [key, p] of [...gpeers]) if (!fog.isGroupMember(c.group, p.who)) dropPeer(key)
   })
 })
 
@@ -544,7 +544,7 @@ async function acceptGroup(video: boolean) {
 async function groupSignal(from: string, dev: number, p: { id: string; k: string; gc?: string; sdp?: string; video?: boolean; on?: boolean; ek?: string }) {
   const gid = p.gc!
   // Only members of the group (and only while we're in it ourselves).
-  if (!fog.inGroupCall(gid, from) || fog.isBlocked(from)) return
+  if (!fog.isGroupMember(gid, from) || fog.isBlocked(from)) return
   const key = keyOf(from, dev)
   if (p.k === 'ring') {
     if (call || fog.getState().chats[gid]?.request) return // busy, or a group we haven't accepted

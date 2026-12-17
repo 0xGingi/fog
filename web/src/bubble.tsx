@@ -30,14 +30,19 @@ export function sysText(m: Msg) {
     create: `${by} created the group “${s.name}”`,
     add: `${by} added ${who}`,
     remove: `${by} removed ${who}`,
+    promote: `${by} made ${who} an admin`,
+    demote: `${by} removed admin privileges from ${who}`,
+    transfer: `${by} transferred ownership to ${who}`,
     leave: `${by === 'You' ? 'You' : by} left the group`,
     rename: `${by} renamed the group to “${s.name}”`,
+    photo: `${by} changed the group photo`,
+    upgrade: 'Group updated for Fog 0.7',
     decrypt: "A message couldn't be decrypted. Ask them to send it again.",
     timer: s.secs ? `${by} set messages to disappear after ${timerLabel(s.secs)}` : `${by} turned off disappearing messages`,
     pin: `${by} pinned “${s.name}”`,
     call: s.call ? callText(s.call) : "",
     thread: `${by} started a thread “${s.name}”`,
-    fork: '⚠️ Members of this group are seeing different member lists. The owner may be showing different groups to different people.',
+    fork: '⚠️ Members received conflicting group updates. Check the member list with an admin.',
   }[s.k]
 }
 
@@ -96,10 +101,10 @@ export function Rich({ text }: { text: string }) {
   )
 }
 
-export function Ticks({ status, read = 'text-lamp' }: { status?: Msg['status']; read?: string }) {
-  if (status === 'sending')
+export function Ticks({ status, read = 'text-lamp' }: { status?: ReturnType<typeof msgStatus>; read?: string }) {
+  if (status === 'sending' || status === 'waiting' || status === 'upgrade')
     return (
-      <svg viewBox="0 0 16 16" className="size-3.5" aria-label="Sending">
+      <svg viewBox="0 0 16 16" className="size-3.5" aria-label={status === 'upgrade' ? 'Waiting for update' : status === 'waiting' ? 'Waiting for connection' : 'Sending'}>
         <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.5" />
         <path d="M8 5v3.2l2 1.3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
       </svg>
@@ -160,7 +165,7 @@ function MediaBox({ a, onOpen, meta, rounded, auto = true }: { a: Att; onOpen: (
   const url = useLocalUrl(a.lid)
   const t = useTransfer(a.lid)
   useEffect(() => {
-    if (auto && !url && a.kind === 'photo' && !t) download(a)
+    if (auto && !url && a.kind === 'photo' && !t) fog.prefetchMedia(a)
   }, [a.lid])
   const ratio = (a.w ?? 4) / (a.h ?? 3)
   const width = Math.max(180, Math.min(340, ratio * 360, a.w ?? 340))
@@ -357,7 +362,9 @@ export function Bubble(props: BubbleProps) {
   // A photo/video with nothing else is shown as the media itself, shaped like a bubble (no fill, no tail).
   const mediaOnly = !!a && (a.kind === 'photo' || a.kind === 'video' || a.kind === 'videonote') && !m.text && !m.reply && !m.fwd && !(chat.group && !m.mine && !joinPrev) && !counts.size
   const tail = !joinNext && !big && !mediaOnly
-  const status = m.mine ? msgStatus(chat, m) : undefined
+  const online = useFog((s) => s.conn === 'online')
+  const status = m.mine ? msgStatus(chat, m, online) : undefined
+  const count = m.mine && m.audience?.length && m.status === 'failed' ? fog.deliveryCount(m) : null
   const groupIn = !!chat.group && !m.mine
   const media = a && (a.kind === 'photo' || a.kind === 'video' || a.kind === 'videonote')
   const myReaction = m.re?.me
@@ -397,19 +404,19 @@ export function Bubble(props: BubbleProps) {
     : `${joinPrev ? 'rounded-tl-[6px]' : ''} ${tail ? 'rounded-bl-[4px] tail-in' : 'rounded-bl-[6px]'}`
   const color = big || mediaOnly ? '' : m.mine ? 'bg-out text-out-ink' : 'bg-in text-ink'
   const meta = (
-    <span className={`flex items-center gap-1 text-[11.5px] whitespace-nowrap ${m.mine ? 'text-out-meta' : 'text-muted'}`} title={fullDate(m.ts)}>
+    <span className={`flex flex-wrap items-center justify-end gap-1 text-[11.5px] whitespace-nowrap ${m.mine ? 'text-out-meta' : 'text-muted'}`} title={fullDate(m.ts)}>
       {m.ttl && <Icon name="timer" className="size-3.5" />}
-      {m.only && <span title="The sender says they sent this to you alone. Fog can't check what they sent anyone else.">to you</span>}
+      {m.only && <span title="The sender says they sent this to you alone. Fog can't check what they sent anyone else.">{m.mine ? 'private' : 'to you'}</span>}
       {m.edited && <span>edited</span>}
       {fmtTime(m.ts)}
-      {m.mine &&
-        (status === 'failed' ? (
-          <button onClick={(e) => (e.stopPropagation(), m.sealFail ? setAskOpen(true) : fog.retry(chat.id, m))} className="font-semibold text-danger underline" aria-label="Retry sending">
-            Retry
-          </button>
-        ) : (
-          <Ticks status={status} read="text-tick" />
-        ))}
+      {count && count.total > 1 && <span aria-label={`Delivered to ${count.delivered} of ${count.total}`}>{count.delivered}/{count.total}</span>}
+      {m.mine && (status === 'upgrade' ? <span>Waiting for update</span> : status !== 'failed' ? (
+        <Ticks status={status} read="text-tick" />
+      ) : online && fog.canRetry(chat, m) ? (
+        <button onClick={(e) => (e.stopPropagation(), m.sealFail ? setAskOpen(true) : void fog.retry(chat.id, m))} className="font-semibold text-danger underline" aria-label="Retry sending">
+          Retry
+        </button>
+      ) : <span>{count && count.total > 1 ? `${fog.outstanding(m).length} unsent` : 'Not sent'}</span>)}
     </span>
   )
   const openFile = () => {
@@ -472,7 +479,7 @@ export function Bubble(props: BubbleProps) {
             </div>
           </div>
         ) : m.text || m.card ? (
-          <div className={`text-msg relative px-3 pt-1.5 pb-1.5 break-words ${m.md ? '' : 'whitespace-pre-wrap'}`}>
+          <div className={`text-msg relative flow-root px-3 pt-1.5 pb-1.5 break-words ${m.md ? '' : 'whitespace-pre-wrap'}`}>
             {m.card ? (
               <div className="my-0.5 border-l-[3px] pl-2.5" style={{ borderColor: m.card.color ?? 'currentColor' }}>
                 {m.card.title && <p className="font-semibold">{m.card.title}</p>}
@@ -485,9 +492,9 @@ export function Bubble(props: BubbleProps) {
               <Rich text={m.text} />
             )}
             {m.live && <span className="caret ml-0.5 inline-block h-[1.05em] w-[0.5em] translate-y-[0.15em] rounded-[2px] bg-current/60" aria-label="Writing" />}
-            {/* Reserve room so the timestamp tucks into the last line. */}
-            <span className={`inline-block ${m.mine ? (m.edited ? 'w-[7.5rem]' : 'w-[4.75rem]') : m.edited || m.only ? 'w-[6.25rem]' : 'w-[3.5rem]'}`} aria-hidden />
-            <span className="absolute right-3 bottom-1">{meta}</span>
+            {/* Let the real timestamp and controls wrap as a unit. Their width
+                varies with the locale, timer, edit status and delivery count. */}
+            <span className="float-right mt-[0.25em] ml-2 max-w-full">{meta}</span>
           </div>
         ) : a && (a.kind === 'audio' || a.kind === 'file') ? (
           <div className="flex justify-end px-3 pb-1.5">{meta}</div>
@@ -542,6 +549,7 @@ export function Bubble(props: BubbleProps) {
           <p className="text-[15px] text-muted">
             Fog normally sends messages so the server can't see who they're from. The server refused to deliver this one that way. That happens when the other person changed their privacy key or blocked you, but a server could also do it on purpose to find out who's writing to whom.
           </p>
+          {!!m.sealed?.length && <p className="mt-2 text-[15px] font-medium text-ink">Applies to {m.sealed.map((p) => personName(p)).join(', ')}.</p>}
           <p className="mt-2 text-[15px] text-muted">Sending anyway lets the server see this message is from you. Its contents stay end-to-end encrypted.</p>
         </Dialog>
       )}
@@ -660,7 +668,7 @@ export function Sticker({ a, size = 180, auto = true }: { a: Att; size?: number;
   const url = useLocalUrl(a.lid)
   const t = useTransfer(a.lid)
   useEffect(() => {
-    if (auto && !url && !t) download(a)
+    if (auto && !url && !t) fog.prefetchMedia(a)
   }, [a.lid])
   const ratio = (a.w ?? 1) / (a.h ?? 1)
   return (
@@ -678,7 +686,7 @@ function VideoNote({ a, meta, rounded, auto }: { a: Att; meta?: ReactNode; round
   const [playing, setPlaying] = useState(false)
   const [p, setP] = useState(0)
   useEffect(() => {
-    if (auto && !url && !t) download(a)
+    if (auto && !url && !t) fog.prefetchMedia(a)
   }, [a.lid])
   const reset = (el: HTMLVideoElement) => {
     el.muted = true

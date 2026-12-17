@@ -1,17 +1,26 @@
 // Client engine: keys, server connection, Signal sessions, chats, groups.
 // Everything that touches crypto goes through `serial` so ratchet state is saved in order.
 import { useSyncExternalStore } from 'react'
-import init, { Account, link_agree, link_kem_decap, link_kem_encap, link_kem_keypair, link_keypair, new_mnemonic, solve_pow, valid_mnemonic, verify as verifySig } from './core/fog_core.js'
-import { isUnlocked, kv, kvClear, lockEnabled, lockPrivacy, StorageError } from './db'
+import init, { Account, link_agree, link_kem_decap, link_kem_encap, link_kem_keypair, link_keypair, new_mnemonic, solve_pow, valid_mnemonic } from './core/fog_core.js'
+import { InboxBuffer, PAGE_SIZE, queuedBeforeResume, Receipts, type Arrival, type Envelope, type Receipt, type SyncProgress } from './inbox'
+import { isUnlocked, kv, kvBatch, kvClear, lockEnabled, lockPrivacy, StorageError } from './db'
 import { chime, dropLocal, MAX_FILE, SERVER, prepare, prepareSticker, upload, download, type Att, type Kind } from './media'
 
+import { badgeCount, messageAlert, type GroupAlerts } from './chatPreferences'
+export { alertMode, groupActivity, isMuted, type GroupAlerts } from './chatPreferences'
+import { audience, checkpoint, eligible, outstanding, receipt as recordReceipt, waitingForUpgrade } from './delivery'
+export { audience, canRetry, deliveryCount, msgStatus, outstanding, recipients, recipientStatus } from './delivery'
+import { GroupOutbox, type GroupNotice } from './groupOutbox'
+import { ciphertextRef, confirmKey, decryptGroup, dropGroupKeys, dropSendingKey, encryptGroup, hasKey, rememberBroadcast } from './senderKeys'
+import { activeMembers, canRepeatHandoff, carryMembership, compareGroup, currentLeave, GID_RE, GroupError, ID_RE, manages, MAX_GROUP, needsTransfer, PAIRWISE_LIMIT, readGroup, retirement, signedSnapshot, signGroup, type Group, type GroupPacket, type GroupPatch } from './groups'
+export { activeMembers, canRemove, GroupError, manages, MAX_GROUP, needsTransfer, PAIRWISE_LIMIT, type Group, type GroupPatch } from './groups'
 import { hostedService, TERMS_VERSION } from './hostedTerms'
 
 export { new_mnemonic as newPhrase, valid_mnemonic as validPhrase }
 
 export type Status = 'sending' | 'sent' | 'delivered' | 'read' | 'failed'
 export type CallRecord = { out: boolean; video: boolean; dur?: number; missed?: boolean; declined?: boolean; group?: boolean }
-export type Sys = { k: 'create' | 'add' | 'remove' | 'leave' | 'rename' | 'decrypt' | 'timer' | 'pin' | 'call' | 'fork' | 'thread'; by: string; who?: string[]; name?: string; secs?: number; call?: CallRecord; /** k 'thread': which one. */ th?: string }
+export type Sys = { k: 'create' | 'add' | 'remove' | 'promote' | 'demote' | 'transfer' | 'leave' | 'rename' | 'photo' | 'upgrade' | 'decrypt' | 'timer' | 'pin' | 'call' | 'fork' | 'thread'; by: string; who?: string[]; name?: string; secs?: number; call?: CallRecord; /** k 'thread': which one. */ th?: string }
 /** A side conversation in a chat: started from a message (`root`), or on its own (like a topic). */
 export type Thread = { id: string; name: string; root?: string; by: string; ts: number; v: number }
 export type Poll = { q: string; o: string[]; multi?: boolean }
@@ -38,6 +47,14 @@ export type Msg = {
   /** Sender, for incoming group messages. */
   from?: string
   status?: Status
+  /** Fixed at send time, including after delivery. Sent only to our own devices. */
+  audience?: string[]
+  groupVersion?: number
+  /** Recipients still awaiting relay acceptance. Sealed refusals require explicit consent. */
+  pending?: string[]
+  sealed?: string[]
+  /** A copy from another device. Only the original device retries a partial send. */
+  relayed?: boolean
   /** Per-member receipts in groups. */
   rc?: Record<string, 'delivered' | 'read'>
   seen?: boolean
@@ -73,23 +90,15 @@ export type Msg = {
   /** Not sent: the recipient's server refused it as a sealed (anonymous) message. Sending it anyway would reveal it's from us. */
   sealFail?: boolean
 }
-export type Group = {
-  members: string[]
-  owner: string
-  left?: boolean
-  /** Signed state: version, owner's signature, fingerprint. */
-  v?: number
-  sig?: string
-  hash?: string
-  /** Members who announced they left (until the owner signs them out). */
-  gone?: string[]
-  forkedAt?: number
-}
 export type Chat = {
   id: string
   messages: Msg[]
   unread: number
   group?: Group
+  /** Verified v1 retirement. Only the founder and prior members may supply the signed replacement. */
+  recovering?: string[]
+  /** Members whose devices have not confirmed support after the group upgraded. */
+  awaiting?: string[]
   /** Group name / photo. People's names live in `people`. */
   name?: string
   avatar?: string
@@ -99,6 +108,8 @@ export type Chat = {
   markedUnread?: boolean
   /** Muted until this timestamp. */
   muted?: number
+  /** Private preference synced only to our own devices. */
+  alerts?: GroupAlerts
   archived?: boolean
   /** Disappearing-message timer in seconds (0 = off). */
   timer?: number
@@ -111,9 +122,10 @@ export type Chat = {
   /** From someone we haven't accepted yet: no receipts, no ringing, no notifications. */
   request?: boolean
 }
-export type Person = { username?: string | null; name?: string; avatar?: string; sent?: number; /** Their sealed-sender access key. */ ak?: string; /** Their sealed-sender wrap key (never sent to the server), and which of their devices open wrapped messages. */ wk?: string; wd?: number[]; /** Safety number confirmed in person. */ verified?: boolean; /** A bot, and what it offers. */ bot?: BotInfo; /** Their devices the server says were unlinked (ids aren't reused): sealed messages from one are refused. */ gone?: number[] }
+export type Person = { username?: string | null; name?: string; avatar?: string; sent?: number; /** Their sealed-sender access key. */ ak?: string; /** Their sealed-sender wrap key (never sent to the server), and which of their devices open wrapped messages. */ wk?: string; wd?: number[]; /** Devices that understand upgraded groups. */ gd?: number[]; /** Safety number confirmed in person. */ verified?: boolean; /** A bot, and what it offers. */ bot?: BotInfo; /** Their devices the server says were unlinked (ids aren't reused): sealed messages from one are refused. */ gone?: number[] }
 export type Profile = { name: string; avatar?: string; v: number; bot?: BotInfo }
-export type Settings = { readReceipts: boolean; typing: boolean; sounds: boolean; theme: 'system' | 'light' | 'dark'; textSize: number; linkPreviews: boolean; relayCalls: boolean; autoLock: number; lockPrompted?: boolean; /** Encrypted chat backup to the server (main device; on unless turned off). */ backup?: boolean; /** Desktop app: native notifications. */ notifications?: boolean; /** Show the sender and text in notifications (off: just "New message"). */ previews?: boolean; /** Desktop layout: chat list width, or folded to an avatar rail. */ sidebar?: number; sidebarCollapsed?: boolean }
+export const RELEASE = '0.7.0'
+export type Settings = { seenRelease?: string; readReceipts: boolean; typing: boolean; sounds: boolean; theme: 'system' | 'light' | 'dark'; textSize: number; linkPreviews: boolean; relayCalls: boolean; autoLock: number; lockPrompted?: boolean; /** Encrypted chat backup to the server (main device; on unless turned off). */ backup?: boolean; /** Desktop app: native notifications. */ notifications?: boolean; /** Show the sender and text in notifications (off: just "New message"). */ previews?: boolean; /** Desktop layout: chat list width, or folded to an avatar rail. */ sidebar?: number; sidebarCollapsed?: boolean }
 export type State = {
   localDeletionFailed?: boolean
   phase: 'loading' | 'locked' | 'unlock' | 'terms' | 'delete' | 'deleted' | 'welcome' | 'username' | 'app'
@@ -121,6 +133,8 @@ export type State = {
   me: { id: string; username: string | null; device: number; main: boolean } | null
   profile: Profile
   conn: 'connecting' | 'online' | 'offline'
+  /** Items committed on this device. Includes receipts and linked-device updates. */
+  sync?: SyncProgress
   chats: Record<string, Chat>
   people: Record<string, Person>
   active: string | null
@@ -155,7 +169,7 @@ type Payload = (
    *  Group calls: 'ring', 'hello' (joined) and 'leave' go to the whole group; offers and answers go
    *  device to device with `gc`, the group the call is in. */
   | { t: 'call'; id: string; k: 'offer' | 'answer' | 'end' | 'decline' | 'busy' | 'elsewhere' | 'screen' | 'ring' | 'hello' | 'leave'; sdp?: string; video?: boolean; to?: number; on?: boolean; gc?: string; /** Offers and answers: the sender's key for sealing call media (callseal.ts). */ ek?: string }
-  | { t: 'receipt'; ids: string[]; s: 'delivered' | 'read' }
+  | Receipt
   | { t: 'typing' }
   | { t: 'reset' }
   | { t: 'react'; id: string; emoji: string | null }
@@ -165,7 +179,7 @@ type Payload = (
   | { t: 'btn'; id: string; d: string; q: string; v?: string[]; f?: Record<string, string> }
   /** The bot's answer to a tap: something to show, or a form to fill in. */
   | { t: 'btnack'; q: string; text?: string; alert?: 1; form?: Form }
-  /** A thread was started, or renamed (newer `v` wins). `by` (from the group owner): catching a new member up on an existing thread. */
+  /** A thread was started, or renamed (newer `v` wins). An admin sets `by` when catching a new member up on an existing thread. */
   | { t: 'thread'; id: string; name: string; root?: string; v: number; by?: string }
   /** Bots: suggestions for a command option as you type it, and the bot's answer. */
   | { t: 'auto'; q: string; cmd: string; opt: string; val: string; /** everything typed after the command */ args?: string }
@@ -174,17 +188,23 @@ type Payload = (
   | { t: 'profile'; name: string; avatar?: string; ak?: string; /** Our sealed-sender wrap key. */ wk?: string; bot?: BotInfo }
   /** "Your access key stopped working, please re-share it." */
   | { t: 'akreq' }
-  | { t: 'group'; name: string; avatar?: string; members: string[]; owner: string; v: number; sig: string }
+  | GroupPacket
+  | { t: 'group-query'; g: string; recover?: boolean }
+  | { t: 'group-ready'; g: string }
+  | { t: 'group-proof'; g: string; by: string; packet: GroupPacket }
+  /** A Sender Key distribution and the first message for a new or unconfirmed device. */
+  | { t: 'sk'; g: string; key?: string; body: string; urgent?: boolean }
   | { t: 'leave' }
   | { t: 'timer'; s: number }
   | { t: 'pin'; id: string; on: boolean }
   // Between our own devices only:
   /** Something we did in a chat on another device (a message we sent, a reaction, an edit...). */
-  | { t: 'sent'; chat: string; p: Payload }
+  | { t: 'sent'; chat: string; p: Payload; audience?: string[]; groupVersion?: number }
+  | { t: 'progress'; chat: string; id: string; pending: string[] }
   /** We read a chat up to `at` on another device. */
   | { t: 'read'; chat: string; at: number }
   | { t: 'acct'; profile?: Profile; blocked?: string[]; ak?: string; /** When that key was made (older apps leave it out). */ akAt?: number; /** The account's sealed-sender wrap key, for linked devices from before it existed. */ wk?: string }
-  | { t: 'chatmeta'; chat: string; pinned?: boolean; muted?: number; archived?: boolean; accepted?: boolean; deleted?: boolean }
+  | { t: 'chatmeta'; chat: string; pinned?: boolean; muted?: number; alerts?: GroupAlerts; archived?: boolean; accepted?: boolean; deleted?: boolean }
 ) & { g?: string; /** Sender's view of the group: version + fingerprint. */ gv?: number; gh?: string }
 
 // ---------- search (on this device only; nothing is sent anywhere) ----------
@@ -198,8 +218,6 @@ export function msgMatches(m: Msg, terms: string[]) {
   const hay = fold([m.text, m.att?.name, m.link?.title, m.link?.site, m.poll?.q, ...(m.poll?.o ?? [])].filter(Boolean).join(' '))
   return terms.every((t) => hay.includes(t))
 }
-
-export const MAX_GROUP = 50 // ponytail: groups encrypt per member (pairwise). Signal sender keys for big groups.
 
 // ---------- store ----------
 let state: State = {
@@ -223,9 +241,14 @@ let state: State = {
   form: null,
   thread: null,
 }
+// Owned by the serial receive queue. While opening a page, publish its chat
+// and profile changes together instead of re-rendering the whole list per item.
+type InboxPage = { records: Map<string, unknown>; receipts: { peer: string; packet: Receipt }[]; reads: Map<string, number>; people: boolean }
+let inboxPage: InboxPage | undefined
 const listeners = new Set<() => void>()
 function set(patch: Partial<State>) {
   state = { ...state, ...patch }
+  if (inboxPage && (patch.chats || patch.people)) return
   listeners.forEach((l) => l())
 }
 function setChat(id: string, fn: (c: Chat) => Chat) {
@@ -239,7 +262,8 @@ function setMsgs(chat: string, fn: (ms: Msg[]) => Msg[]) {
 }
 function setPerson(id: string, patch: Partial<Person>) {
   set({ people: { ...state.people, [id]: { ...state.people[id], ...patch } } })
-  savePeopleSoon()
+  if (inboxPage) inboxPage.people = true
+  else savePeopleSoon()
 }
 export function useFog<T>(sel: (s: State) => T): T {
   return useSyncExternalStore(
@@ -260,16 +284,15 @@ export const GUIDE = 'guide'
 /** Chats that exist only on this device: nothing in them is ever sent. */
 export const isLocalChat = (id: string) => id === SAVED || id === GUIDE
 const GUIDE_AVATAR = `data:image/svg+xml;base64,${btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f3bd52"/><stop offset="1" stop-color="#df9418"/></linearGradient></defs><rect width="512" height="512" fill="url(#g)"/><g fill="none" stroke="#2a1d04" stroke-linecap="round" stroke-width="34"><path d="M132 200c40-22 82-22 124 0s84 22 124 0"/><path d="M100 270c50-26 104-26 156 0s106 26 156 0"/><path d="M148 340c36-18 72-18 108 0s72 18 108 0"/></g></svg>')}`
-export const isMuted = (c: Chat) => (c.muted ?? 0) > Date.now()
 export const TIMERS = [0, 30, 300, 3600, 86400, 604800]
 export const timerLabel = (s = 0) => (!s ? 'Off' : s < 60 ? `${s} seconds` : s < 3600 ? `${s / 60} minutes` : s < 86400 ? `${s / 3600} hour${s === 3600 ? '' : 's'}` : s < 604800 ? `${s / 86400} day${s === 86400 ? '' : 's'}` : '1 week')
 
 export const shortId = (id: string) => `${id.slice(0, 6)}…${id.slice(-4)}`
 /** Display name for a person: their shared name, else @username, else a short id. */
 export const personName = (id: string, p = state.people[id]) => (id === state.me?.id ? 'You' : p?.name || (p?.username ? `@${p.username}` : shortId(id)))
-export const chatTitle = (c: Chat, p?: Person) => (c.id === SAVED ? 'Saved Messages' : c.id === GUIDE ? 'Fog Guide' : c.group ? c.name || 'Group' : personName(c.id, p ?? state.people[c.id]))
+export const chatTitle = (c: Chat, p?: Person) => (c.id === SAVED ? 'Saved Messages' : c.id === GUIDE ? 'Fog Guide' : c.recovering ? 'Updating group' : c.group ? c.name || 'Group' : personName(c.id, p ?? state.people[c.id]))
 export const chatAvatar = (c: Chat, p?: Person) => (c.id === GUIDE ? GUIDE_AVATAR : c.group ? c.avatar : (p ?? state.people[c.id])?.avatar)
-export const others = (c: Chat) => (isLocalChat(c.id) ? [] : c.group ? c.group.members.filter((m) => m !== state.me?.id && !c.group!.gone?.includes(m)) : [c.id])
+export const others = (c: Chat) => (isLocalChat(c.id) ? [] : c.group ? activeMembers(c.group).filter((m) => m !== state.me?.id) : [c.id])
 
 // ---------- helpers ----------
 const b64 = (u: Uint8Array) => {
@@ -277,7 +300,12 @@ const b64 = (u: Uint8Array) => {
   for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000))
   return btoa(s)
 }
-const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
+const unb64 = (s: string) => {
+  const raw = atob(s)
+  const bytes = new Uint8Array(raw.length)
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+  return bytes
+}
 const te = new TextEncoder()
 const td = new TextDecoder()
 
@@ -308,10 +336,25 @@ const saveAccount = () => kv('account', acct!.save())
 // Each chat is its own record (plus an index), so a new message rewrites one chat, not all of them.
 const dirty = new Set<string>()
 let indexed = ''
-async function saveChats() {
+async function saveChats(page?: InboxPage) {
+  // The receive queue calls us again for the complete page, including its keys.
+  if (inboxPage && !page) return
   const ids = [...dirty]
   dirty.clear()
   try {
+    if (page) {
+      const index = Object.keys(state.chats).join('\n')
+      // Rebuild mutable chat snapshots on every retry. The user may have
+      // read, changed, or removed a conversation while storage was paused.
+      const records = new Map(page.records)
+      for (const id of ids) records.set('chat:' + id, state.chats[id] ?? null)
+      if (index !== indexed) records.set('chat-index', index)
+      if (page.people) records.set('people', state.people)
+      records.set('account', acct!.save())
+      await kvBatch(records)
+      indexed = index
+      return
+    }
     for (const id of ids) await kv(`chat:${id}`, state.chats[id] ?? null)
   } catch (e) {
     ids.forEach((id) => dirty.add(id)) // retried on the next save
@@ -336,9 +379,13 @@ async function loadChats(): Promise<Record<string, Chat>> {
   }
   indexed = index
   const chats: Record<string, Chat> = {}
-  for (const id of index ? index.split('\n') : []) {
-    const c = await kv<Chat>(`chat:${id}`)
-    if (c) chats[id] = c
+  // Keep a few reads in flight while unlocking local history, without
+  // attempting to decrypt every long conversation at once on a phone.
+  const ids = index ? index.split('\n') : []
+  for (let i = 0; i < ids.length; i += 12) {
+    const slice = ids.slice(i, i + 12)
+    const rows = await Promise.all(slice.map((id) => kv<Chat>('chat:' + id)))
+    rows.forEach((c, j) => { if (c) chats[slice[j]] = c })
   }
   return chats
 }
@@ -371,7 +418,7 @@ if (desktop) {
   // Unread count next to the menu bar icon and on the Dock icon (muted and archived chats don't count).
   let shown = -1
   listeners.add(() => {
-    const n = state.phase === 'app' ? Object.values(state.chats).reduce((sum, c) => sum + (isMuted(c) || c.archived || c.request ? 0 : c.unread), 0) : 0
+    const n = state.phase === 'app' ? Object.values(state.chats).reduce((sum, c) => sum + badgeCount(c), 0) : 0
     if (n !== shown) desktop.invoke('set_unread', { count: (shown = n) }).catch(() => {})
   })
 }
@@ -447,6 +494,9 @@ export async function boot() {
   const saved = await kv<Uint8Array>('account')
   const meta = (await kv<Meta>('meta')) ?? null
   if (meta?.settings) set({ settings: { ...state.settings, ...meta.settings } })
+  // New accounts and newly linked devices start with this version. Only show
+  // an upgrade hint to existing installations, after app lock has opened.
+  if (!saved) set({ settings: { ...state.settings, seenRelease: RELEASE } })
   applyTheme()
   if (saved) {
     acct = Account.load(saved)
@@ -466,13 +516,32 @@ export async function boot() {
     await waitFor(() => acceptedThisBoot || state.phase === 'delete')
     if (state.phase === 'delete') return
   }
+  let queued: GroupNotice[] = []
   if (saved) {
     outbox = (await kv<Payload[]>('outbox')) ?? []
+    const pending = await kv<PendingReceipts>(pendingReceiptKey)
+    if (pending) {
+      for (const { peer, packet } of pending.replies) receipts.add(peer, packet)
+      for (const [chat, at] of pending.reads) pendingReads.set(chat, at)
+      receiptsSaved = true
+    }
+    queued = await groupOutbox.load()
     // Connect while the chats load: the network round trips (TLS, sign-in) overlap reading the
     // database, and whatever the server sends waits for `loaded` (see onPush).
     connect()
   }
   set({ chats: await loadChats(), people: (await kv<Record<string, Person>>('people')) ?? {}, stickers: (await kv<Att[]>('stickers')) ?? [], gifs: (await kv<Att[]>('gifs')) ?? [], blocked: meta?.blocked ?? [] })
+  // The outbox is written before the local chat. Repair a crash between those
+  // commits before replaying incoming messages or publishing the queued snapshots.
+  for (const p of queued) {
+    if (p.t === 'group') await onGroup(acct!.id, p, Date.now())
+    else await leftHere(p.g, p.gv, Date.now())
+  }
+  if (queued.length) await saveChats()
+  if (saved) {
+    await findRetiredGroups()
+    await releaseBroadcasts()
+  }
   markLoaded()
   if (!saved) return set({ phase: 'welcome' })
   set({ phase: meta?.username || meta?.skipped ? 'app' : 'username' })
@@ -532,21 +601,48 @@ let wkOut = false
 const isWk = (k: unknown): k is string => typeof k === 'string' && /^[A-Za-z0-9+/]{43}=$/.test(k)
 /** First byte of a wrapped sealed message (libsignal's own start 0x1_ or 0x2_), then iv + ciphertext. */
 const WRAPPED = 0xf1
+// Inside the recipient's wrap only. The relay still sees an ordinary wrapped sealed message.
+const SEALED_GROUP = 0xf2
 const wrapKey = (wk: string, use: 'encrypt' | 'decrypt') => crypto.subtle.importKey('raw', bytes(unb64(wk)), 'AES-GCM', false, [use])
 async function sealWrap(wk: string, sealed: Uint8Array) {
   const iv = crypto.getRandomValues(new Uint8Array(12))
   return new Uint8Array([WRAPPED, ...iv, ...new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await wrapKey(wk, 'encrypt'), bytes(sealed)))])
 }
-async function sealUnwrap(raw: Uint8Array) {
-  if (!myWk) throw new Error('no wrap key')
-  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(raw.subarray(1, 13)) }, await wrapKey(myWk, 'decrypt'), bytes(raw.subarray(13))))
+type Outer = { body: Uint8Array; wrapped: boolean }
+/** The outer AES layer has no ratchet. Start opening a bounded page together,
+ * reusing the imported key. Keep the inner Signal operations strictly ordered. */
+function openWrappers(items: Envelope[]) {
+  let key: Promise<CryptoKey> | undefined
+  const open = async (m: Envelope): Promise<Outer | null> => {
+    try {
+      const raw = unb64(m.body)
+      if (raw[0] !== WRAPPED) return { body: raw, wrapped: false }
+      if (!myWk) throw new Error('no wrap key')
+      key ??= wrapKey(myWk, 'decrypt')
+      const body = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.subarray(1, 13) }, await key, raw.subarray(13))
+      return { body: new Uint8Array(body), wrapped: true }
+    } catch (e) {
+      console.warn('failed to open message wrapper', e)
+      return null
+    }
+  }
+  // A previously linked device can receive its first wrap key earlier in
+  // this very page. In that case wait until we reach the sealed message.
+  const opened = myWk ? items.map((m) => m.sealed ? open(m) : undefined) : []
+  return (i: number) => opened[i] ?? open(items[i])
 }
 /** A payload as it goes into a Signal message: padded JSON, saying whether this device opens wrapped sealed messages. */
-const onWire = (p: object) => pad(te.encode(JSON.stringify(myWk ? { ...p, w: 1 } : p)))
+const onWire = (p: object) => pad(te.encode(JSON.stringify({ ...p, w: myWk ? 1 : undefined, gr: 2 })))
 /** Remember whether this device of `from` opens wrapped sealed messages, going by its latest message. */
-function noteWrap(from: string, dev: number, on: boolean) {
-  const wd = state.people[from]?.wd ?? []
-  if (from !== acct?.id && wd.includes(dev) !== on) setPerson(from, { wd: on ? [...wd, dev] : wd.filter((d) => d !== dev) })
+function noteCapabilities(from: string, dev: number, p: Payload & { w?: number; gr?: number }) {
+  if (from === acct?.id) return
+  const { wd = [], gd = [] } = state.people[from] ?? {}
+  const broadcast = p.t === 'sk' && !p.key
+  const wrap = broadcast || p.w === 1
+  const groups = broadcast || p.gr === 2
+  if (wd.includes(dev) === wrap && gd.includes(dev) === groups) return
+  const update = (xs: number[], on: boolean) => on ? [...new Set([...xs, dev])] : xs.filter((d) => d !== dev)
+  setPerson(from, { wd: update(wd, wrap), gd: update(gd, groups) })
 }
 function saveMeta() {
   return kv<Meta>('meta', { username: state.me?.username ?? null, skipped, settings: state.settings, profile: state.profile, blocked: state.blocked, ak: myAk, akAt, trust: pinnedTrust ?? undefined, wk: myWk || undefined, wkOut })
@@ -708,26 +804,93 @@ function waitFor(cond: () => boolean): Promise<void> {
 let ws: WebSocket | null = null
 let rid = 0
 let backoff = 500
+let reconnect: ReturnType<typeof setTimeout> | undefined
 const pending = new Map<number, { res: (v: any) => void; rej: (e: Error) => void }>()
 
+type Replay = { total: number; saved: number; batch: boolean }
+let relayOffset = 0
+let resumedAt = 0
 function connect() {
+  clearTimeout(reconnect)
+  if (unlinkedNow || !acct) return
   ws?.close()
-  set({ conn: 'connecting' })
+  set({ conn: 'connecting', sync: undefined })
   const sock = (ws = new WebSocket(`${SERVER.protocol === 'https:' ? 'wss' : 'ws'}://${SERVER.host}/ws`))
+  let ready = Promise.resolve()
+  let replay: Replay | undefined
+  let paged = false
+  const buffer = new InboxBuffer()
+  const session = (total = 0): Replay => ({ total, saved: 0, batch: paged })
+  const enqueue = (items: Envelope[], session?: Replay, done = false) => {
+    // RPC replies bypass the queue. Login (and loading the local keys) must
+    // finish before the first ciphertext can be decrypted.
+    void ready.then(() => {
+      if (ws === sock && state.conn === 'online' && !unlinkedNow) return receivePage(sock, items, session, done)
+    }).catch((error) => {
+      console.warn('inbox interrupted', error)
+      if (ws === sock) sock.close()
+    })
+  }
+  // A suspended view can also resume without a new login. Coalesce
+  // already-queued frames, ending the batch before the first live arrival.
+  let resumed: Replay | undefined
+  let idle: ReturnType<typeof setTimeout>
+  const flush = () => {
+    if (!resumed) return
+    clearTimeout(idle)
+    enqueue(buffer.take(), resumed, true)
+    resumed = undefined
+  }
   sock.onmessage = (e) => {
+    if (ws !== sock || unlinkedNow) return
     const m = JSON.parse(e.data)
     if (m.rid !== undefined) {
+      // Old relays finish replay before answering even the first RPC.
+      if (replay && !paged) {
+        enqueue(buffer.take(), replay, true)
+        replay = undefined
+      }
       const p = pending.get(m.rid)
       pending.delete(m.rid)
       m.error ? p?.rej(Object.assign(new Error(m.error), { data: m })) : p?.res(m)
-    } else onPush(m)
+    } else if (m.t === 'ready') {
+      paged = Number.isSafeInteger(m.sync?.total) && m.sync.total >= 0
+      relayOffset = paged && Number.isFinite(m.sync.now) ? m.sync.now - Date.now() : 0
+      resumedAt = 0
+      if (paged ? m.sync.total > 0 : m.registered) {
+        replay = session(paged ? m.sync.total : 0)
+      }
+      ready = onPush(m, sock)
+    } else if (m.t === 'sync' && replay && paged) {
+      if (!Array.isArray(m.msgs) || m.msgs.length > PAGE_SIZE) return sock.close()
+      enqueue(m.msgs, replay, m.done === true)
+      if (m.done) replay = undefined
+    } else if (m.t === 'msg') {
+      if (replay && !paged) {
+        const items = buffer.add(m)
+        if (items) enqueue(items, replay)
+      } else if (queuedBeforeResume(m.ts, Date.now() + relayOffset, resumedAt, paged)) {
+        resumed ??= session()
+        const items = buffer.add(m)
+        if (items) enqueue(items, resumed)
+        clearTimeout(idle)
+        idle = setTimeout(flush, 40)
+      } else {
+        flush()
+        enqueue([m])
+      }
+    } else void onPush(m, sock)
   }
   sock.onclose = () => {
+    clearTimeout(idle)
     if (ws !== sock || unlinkedNow) return
-    set({ conn: 'offline' })
+    ws = null // A slow local login must never mark this closed connection online.
+    set({ conn: 'offline', sync: undefined })
     pending.forEach((p) => p.rej(new Error('offline')))
     pending.clear()
-    setTimeout(connect, backoff)
+    // Focus or the browser's online event can reconnect before this fires.
+    // Never replace the new socket and strand its in-flight deliveries.
+    reconnect = setTimeout(connect, backoff)
     backoff = Math.min(backoff * 2, 15000)
   }
 }
@@ -762,9 +925,13 @@ setInterval(() => document.visibilityState === 'visible' && void checkAlive(), 3
 let hiddenAt = 0
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return void (hiddenAt = Date.now())
-  void checkAlive(!!hiddenAt && Date.now() - hiddenAt > 20_000)
+  const resumed = !!hiddenAt && Date.now() - hiddenAt > 20_000
+  hiddenAt = 0
+  if (resumed) resumedAt = Date.now() + relayOffset
+  void checkAlive(resumed)
 })
 window.addEventListener('online', () => void checkAlive())
+window.addEventListener('offline', () => void checkAlive(true))
 window.addEventListener('focus', () => void checkAlive())
 
 function rpc(req: Record<string, unknown>): Promise<any> {
@@ -778,14 +945,81 @@ function rpc(req: Record<string, unknown>): Promise<any> {
   })
 }
 
-/**
- * Tell the server it can delete a message. Queued messages replay right after `ready`, before we're
- * online, so acks wait for the connection instead of being dropped (and redelivered next time).
- */
+// Older relays accept only individual acks. Keep the number in flight
+// bounded and fall back to their sustained rate after a burst.
 const unacked = new Set<number>()
-function ack(id: number) {
-  if (state.conn !== 'online') return void unacked.add(id)
-  rpc({ t: 'ack', id }).catch(() => unacked.add(id))
+let sendingAcks = false
+async function flushAcks() {
+  if (sendingAcks) return
+  sendingAcks = true
+  try {
+    let paced = false
+    while (unacked.size && state.conn === 'online' && !unlinkedNow) {
+      if (paced) await new Promise((resolve) => setTimeout(resolve, 1000))
+      if (state.conn !== 'online' || unlinkedNow) break
+      const ids: number[] = []
+      for (const id of unacked) {
+        ids.push(id)
+        if (ids.length >= (paced ? 45 : 128)) break
+      }
+      await Promise.all(ids.map(async (id) => {
+        try {
+          await rpc({ t: 'ack', id })
+          unacked.delete(id)
+        } catch {
+          paced = true
+        }
+      }))
+    }
+  } finally {
+    sendingAcks = false
+  }
+}
+
+// Send one receipt at a time behind the inbox. In a busy group, queueing
+// every sender's round trip ahead of the next page stalls the entire sync.
+const receipts = new Receipts()
+const pendingReads = new Map<string, number>()
+type PendingReceipts = { replies: ReturnType<Receipts['snapshot']>; reads: [string, number][] }
+const pendingReceiptKey = 'inbox-receipts'
+let receiptsSaved = false
+let sendingReceipts = false
+async function flushReceipts() {
+  if (sendingReceipts) return
+  sendingReceipts = true
+  try {
+    while (!state.sync && state.conn === 'online' && !unlinkedNow) {
+      if (ownDevices.length && pendingReads.size) {
+        for (const [chat, at] of pendingReads) {
+          if (state.chats[chat] && !state.chats[chat].request) mirror({ t: 'read', chat, at })
+        }
+        pendingReads.clear()
+      }
+      const next = receipts.take()
+      if (!next) {
+        if (receiptsSaved && !pendingReads.size) {
+          receiptsSaved = false
+          void kv(pendingReceiptKey, null).catch(() => {})
+        }
+        break
+      }
+      const { peer, packet } = next
+      const chat = state.chats[packet.g ?? peer]
+      if (!chat || chat.request || isBlocked(peer)) continue
+      if (packet.t === 'receipt' && packet.s === 'read' && !state.settings.readReceipts) continue
+      try {
+        await deliver(peer, packet)
+      } catch (e) {
+        if (e instanceof Error && (e.message === 'offline' || e.message === 'slow_down')) {
+          receipts.add(peer, packet)
+          if (e.message === 'slow_down') setTimeout(flushReceipts, 2000)
+          break
+        }
+      }
+    }
+  } finally {
+    sendingReceipts = false
+  }
 }
 
 function loginProof(account: Account, nonce: string) {
@@ -798,9 +1032,10 @@ function loginProof(account: Account, nonce: string) {
   return auth
 }
 
-async function onPush(m: any) {
+async function onPush(m: any, sock: WebSocket) {
   // Signing in can start before the chats are loaded; everything after it waits for them (in order).
   if (m.t !== 'challenge') await loaded
+  if (ws !== sock || unlinkedNow) return
   switch (m.t) {
     case 'challenge': {
       authNonce = m.nonce
@@ -808,13 +1043,15 @@ async function onPush(m: any) {
       // A newly linked device's first login carries the approval token from the main device.
       if (linkToken) auth.token = linkToken
       auth.name = deviceName()
+      auth.sync = true
       ws!.send(JSON.stringify(auth))
       break
     }
     case 'ready': {
       backoff = 500
       // First connect on this device: replace any keys an old device left on the server.
-      if (!(await kv('uploaded'))) {
+      const uploaded = await kv<boolean>('uploaded')
+      if (!uploaded) {
         try {
           await serial(async () => {
             const keys = JSON.parse(acct!.keys(100, 40))
@@ -830,20 +1067,8 @@ async function onPush(m: any) {
           listeners.forEach((l) => l())
           return
         }
-      } else {
-        // Topping up prekeys and the weekly signed-prekey rotation happen once online, not before:
-        // the server answers only after replaying the queued messages, which can take a while.
-        const { prekeys, kyber } = m
-        void waitOnline().then(async () => {
-          if (prekeys < 20 || (kyber ?? 0) < 10) await topUp(prekeys, kyber ?? 0)
-          await serial(async () => {
-            if (!acct!.rotate(Date.now())) return
-            const keys = JSON.parse(acct!.keys(0, 0))
-            await saveAccount()
-            await rpc({ t: 'keys', keys })
-          })
-        }).catch(() => {})
       }
+      if (ws !== sock || unlinkedNow) return
       if (m.username && m.username !== state.me?.username) {
         set({ me: { ...state.me!, username: m.username } })
         saveMeta()
@@ -856,32 +1081,20 @@ async function onPush(m: any) {
       const newAk = !myAk
       if (newAk) myAk = b64(crypto.getRandomValues(new Uint8Array(16)))
       saveMeta()
-      set({ conn: 'online' })
-      for (const id of unacked) unacked.delete(id), ack(id)
+      const backlog = m.sync ? m.sync.total > 0 : m.registered
+      set({ conn: 'online', sync: backlog ? { total: m.sync?.total ?? 0, saved: 0 } : undefined })
+      void flushAcks()
+      void flushReceipts()
+      drainMedia()
       linkToken = null
       refreshDevices()
-      // Register our access key before anything else goes out (the RPC layer only works once online).
-      // Only the main device does on every connect: a linked one that was offline may still hold the
-      // key from before a block replaced it, and would hand it back to the blocked person.
-      if (acct!.is_main || newAk) await rpc({ t: 'access', key: myAk }).catch(() => {})
-      // First run with a wrap key: tell our other devices and (with our profile) everyone we write to.
-      if (acct!.is_main && !wkOut) {
-        wkOut = true
-        setProfile({})
-      }
-      registerPush()
-      // A restore that didn't finish (or failed) goes first: a backup made before it would replace the old one.
-      if (acct!.is_main) void (async () => ((await kv('restore')) ? (await tryRestore()) && backupSoon() : backupSoon()))()
-      retryPending()
-      void flushOutbox()
-      if (state.phase === 'app') handleInvite()
+      // Decrypt as soon as local keys are ready. Don't hold the first page
+      // behind an extra round trip or generating a new supply of prekeys.
+      void afterLogin(sock, newAk, uploaded ? m : undefined).catch((e) => console.warn('login maintenance', e))
       break
     }
     case 'prekeys':
       topUp(m.count, m.kyber ?? 40)
-      break
-    case 'msg':
-      receive(m)
       break
     case 'devices':
       refreshDevices()
@@ -893,6 +1106,38 @@ async function onPush(m: any) {
       if (m.error === 'unlinked') unlinkedHere()
       else console.error('server:', m.error)
   }
+}
+
+async function afterLogin(sock: WebSocket, newAk: boolean, replenish?: { prekeys: number; kyber?: number }) {
+  // Register before sending. A linked device that was offline may still
+  // hold a key from before a block and must never put the old one back.
+  if (acct!.is_main || newAk) await rpc({ t: 'access', key: myAk }).catch(() => {})
+  if (ws !== sock || unlinkedNow) return
+  void registerPush()
+  await waitFor(() => !state.sync || ws !== sock || unlinkedNow)
+  if (ws !== sock || state.conn !== 'online' || unlinkedNow) return
+
+  if (replenish) {
+    const { prekeys, kyber = 0 } = replenish
+    if (prekeys < 20 || kyber < 10) void topUp(prekeys, kyber).catch(() => {})
+    void serial(async () => {
+      if (!acct!.rotate(Date.now())) return
+      const keys = JSON.parse(acct!.keys(0, 0))
+      await saveAccount()
+      await rpc({ t: 'keys', keys })
+    }).catch(() => {})
+  }
+  if (acct!.is_main && !wkOut) {
+    wkOut = true
+    setProfile({})
+  }
+  // Finish restoring before a new backup could replace the old one.
+  if (acct!.is_main) void (async () => ((await kv('restore')) ? (await tryRestore()) && backupSoon() : backupSoon()))()
+  recoverGroups()
+  void groupOutbox.flush()
+  void retryPending()
+  void flushOutbox()
+  if (state.phase === 'app') handleInvite()
 }
 
 // ---------- devices ----------
@@ -907,6 +1152,7 @@ async function refreshDevices() {
     const before = state.devices
     set({ devices: r.devices })
     ownDevices = r.devices.filter((d: DeviceInfo) => d.ready).map((d: DeviceInfo) => d.id)
+    if (pendingReads.size) void flushReceipts()
     // Tell every device when one is added, so a device you didn't link can't hide.
     for (const d of r.devices as DeviceInfo[])
       if (before.length && d.ready && !before.some((b) => b.id === d.id && b.ready) && d.id !== acct?.device) toast(`New device linked to your account: ${d.name ?? `device ${d.id}`}`)
@@ -1181,6 +1427,8 @@ async function mergeArchive(a: Archive) {
   }
   Object.keys(chats).forEach((id) => dirty.add(id))
   set({ chats, people: { ...a.people, ...state.people }, stickers: a.stickers ?? [], gifs: a.gifs ?? [], blocked: a.blocked ?? [] })
+  await findRetiredGroups()
+  recoverGroups()
   await saveChats()
   await kv('people', state.people)
   await saveStickers()
@@ -1311,7 +1559,7 @@ async function senderCert() {
  * instead of who we are, so asking doesn't tell the server who's about to write to them.
  */
 async function sealedBundles(peer: string, access: string, devices?: number[]): Promise<{ device: number; bundle: unknown }[]> {
-  const r = await fetch(`${SERVER.origin}/sealed/bundles`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ to: peer, access, devices }) })
+  const r = await sealedRequest('/sealed/bundles', { to: peer, access, devices })
   if (r.status === 401) throw new SealedRefused()
   if (!r.ok) throw new Error(`bundles ${r.status}`)
   return (await r.json()).bundles
@@ -1320,6 +1568,28 @@ async function sealedBundles(peer: string, access: string, devices?: number[]): 
 export class SealedRefused extends Error {
   constructor() {
     super('sealed_refused')
+  }
+}
+
+/** The relay can decline a burst before queueing anything. Retry only explicit throttles,
+ * reusing the already persisted ciphertext. Ambiguous network failures go to the outbox. */
+async function deliveryRpc(req: Record<string, unknown>) {
+  for (let n = 0; ; n++) {
+    try {
+      return await rpc(req)
+    } catch (e) {
+      if (!(e instanceof Error) || e.message !== 'slow_down' || n >= 5) throw e
+      await new Promise((res) => setTimeout(res, 60 * 2 ** n))
+    }
+  }
+}
+
+async function sealedRequest(path: '/sealed' | '/sealed/bundles', payload: object) {
+  const body = JSON.stringify(payload)
+  for (let n = 0; ; n++) {
+    const r = await fetch(SERVER.origin + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(30_000) })
+    if (r.status !== 429 || n >= 5) return r
+    await new Promise((res) => setTimeout(res, 100 * 2 ** n))
   }
 }
 
@@ -1332,13 +1602,13 @@ async function ensureSessions(peer: string, devices?: number[], ak?: string) {
     return
   }
   if (!devices) {
-    const { bundles } = await rpc({ t: 'bundles', id: peer })
+    const { bundles } = await deliveryRpc({ t: 'bundles', id: peer })
     for (const b of bundles) if (!acct!.has_session(peer, b.device)) acct!.start_session(peer, b.device, JSON.stringify(b.bundle), Date.now())
     return
   }
   for (const d of devices) {
     if (acct!.has_session(peer, d)) continue
-    const { bundle } = await rpc({ t: 'bundle', id: peer, device: d })
+    const { bundle } = await deliveryRpc({ t: 'bundle', id: peer, device: d })
     acct!.start_session(peer, d, JSON.stringify(bundle), Date.now())
   }
 }
@@ -1346,7 +1616,14 @@ async function ensureSessions(peer: string, devices?: number[], ak?: string) {
 async function fixDevices(peer: string, m: { missing?: number[]; extra?: number[] }, ak?: string) {
   for (const d of m.extra ?? []) acct!.drop_session(peer, d)
   // Remembered, so the unlinked device can't carry on writing to us with its last sender certificate.
-  if (m.extra?.length) setPerson(peer, { gone: [...new Set([...(state.people[peer]?.gone ?? []), ...m.extra])].slice(-50), wd: state.people[peer]?.wd?.filter((d) => !m.extra!.includes(d)) })
+  if (m.extra?.length) {
+    setPerson(peer, { gone: [...new Set([...(state.people[peer]?.gone ?? []), ...m.extra])].slice(-50), wd: state.people[peer]?.wd?.filter((d) => !m.extra!.includes(d)), gd: state.people[peer]?.gd?.filter((d) => !m.extra!.includes(d)) })
+    // A removed device may still hold our previous chain. Start a new one on the
+    // next broadcast, even though the account itself remains in the group.
+    for (const c of Object.values(state.chats)) {
+      if (c.group && c.group.members.length > PAIRWISE_LIMIT && c.group.members.includes(peer)) await dropSendingKey(c.id)
+    }
+  }
   await ensureSessions(peer, m.missing ?? [], ak)
 }
 
@@ -1358,6 +1635,10 @@ async function fixDevices(peer: string, m: { missing?: number[]; extra?: number[
 function deliver(peer: string, p: Payload, opts: { openOk?: boolean } = {}) {
   return serial(async () => {
     const self = peer === acct!.id
+    const recovery = p.t === 'group-query' && p.recover && state.chats[p.g]?.recovering?.includes(peer)
+    if (!self && p.g && p.t !== 'group' && p.t !== 'leave' && !recovery && !isGroupMember(p.g, peer)) throw new Error('not in this chat')
+    if ((p.t === 'group-query' || p.t === 'group-proof' || p.t === 'group-ready') && (isBlocked(peer) || state.chats[p.g]?.request)) throw new Error('not_allowed')
+    if (p.g && p.gh && p.gh !== state.chats[p.g]?.group?.hash) throw new Error('Group changed during send')
     // fog-bot's allowlist: nothing at all (messages, profile, receipts) goes to anyone not on it.
     if (!self && bot?.reach && !bot.reach(peer)) throw new Error('not_allowed')
     const bytes = onWire(p)
@@ -1365,7 +1646,7 @@ function deliver(peer: string, p: Payload, opts: { openOk?: boolean } = {}) {
     // (The server learns this one bit per message; Signal sends the same.)
     // Incoming calls ring (a 1:1 offer, or a group call starting); offers inside a group call don't.
     const call = p.t === 'call' && ((p.k === 'offer' && !p.gc) || p.k === 'ring')
-    const urgent = (p.t === 'text' && !p.quiet) || call
+    const urgent = (p.t === 'text' && !p.quiet) || (p.t === 'sk' && !!p.urgent) || call
     let ak = self ? undefined : state.people[peer]?.ak
     let akRequest = false
     const targets = () => Array.from(acct!.session_devices(peer)).filter((d) => !(self && d === acct!.device))
@@ -1381,7 +1662,7 @@ function deliver(peer: string, p: Payload, opts: { openOk?: boolean } = {}) {
         // The second lock, for each of their devices that opens it (see myWk).
         const { wk, wd } = state.people[peer] ?? {}
         const msgs = await Promise.all(sealed.map(async ({ device, body }) => ({ device, body: b64(wk && wd?.includes(device) ? await sealWrap(wk, body) : body) })))
-        const r = await fetch(`${SERVER.origin}/sealed`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ to: peer, msgs, access: ak, urgent, call }) })
+        const r = await sealedRequest('/sealed', { to: peer, msgs, access: ak, urgent, call })
         if (r.ok) return
         if (r.status === 409) {
           await fixDevices(peer, await r.json(), ak)
@@ -1401,7 +1682,7 @@ function deliver(peer: string, p: Payload, opts: { openOk?: boolean } = {}) {
       const msgs = devices.map((d) => ({ device: d, body: b64(acct!.encrypt(peer, d, bytes, Date.now())) }))
       await saveAccount()
       try {
-        await rpc({ t: 'send', to: peer, msgs, urgent, call })
+        await deliveryRpc({ t: 'send', to: peer, msgs, urgent, call })
       } catch (e: any) {
         if (e.message !== 'devices') throw e
         await fixDevices(peer, e.data)
@@ -1461,20 +1742,120 @@ async function flushOutbox() {
 async function deliverTo(chatId: string, who: string, p: Payload, opts: { openOk?: boolean } = {}) {
   const c = state.chats[chatId]
   if (!c || c.group?.left || !others(c).includes(who)) throw new Error('not in this chat')
+  if (c.group && groupOutbox.waitingFor(chatId, who)) {
+    await groupOutbox.flush()
+    if (groupOutbox.waitingFor(chatId, who)) throw new Error('Membership update pending')
+  }
   await deliver(who, c.group ? { ...p, g: chatId, gv: c.group.v, gh: c.group.hash } : p, opts)
 }
 
-/** Send to a chat: one peer, or every other group member (each with its own Signal session). */
-async function deliverChat(chatId: string, p: Payload, opts: { openOk?: boolean } = {}) {
-  const c = state.chats[chatId]
-  if (!c || c.group?.left) return
-  // Settle every member's copy before reporting, so one refusal doesn't hide another member's failure.
-  const results = await Promise.allSettled(others(c).map((m) => deliver(m, c.group ? { ...p, g: chatId, gv: c.group.v, gh: c.group.hash } : p, opts)))
-  const failed = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
-  if (failed.length) throw failed.find((r) => r.reason instanceof SealedRefused)?.reason ?? failed[0].reason
+/** The original multi-device relay contract still applies. Fast delivery requires a confirmed
+ * distribution and a wrap key for every current device. A 409 falls back to the ordinary
+ * pairwise path, which repairs the list and distributes at this message's iteration. */
+async function sendCiphertext(peer: string, chat: string, g: Group, bundle: Awaited<ReturnType<typeof encryptGroup>>, first: Extract<Payload, { t: 'sk' }>, cert: Uint8Array | undefined, opts: { openOk?: boolean }, remember?: (peer: string, device: number) => void) {
+  if (bot?.reach && !bot.reach(peer)) throw new Error('not_allowed')
+  const { ak, wk, wd } = state.people[peer] ?? {}
+  const devices = Array.from(acct!.session_devices(peer))
+  if (cert && ak && wk && devices.length && devices.every((d) => wd?.includes(d) && hasKey(chat, bundle.id, peer, d))) {
+    const msgs = await Promise.all(devices.map(async (device) => {
+      const sealed = acct!.seal_group(peer, device, chat, bundle.ciphertext, cert)
+      const tagged = new Uint8Array(1 + sealed.length)
+      tagged[0] = SEALED_GROUP
+      tagged.set(sealed, 1)
+      return { device, body: b64(await sealWrap(wk, tagged)) }
+    }))
+    if (state.chats[chat]?.group !== g || !isGroupMember(chat, peer)) throw new Error('Group changed during send')
+    for (const d of devices) remember?.(peer, d)
+    const r = await sealedRequest('/sealed', { to: peer, access: ak, msgs, urgent: first.urgent })
+    if (r.ok) return
+    if (r.status === 401 && !opts.openOk) throw new SealedRefused()
+    if (r.status !== 409 && r.status !== 401) throw new Error(`sealed send failed: ${r.status}`)
+  }
+  if (state.chats[chat]?.group !== g) throw new Error('Group changed during send')
+  return deliver(peer, first, opts)
 }
 
-const patchMsg = (chat: string, id: string, patch: Partial<Msg>) => setMsgs(chat, (ms) => ms.map((m) => (m.id === id ? { ...m, ...patch } : m)))
+const broadcasts = new Set(['text', 'edit', 'delete', 'react', 'vote', 'timer', 'pin', 'thread'])
+const sendingGroups = new Map<string, Promise<void>>()
+
+/** Sender Keys are for broadcasts only. One-member messages, receipts, calls, and control
+ * traffic retain per-device Signal sessions. Keep broadcasts in order within a group. */
+function deliverChat(chat: string, p: Payload, opts: { openOk?: boolean; audience?: string[]; message?: Msg } = {}) {
+  const c = state.chats[chat]
+  if (!c?.group) return isGroup(chat) || isLocalChat(chat) ? Promise.resolve() : deliver(chat, p, opts)
+  const g = c.group
+  if (g.left) return Promise.reject(new Error('Not a member of this group'))
+  // Typing indicators expire quickly. Never build a backlog of them behind a
+  // large broadcast, and yield to a message as soon as the current batch ends.
+  if (p.t === 'typing' && (sendingGroups.has(chat) || groupOutbox.pending(chat))) return Promise.resolve()
+  const send = async () => {
+    if (groupOutbox.pending(chat)) await groupOutbox.flush()
+    if (state.chats[chat]?.group !== g) throw new Error('Group changed during send')
+    const payload = { ...p, g: chat, gv: g.v, gh: g.hash }
+    const members = others(c)
+    const message = opts.message
+    const peers = opts.audience ? members.filter((peer) => opts.audience!.includes(peer) && (!message || eligible(c, message, peer))) : members
+    if (!peers.length && opts.audience?.length) throw new Error('Original recipients left the group')
+    const options = (peer: string) => ({ openOk: opts.openOk && !!message?.sealed?.includes(peer) })
+    let sendOne = (peer: string) => deliver(peer, payload, options(peer))
+    if (!message?.only && peers.length === members.length && g.members.length > PAIRWISE_LIMIT && g.grant && broadcasts.has(p.t)) {
+      const plain = onWire({ ...payload, sender: acct!.id, device: acct!.device })
+      // Distribution envelopes add a base64 layer. Oversized payloads fit more efficiently
+      // directly in the pairwise session (the relay caps each body at 256 KiB).
+      if (plain.length < 130_000) {
+        const bundle = await serial(() => encryptGroup(acct!, chat, g, plain))
+        const first: Extract<Payload, { t: 'sk' }> = { t: 'sk', g: chat, gv: g.v, gh: g.hash, key: b64(bundle.distribution), body: b64(bundle.ciphertext), urgent: p.t === 'text' && !p.quiet }
+        const cert = peers.some((m) => state.people[m]?.ak) ? await senderCert() : undefined
+        const remember = p.t === 'text' ? await rememberBroadcast(chat, bundle.id, bundle.ciphertext, p.id) : undefined
+        sendOne = (peer) => sendCiphertext(peer, chat, g, bundle, first, cert, options(peer), remember)
+      }
+    }
+    const errors: unknown[] = []
+    // Bound simultaneous sealed HTTP requests, without serializing a network round trip
+    // for every established recipient. Always try the other recipients after a failure.
+    for (let i = 0; i < peers.length; i += 8) {
+      if (p.t === 'typing' && sendingGroups.get(chat) !== pending) break
+      const batch = peers.slice(i, i + 8)
+      const results = await Promise.allSettled(batch.map(async (peer) => {
+        if (groupOutbox.waitingFor(chat, peer)) throw new Error('Membership update pending')
+        if (message) {
+          const current = state.chats[chat]?.messages.find((m) => m.id === message.id)
+          if (!current || !outstanding(current).includes(peer)) return
+          if (state.chats[chat].awaiting?.includes(peer)) {
+            checkUpgrade(chat, peer)
+            throw new Error('Waiting for upgrade')
+          }
+          await shareProfile(peer, options(peer).openOk)
+        }
+        await sendOne(peer)
+      }))
+      const accepted: string[] = []
+      const refused: string[] = []
+      results.forEach((result, j) => {
+        if (result.status === 'fulfilled') accepted.push(batch[j])
+        else {
+          errors.push(result.reason)
+          if (result.reason instanceof SealedRefused) refused.push(batch[j])
+        }
+      })
+      if (message && (accepted.length || refused.length)) {
+        await serial(async () => {
+          updateMessage(chat, message.id, (m) => checkpoint(m, accepted, refused))
+          await saveChats()
+        })
+      }
+    }
+    if (errors.length) throw errors.find((e) => e instanceof SealedRefused) ?? errors[0]
+  }
+  const pending: Promise<void> = (sendingGroups.get(chat) ?? Promise.resolve()).catch(() => {}).then(send)
+  sendingGroups.set(chat, pending)
+  return pending.finally(() => { if (sendingGroups.get(chat) === pending) sendingGroups.delete(chat) })
+}
+
+function updateMessage(chat: string, id: string, update: (m: Msg) => Msg) {
+  if (state.chats[chat]) setMsgs(chat, (ms) => ms.map((m) => m.id === id ? update(m) : m))
+}
+const patchMsg = (chat: string, id: string, patch: Partial<Msg>) => updateMessage(chat, id, (m) => ({ ...m, ...patch }))
 /** A video's thumbnail came out black (made on an older app): use a frame we grabbed while it played. Local only. */
 export function setVideoThumb(chat: string, id: string, thumb: string) {
   setMsgs(chat, (ms) => ms.map((m) => (m.id === id && m.att ? { ...m, att: { ...m.att, thumb } } : m)))
@@ -1493,13 +1874,20 @@ export function rotateAccessKey() {
   for (const c of Object.values(state.chats)) if (c.group && !c.group.left && !c.request) shareWithGroup(c.id)
 }
 
-/** Profiles are shared lazily: only with people we write to (like Signal's profile keys). */
+// A first message often races profile sharing from the invitation, especially in a
+// large group. Coalesce those sends without widening permission to send unsealed.
+const sharing = new Map<string, Promise<void>>()
 async function shareProfile(peer: string, openOk = false) {
-  if (isBlocked(peer)) return
   const p = state.profile
-  if (state.people[peer]?.sent === p.v) return
-  await deliver(peer, { t: 'profile', name: p.name, avatar: p.avatar, ak: myAk, wk: myWk || undefined, bot: p.bot }, { openOk })
-  setPerson(peer, { sent: p.v })
+  if (isBlocked(peer) || state.people[peer]?.sent === p.v) return
+  const key = peer + '/' + p.v + '/' + openOk
+  const pending = sharing.get(key)
+  if (pending) return pending
+  const send = deliver(peer, { t: 'profile', name: p.name, avatar: p.avatar, ak: myAk, wk: myWk || undefined, bot: p.bot }, { openOk })
+    .then(() => setPerson(peer, { sent: p.v }))
+    .finally(() => sharing.delete(key))
+  sharing.set(key, send)
+  return send
 }
 
 const wire = ({ lid: _, ...a }: Att): WireAtt => a
@@ -1510,6 +1898,12 @@ export async function sendMessage(chat: string, text: string, opts: SendOpts = {
   const ttl = state.chats[chat]?.timer || undefined
   const now = Date.now()
   const m: Msg = { id: msgId(), mine: true, text, ts: now, status: 'sending', reply: opts.reply, att: opts.att, fwd: opts.fwd, ttl, exp: ttl ? now + ttl * 1000 : undefined, men: opts.men?.length ? opts.men : undefined, poll: opts.poll, link: opts.link }
+  const c = state.chats[chat]
+  if (c?.group) {
+    m.audience = opts.only ? [opts.only] : others(c)
+    m.pending = m.audience
+    m.groupVersion = c.group.v
+  }
   for (const k of ['md', 'kb', 'card', 'live', 'quiet', 'only', 'th'] as const) if (opts[k]) Object.assign(m, { [k]: opts[k] })
   setChat(chat, (c) => ({ ...c, request: undefined, messages: [...c.messages, m] }))
   saveChatsSoon()
@@ -1540,40 +1934,106 @@ export async function sendAtt(chat: string, att: Att, text = '', reply?: string,
   await sendMessage(chat, text, { att, reply, th })
 }
 
-async function push(chat: string, m: Msg, openOk = false) {
+function textPayload(m: Msg, att = m.att): Extract<Payload, { t: 'text' }> {
+  return { t: 'text', id: m.id, text: m.text, ts: m.ts, reply: m.reply, fwd: m.fwd, att: att && wire(att), ttl: m.ttl, men: m.men, poll: m.poll, link: m.link, ...botWire(m) }
+}
+
+const sending = new Map<string, Promise<void>>()
+const retries = new Map<string, { delay: number; timer: ReturnType<typeof setTimeout> }>()
+const findMessage = (chat: string, id: string) => state.chats[chat]?.messages.find((m) => m.id === id)
+
+function push(chat: string, m: Msg, openOk = false): Promise<void> {
+  const current = sending.get(m.id)
+  if (current) return current
+  const latest = findMessage(chat, m.id)
+  if (!latest || latest.relayed || !['failed', 'sending'].includes(latest.status ?? '') || (latest.exp && latest.exp <= Date.now())) return Promise.resolve()
+  const previous = retries.get(m.id)
+  clearTimeout(previous?.timer)
+  retries.delete(m.id)
+  // Avoid re-encrypting a broadcast, mirroring its contents or flickering the
+  // delivery indicator on each timer tick while every remaining peer is on 0.6.
+  const waiting = latest.status === 'failed' && waitingForUpgrade(state.chats[chat], latest)
+  if (waiting) for (const peer of outstanding(latest)) checkUpgrade(chat, peer)
+  else if (latest.status === 'failed') patchMsg(chat, m.id, { status: 'sending' })
+  const attempt = (waiting ? Promise.resolve(true) : sendAttempt(chat, latest, openOk)).then((retryable) => {
+    if (!retryable || state.conn !== 'online' || findMessage(chat, m.id)?.status !== 'failed') return
+    const delay = Math.min(300_000, (previous?.delay ?? 2_500) * 2)
+    const timer = setTimeout(() => {
+      const next = findMessage(chat, m.id)
+      if (next?.status === 'failed' && state.conn === 'online') void push(chat, next)
+      else retries.delete(m.id)
+    }, delay)
+    retries.set(m.id, { delay, timer })
+  }).finally(() => sending.delete(m.id))
+  sending.set(m.id, attempt)
+  return attempt
+}
+
+async function sendAttempt(chat: string, m: Msg, openOk: boolean) {
   if (chat === SAVED && !otherDevices().length) return patchMsg(chat, m.id, { status: 'sent' })
-  if (chat === GUIDE) return patchMsg(chat, m.id, { status: 'read' }), guide?.hear(m)
+  if (chat === GUIDE) return patchMsg(chat, m.id, { status: 'read' }), guide?.hear(m), false
+  const group = isGroup(chat)
   try {
+    if (group) await serial(saveChats)
+    if (state.conn !== 'online') throw new Error('offline')
     let att = m.att
     if (att && !att.id) {
       att = await upload(att, (size) => rpc({ t: 'upload', size }).then((r) => r.id))
       patchMsg(chat, m.id, { att })
     }
     const c = state.chats[chat]
-    for (const peer of c ? others(c) : []) await shareProfile(peer, openOk)
+    const current = findMessage(chat, m.id)
+    if (!current || (current.exp && current.exp <= Date.now())) return
+    if (group && (!c?.group || c.group.left || c.request || !audience(current))) throw new Error('Missing original recipients')
+    if (c && !group && !isLocalChat(chat)) await shareProfile(chat, openOk)
     if (chat === SAVED) {
-      // Awaited, unlike mirror(): our other devices are the only recipients, so a copy lost to a dropped
-      // connection (likely right after a long upload) must leave the message failed, for retryPending.
+      // Other devices are the only recipients, so a dropped connection needs a retry.
       await deliver(acct!.id, { t: 'sent', chat, p: { t: 'text', id: m.id, text: m.text, ts: m.ts, reply: m.reply, att: att && wire(att) } })
       return patchMsg(chat, m.id, { status: 'sent' })
     }
-    const p: Payload = { t: 'text', id: m.id, text: m.text, ts: m.ts, reply: m.reply, fwd: m.fwd, att: att && wire(att), ttl: m.ttl, men: m.men, poll: m.poll, link: m.link, ...botWire(m) }
-    // Our other devices first, so they already have the message when the recipient's receipt arrives.
-    mirror({ t: 'sent', chat, p: m.only ? { ...p, only: m.only } : p })
-    await (m.only ? deliverTo(chat, m.only, { ...p, only: 1 }, { openOk }) : deliverChat(chat, p, { openOk }))
-    patchMsg(chat, m.id, { status: 'sent', sealFail: undefined })
+    const p = textPayload(current, att)
+    // Keep the recipient list inside our own device sync, never in the broadcast.
+    mirror({ t: 'sent', chat, p: current.only ? { ...p, only: current.only } : p, audience: current.audience, groupVersion: current.groupVersion })
+    if (group) {
+      const to = outstanding(current)
+      if (to.length) await deliverChat(chat, current.only ? { ...p, only: 1 } : p, { openOk, message: current, audience: to })
+      const after = findMessage(chat, m.id)
+      if (after && outstanding(after).length) throw new Error('Original recipients left the group')
+    } else await deliverChat(chat, p, { openOk })
+    updateMessage(chat, m.id, (x) => x.status === 'read' || x.status === 'delivered' ? x : { ...x, status: 'sent', pending: undefined, sealFail: undefined })
   } catch (e) {
-    patchMsg(chat, m.id, { status: 'failed', sealFail: e instanceof SealedRefused || undefined })
+    updateMessage(chat, m.id, (x) => {
+      if (x.status === 'read' || x.status === 'delivered' || (group && audience(x) && !outstanding(x).length)) return x
+      return { ...x, status: 'failed', sealFail: group ? x.sealFail : e instanceof SealedRefused || undefined }
+    })
+    if (e instanceof Error && ['not_found', 'not_allowed', 'Missing original recipients', 'Original recipients left the group'].includes(e.message)) return false
+    if (!group) return !(e instanceof SealedRefused)
+    const x = findMessage(chat, m.id)
+    return !!x && outstanding(x).some((peer) => !x.sealed?.includes(peer) && eligible(state.chats[chat], x, peer))
+  } finally {
+    if (group) {
+      const x = findMessage(chat, m.id)
+      if (x) mirror({ t: 'progress', chat, id: m.id, pending: outstanding(x) })
+      await serial(saveChats).catch(storageFull)
+    }
   }
 }
 
-/** Resend a failed message. `openOk`: the user agreed to send it without sealed sender (the server then learns it's from us). */
-export const retry = (chat: string, m: Msg, openOk = false) => (patchMsg(chat, m.id, { status: 'sending' }), push(chat, m, openOk))
+/** A retry uses the latest checkpoints even if its button was rendered before a receipt arrived. */
+export const retry = (chat: string, m: Msg, openOk = false) => push(chat, m, openOk)
 
-/** Resend anything that didn't make it while offline. Receivers dedupe by message id. */
-function retryPending() {
-  for (const c of Object.values(state.chats))
-    for (const m of c.messages) if (m.mine && (m.status === 'sending' || m.status === 'failed')) push(c.id, m)
+function retryPending(chat?: string, peer?: string) {
+  const sends: Promise<void>[] = []
+  for (const c of Object.values(state.chats)) {
+    if (chat && chat !== c.id) continue
+    for (const m of c.messages) {
+      if (!m.mine || m.relayed || (m.status !== 'sending' && m.status !== 'failed')) continue
+      if (peer && !outstanding(m).includes(peer)) continue
+      if (c.group && !outstanding(m).some((p) => eligible(c, m, p))) continue
+      sends.push(push(c.id, m))
+    }
+  }
+  return Promise.allSettled(sends)
 }
 
 const lastTyping = new Map<string, number>()
@@ -1722,21 +2182,21 @@ export const sendSignal = (peer: string, p: Omit<CallSignal, 't'>) => deliver(pe
 /** A group call signal for everyone in the group (each copy end-to-end encrypted, like any message). */
 export const sendGroupSignal = (group: string, p: Omit<CallSignal, 't'>) => deliverChat(group, { t: 'call', ...p })
 /** Is `who` a current member of group `gid` (and are we)? */
-export const inGroupCall = (gid: string, who: string) => {
+export const isGroupMember = (gid: string, who: string) => {
   const g = state.chats[gid]?.group
   return !!g && !g.left && g.members.includes(who) && !g.gone?.includes(who)
 }
 /** Answered or declined here: stop the ringing on our other devices. Only useful right now, so not queued. */
 export const callHandled = (id: string) => void (otherDevices().length && deliver(acct!.id, { t: 'call', id, k: 'elsewhere' }).catch(() => {}))
 
-export function addCallRecord(peer: string, call: CallRecord, by?: string) {
+export function addCallRecord(peer: string, call: CallRecord, by?: string, historicalAt?: number) {
   const me = state.me!.id
   const missed = !call.out && call.missed
   const req = !state.chats[peer] || !!state.chats[peer].request
   if (req && !call.out && requestFull(peer)) return
-  setChat(peer, (c) => ({ ...c, request: req && !call.out ? true : c.request, unread: missed && state.active !== peer ? c.unread + 1 : c.unread, messages: [...c.messages, sysMsg({ k: 'call', by: by ?? (call.out ? me : peer), call })] }))
+  setChat(peer, (c) => ({ ...c, request: req && !call.out ? true : c.request, unread: missed && state.active !== peer ? c.unread + 1 : c.unread, messages: [...c.messages, sysMsg({ k: 'call', by: by ?? (call.out ? me : peer), call }, historicalAt)] }))
   saveChats()
-  if (missed && !req) notify(peer, `Missed ${call.video ? 'video' : 'voice'} call`)
+  if (missed && !req && historicalAt === undefined) notify(peer, `Missed ${call.video ? 'video' : 'voice'} call`)
 }
 
 /**
@@ -1767,7 +2227,8 @@ export function editMessage(chat: string, id: string, text: string, opts: EditOp
   const p: Extract<Payload, { t: 'edit' }> = { t: 'edit', id, text, kb: opts.kb, card: opts.card, live: opts.live === undefined ? undefined : opts.live ? 1 : 0 }
   patchMsg(chat, id, applyEdit(m, p))
   mirror({ t: 'sent', chat, p })
-  const sent = m.only ? deliverTo(chat, m.only, p) : deliverChat(chat, p)
+  const targets = audience(m)?.filter((peer) => eligible(state.chats[chat], m, peer) && !outstanding(m).includes(peer))
+  const sent = deliverChat(chat, p, { audience: targets })
   sent.catch(() => toast("Edit wasn't sent. Check your connection."))
   return sent
 }
@@ -1794,8 +2255,9 @@ export function deleteMessages(chat: string, ids: string[], everyone: boolean) {
   gone.forEach((m) => releaseAtt(m.att))
   if (everyone)
     for (const m of gone)
-      if (m.mine && m.status !== 'failed') {
-        deliverChat(chat, { t: 'delete', id: m.id }).catch(() => toast("Couldn't delete for everyone. Check your connection."))
+      if (m.mine && (m.status !== 'failed' || audience(m)?.length)) {
+        const targets = audience(m)?.filter((peer) => eligible(state.chats[chat], m, peer))
+        deliverChat(chat, { t: 'delete', id: m.id }, { audience: targets }).catch(() => toast("Couldn't delete for everyone. Check your connection."))
         mirror({ t: 'sent', chat, p: { t: 'delete', id: m.id } })
       }
 }
@@ -1824,9 +2286,17 @@ export function markUnread(chat: string, unread: boolean) {
   saveChatsSoon()
 }
 export function muteChat(chat: string, until: number) {
+  const c = state.chats[chat]
+  if (c?.group) return setGroupAlerts(chat, c.alerts ?? 'all', until)
   setChat(chat, (c) => ({ ...c, muted: until || undefined }))
   saveChatsSoon()
   mirror({ t: 'chatmeta', chat, muted: until })
+}
+export function setGroupAlerts(chat: string, alerts: GroupAlerts, until = 0) {
+  if (!state.chats[chat]?.group) return
+  setChat(chat, (c) => ({ ...c, alerts, muted: until || undefined }))
+  void serial(saveChats).catch(storageFull)
+  mirror({ t: 'chatmeta', chat, alerts, muted: until })
 }
 export function archiveChat(chat: string, archived: boolean) {
   setChat(chat, (c) => ({ ...c, archived: archived || undefined, pinned: archived ? false : c.pinned }))
@@ -1877,7 +2347,12 @@ export function acceptRequest(chat: string) {
   saveChats()
   mirror({ t: 'chatmeta', chat, accepted: true })
   markRead(chat)
-  if (state.chats[chat]?.group) shareWithGroup(chat)
+  if (state.chats[chat]?.recovering) recoverGroups(chat)
+  else if (state.chats[chat]?.group) {
+    shareWithGroup(chat)
+    const g = state.chats[chat].group!
+    if (g.grant && g.by && g.by !== acct!.id) sendReady(chat, g.by)
+  }
 }
 
 export function block(id: string) {
@@ -1901,157 +2376,407 @@ export async function report(id: string) {
   toast('Reported and blocked')
 }
 
-export function deleteChat(chat: string) {
+export async function deleteChat(chat: string) {
   const c = state.chats[chat]
-  if (c?.group && !c.group.left) leaveGroup(chat)
+  // Declining an unsolicited invite stays silent, even if the inviter has already
+  // assigned us a role. An unaccepted handoff must never prevent deletion.
+  if (c?.group && !c.request && !c.group.left && !(await leaveGroup(chat))) return
+  await serial(async () => {
+    const current = state.chats[chat]
+    if (!current || (current.group && !current.request && !current.group.left)) return
+    await forgetChat(current)
+    await saveChats()
+    mirror({ t: 'chatmeta', chat, deleted: true })
+  })
+}
+
+// Keep only a version and a flag for a deleted group. Otherwise an old queued
+// rename can silently recreate it, even when the user deliberately left.
+type DeletedGroup = { v: number; awaitingRemoval: boolean }
+async function forgetChat(c: Chat) {
+  const chat = c.id
+  if (c.group) {
+    clearTimeout(recovering.get(chat)?.timer)
+    recovering.delete(chat)
+    await inboundRecord<DeletedGroup>('left:' + chat, { v: c.group.v ?? 0, awaitingRemoval: c.group.members.includes(state.me!.id) })
+    await dropGroupKeys(chat, inboxPage?.records)
+  }
   const { [chat]: _, ...rest } = state.chats
   dirty.add(chat)
   set({ chats: rest, active: state.active === chat ? null : state.active })
-  c?.messages.forEach((m) => releaseAtt(m.att))
-  saveChats()
-  mirror({ t: 'chatmeta', chat, deleted: true })
+  if (c.group) await releaseBroadcasts()
+  c.messages.forEach((m) => releaseAtt(m.att))
 }
 
 // ---------- groups ----------
-// Group state (members, name, photo) is versioned and signed by the owner's identity key. Members
-// only accept newer, correctly signed versions, and every group message carries a fingerprint of the
-// sender's view: if two members hold the same version with different contents (an owner showing
-// different groups to different people), everyone is warned.
-const ID_RE = /^[A-Za-z0-9_-]{43}$/
-/** g:<owner account id>:<random>. Binding the owner into the id stops anyone else claiming the group. */
-const GID_RE = /^g:[A-Za-z0-9_-]{43}:[A-Za-z0-9_-]{22}$/
 /** Message ids start with the sender's account id prefix (checked on receipt in groups). */
 const msgId = () => `${state.me!.id.slice(0, 16)}.${crypto.randomUUID()}`
 const sysMsg = (sys: Sys, ts = Date.now()): Msg => ({ id: crypto.randomUUID(), mine: false, text: '', ts, sys, seen: true })
 
-const sha256 = async (s: string) => new Uint8Array(await crypto.subtle.digest('SHA-256', te.encode(s)))
-async function groupCanon(id: string, g: { members: string[]; owner: string; v: number }, name: string, avatar?: string) {
-  const av = avatar ? b64((await sha256(avatar)).subarray(0, 16)) : ''
-  return `fog-group-v1\n${id}\n${g.v}\n${g.owner}\n${name}\n${av}\n${[...g.members].sort().join(',')}`
+// 0.6 kept only the founder's signed retirement, along with synthetic
+// "removed everyone" and "renamed" events. Verify it before contacting anyone.
+// A voluntary leave on an older build is recorded in the conversation itself.
+async function findRetiredGroups() {
+  const me = acct!.id
+  for (const c of Object.values(state.chats)) {
+    const g = c.group
+    if (!g || (!g.left && g.owner !== me) || !(await retirement(c.id, c.name ?? '', c.avatar, g))) continue
+    const rename = c.messages.findLast((m) => m.sys?.k === 'rename' && m.sys.by === g.owner && m.sys.name === c.name)
+    const removed = rename && c.messages.findLast((m) => m.ts === rename.ts && m.sys?.k === 'remove' && m.sys.by === g.owner)
+    const last = c.messages.findLast((m) => (m.sys?.k === 'leave' && m.sys.by === me) || (m.sys?.k === 'add' && m.sys.who?.includes(me)))
+    if (last?.sys?.k === 'leave') {
+      // Older clients didn't persist a separate voluntary departure flag.
+      // Any later invitation still needs the user's explicit acceptance.
+      setChat(c.id, (chat) => ({ ...chat, group: { ...g, left: true, departed: true } }))
+      continue
+    }
+    const prior = c.recovering ?? [g.owner, ...(removed?.sys?.who ?? []).filter((m) => m !== me)]
+    setChat(c.id, (chat) => ({
+      ...chat, recovering: [...new Set(prior)], group: { ...g, left: true },
+      messages: chat.messages.filter((m) => m !== removed && m !== rename),
+    }))
+  }
 }
-const groupHash = async (canon: string) => b64((await sha256(canon)).subarray(0, 16))
 
-/** Owner side: bump the version and sign the new state. */
-async function signGroup(id: string, members: string[], name: string, avatar?: string, prev?: Group): Promise<Group> {
-  const g = { members, owner: state.me!.id, v: (prev?.v ?? 0) + 1 }
-  const canon = await groupCanon(id, g, name, avatar)
-  return { ...g, sig: b64(acct!.sign(te.encode(canon))), hash: await groupHash(canon) }
+const recovering = new Map<string, { delay: number; timer: ReturnType<typeof setTimeout> }>()
+export function recoverGroups(only?: string) {
+  if (state.conn !== 'online' || !acct) return
+  for (const c of Object.values(state.chats)) {
+    if (only && only !== c.id) continue
+    const last = recovering.get(c.id)
+    clearTimeout(last?.timer)
+    recovering.delete(c.id)
+    if (!c.recovering || c.request) continue
+    // Try the original signer first. Another former participant may have a
+    // newer proof if ownership changed or the founder is no longer available.
+    const candidates = c.recovering.filter((m) => !isBlocked(m) && (m === acct!.id || !bot?.reach || bot.reach(m)))
+    const peer = candidates[0]
+    if (!peer) continue
+    const ask = (who: string) => void deliver(who, { t: 'group-query', g: c.id, gv: c.group?.v, recover: true }).catch(() => {})
+    ask(peer)
+    if (last && candidates.length > 1) ask(candidates[1 + Math.floor(Math.random() * (candidates.length - 1))])
+    const delay = last ? Math.min(3_600_000, last.delay * 2) : 5_000
+    recovering.set(c.id, { delay, timer: setTimeout(() => recoverGroups(c.id), delay) })
+  }
 }
 
+// A relay acknowledgement from an old app doesn't mean it understood the
+// upgrade. Keep its deliveries local until it confirms a usable roster.
+function awaitingUpgrade(g: Group, prev?: Chat) {
+  if (!g.grant) return
+  const pending = activeMembers(g).filter((peer) => {
+    if (peer === acct!.id || peer === g.by) return false
+    if (prev?.awaiting?.includes(peer)) return true
+    const person = state.people[peer]
+    if (person?.gd?.length) return false
+    return (!prev?.group?.grant && prev?.group?.members.includes(peer)) || person?.gd !== undefined || !!person?.wd?.length
+  })
+  return pending.length ? pending : undefined
+}
+
+const lastQuery = new Map<string, number>()
+function checkUpgrade(chat: string, peer: string) {
+  const key = chat + '/' + peer
+  if (state.conn !== 'online' || Date.now() - (lastQuery.get(key) ?? 0) < 60_000) return
+  lastQuery.set(key, Date.now())
+  const c = state.chats[chat]
+  const g = c?.group
+  if (!g?.grant || c.request || !isGroupMember(chat, peer) || isBlocked(peer)) return
+  // An old device may also have missed a brand new invitation in the new format.
+  if (g.by === acct!.id) {
+    void deliver(peer, { ...signedSnapshot(chat, c.name!, c.avatar, g), gh: g.hash }).catch(() => {})
+  }
+  void deliver(peer, { t: 'group-query', g: chat }).catch(() => {})
+}
+
+function sendReady(chat: string, peer: string) {
+  void deliver(peer, { t: 'group-ready', g: chat }).catch(() => {})
+}
+
+type GroupSync = Extract<Payload, { t: 'group-query' | 'group-ready' | 'group-proof' }>
+async function groupSync(from: string, p: GroupSync, ts: number) {
+  const id = p.g
+  const c = state.chats[id]
+  const g = c?.group
+  if (!g || c.request || isBlocked(from)) return
+  if (p.t === 'group-proof') {
+    if (!c.recovering?.includes(from) || typeof p.by !== 'string' || !ID_RE.test(p.by) || !p.packet?.grant || p.packet.next || p.packet.g !== id) return
+    // The responder must be a participant. The actual signer may be a different
+    // admin. onGroup independently checks all signatures and the version.
+    if (!Array.isArray(p.packet.members) || !p.packet.members.includes(from) || !p.packet.members.includes(acct!.id)) return
+    await onGroup(p.by, p.packet, ts)
+    await saveChats()
+    bot?.group?.(id)
+    await releaseBroadcasts()
+    return
+  }
+  if (p.t === 'group-query' && p.recover === true && canRepeatHandoff(g, acct!.id, from, p.gv)) {
+    // The same proofs originally sent to this successor. A deleted chat has
+    // no retained membership, and an actual removal cannot take this path.
+    const packet = signedSnapshot(id, c.name!, c.avatar, g)
+    void deliver(from, { ...packet, gh: g.hash }).then(() => deliver(from, { t: 'leave', g: id, gv: g.v })).catch(() => {})
+    return
+  }
+  if (!g.grant || !isGroupMember(id, from)) return
+  if (p.t === 'group-ready') {
+    if (!c.awaiting?.includes(from)) return
+    setChat(id, (chat) => ({ ...chat, awaiting: chat.awaiting?.filter((m) => m !== from) }))
+    lastQuery.delete(id + '/' + from)
+    await saveChats()
+    void retryPending(id, from)
+  } else if (p.recover === true) {
+    const packet = signedSnapshot(id, c.name!, c.avatar, g)
+    void deliver(from, { t: 'group-proof', g: id, by: g.by!, packet, gh: g.hash }).catch(() => {})
+  } else sendReady(id, from)
+}
+
+const groupOutbox = new GroupOutbox(
+  () => state.conn === 'online' && !!acct,
+  async (peer, p) => {
+    if (peer === acct!.id) return deliver(peer, { t: 'sent', chat: p.g, p })
+    await deliver(peer, p)
+  },
+  () => set({}),
+)
+export const pendingGroupChanges = (id: string) => groupOutbox.pending(id)
+export const retryGroupChanges = (id?: string) => groupOutbox.flush().then(() => retryPending(id))
+
+function queueNotice(notice: GroupNotice, peers: string[]) {
+  const me = state.me!.id
+  const to = peers.filter((m) => m !== me)
+  // While booting (or after starting offline) we don't know our device list yet.
+  if (!ownDevices.length || otherDevices().length) to.push(me)
+  return groupOutbox.enqueue(notice, to)
+}
+
+/** Do not wait on the network inside serial(): deliver() itself enters that queue. */
 export async function createGroup(name: string, members: string[], avatar?: string) {
   const me = state.me!.id
-  const id = `g:${me}:${b64(crypto.getRandomValues(new Uint8Array(16))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`
-  const group = await signGroup(id, [me, ...members.filter((m) => m !== me)].slice(0, MAX_GROUP), name, avatar)
-  setChat(id, () => ({ id, messages: [sysMsg({ k: 'create', by: me, name })], unread: 0, group, name, avatar }))
-  saveChats()
-  openChat(id)
-  await announce(id)
-  shareWithGroup(id)
+  const id = `g:${me}:${b64url(crypto.getRandomValues(new Uint8Array(16)))}`
+  await serial(async () => {
+    const signed = await signGroup(acct!, id, {}, { name, add: members, avatar })
+    await queueNotice(signed.notice, signed.group.members)
+    setChat(id, () => ({ id, messages: [sysMsg({ k: 'create', by: me, name: signed.name })], unread: 0, group: signed.group, awaiting: awaitingUpgrade(signed.group), name: signed.name, avatar }))
+    await saveChats()
+    openChat(id)
+  })
+  // The chat can open as soon as the signed invitation is durable. Broadcasts
+  // wait for these invitations, and Group info shows any outstanding recipients.
+  void groupOutbox.flush().then(() => shareWithGroup(id))
   return id
 }
 
-/** Joining a group means choosing to be seen by its members, so they get our name and photo (like Signal). */
+/** Joining a group means choosing to be seen by its members, so they get our name and photo. */
 function shareWithGroup(id: string) {
   const c = state.chats[id]
-  if (c?.group && !c.group.left) others(c).forEach((m) => void shareProfile(m).catch(() => {}))
+  if (c?.group && !c.group.left && !c.request) others(c).forEach((m) => void shareProfile(m).catch(() => {}))
 }
 
-/** Send the group's current signed state to every other member (and to anyone just removed). */
-async function announce(id: string, extra: string[] = []) {
-  const c = state.chats[id]
-  if (!c?.group?.sig) return
-  const g = c.group
-  const p: Payload = { t: 'group', g: id, name: c.name ?? '', avatar: c.avatar, members: g.members, owner: g.owner, v: g.v!, sig: g.sig! }
-  const to = [...new Set([...g.members, ...extra])].filter((m) => m !== state.me?.id)
-  await Promise.all(to.map((m) => deliver(m, p).catch(() => {})))
-  mirror({ t: 'sent', chat: id, p })
-}
-
-export async function updateGroup(id: string, patch: { name?: string; avatar?: string | null; add?: string[]; remove?: string[] }) {
-  const c = state.chats[id]
-  const me = state.me!.id
-  if (!c?.group || c.group.owner !== me || c.group.left) return
-  const members = [...new Set([...c.group.members.filter((m) => !patch.remove?.includes(m)), ...(patch.add ?? [])])].slice(0, MAX_GROUP)
-  const name = patch.name ?? c.name ?? ''
-  const avatar = patch.avatar === null ? undefined : (patch.avatar ?? c.avatar)
-  const group = await signGroup(id, members, name, avatar, c.group)
+/** Derive system messages from the signed result, never from the requested changes. */
+function groupEvents(c: Chat, group: Group, name: string, from: string, ts: number, avatar?: string) {
+  const cur = c.group!
   const sys: Msg[] = []
-  if (patch.add?.length) sys.push(sysMsg({ k: 'add', by: me, who: patch.add }))
-  if (patch.remove?.length) sys.push(sysMsg({ k: 'remove', by: me, who: patch.remove }))
-  if (patch.name && patch.name !== c.name) sys.push(sysMsg({ k: 'rename', by: me, name: patch.name }))
-  setChat(id, (c) => ({ ...c, name, avatar, group: { ...group, gone: c.group?.gone?.filter((x) => members.includes(x)) }, messages: [...c.messages, ...sys] }))
-  saveChats()
-  await announce(id, patch.remove ?? [])
-  if (patch.add?.length) shareWithGroup(id)
-  // New members don't have the history, so tell them which threads exist (and who started each).
+  const change = (k: 'add' | 'remove' | 'promote' | 'demote' | 'transfer', who: string[]) => {
+    if (who.length) sys.push(sysMsg({ k, by: from, who }, ts))
+  }
+  change('add', group.members.filter((m) => !cur.members.includes(m)))
+  change('remove', cur.members.filter((m) => !group.members.includes(m) && !cur.gone?.includes(m)))
+  change('promote', (group.admins ?? []).filter((m) => !cur.admins?.includes(m)))
+  change('demote', (cur.admins ?? []).filter((m) => m !== group.owner && group.members.includes(m) && !group.admins?.includes(m)))
+  if (cur.owner !== group.owner) change('transfer', [group.owner])
+  if (name !== c.name) sys.push(sysMsg({ k: 'rename', by: from, name }, ts))
+  if (avatar !== c.avatar) sys.push(sysMsg({ k: 'photo', by: from }, ts))
+  return sys
+}
+
+export const updateGroup = (id: string, patch: GroupPatch) => applyGroupChange(id, patch)
+
+async function applyGroupChange(id: string, patch: GroupPatch, departed?: string) {
+  const added = await serial(async () => {
+    const c = state.chats[id]
+    if (departed && !c?.group?.gone?.includes(departed)) return []
+    // A bot goes quiet if someone outside its allowlist joins. It can still remove
+    // them, without accepting the chat or sharing its profile with them.
+    const removal = bot?.reach && patch.remove?.length && !patch.add?.length && !patch.name && !patch.avatar && !patch.promote && !patch.demote && !patch.transfer
+    if (c?.recovering) throw new GroupError('Wait for this group to finish updating')
+    if (!c?.group || (c.request && !removal)) throw new GroupError('Join this group before changing it')
+    const { group, name, avatar, notice } = await signGroup(acct!, id, c, patch)
+    await queueNotice(notice, [...group.members, ...c.group.members])
+    const sys = groupEvents(c, group, name, state.me!.id, Date.now(), avatar)
+    if (c.group.members.length > PAIRWISE_LIMIT) await dropGroupKeys(id, inboxPage?.records)
+    setChat(id, (chat) => ({ ...chat, name, avatar, group, awaiting: awaitingUpgrade(group, chat), messages: [...chat.messages, ...sys] }))
+    await saveChats()
+    return group.members.filter((m) => !c.group!.members.includes(m))
+  })
+  await groupOutbox.flush()
+  if (added.length) shareWithGroup(id)
   const threads = Object.values(state.chats[id]?.threads ?? {}).filter((t) => t.v)
-  for (const m of patch.add ?? []) for (const t of threads) deliverTo(id, m, { t: 'thread', id: t.id, name: t.name, v: t.v, by: '' }).catch(() => {})
+  for (const m of added) for (const t of threads) deliverTo(id, m, { t: 'thread', id: t.id, name: t.name, v: t.v, by: '' }).catch(() => {})
 }
 
 /** Leaving is its own message; the owner then signs a new member list without us. */
 export async function leaveGroup(id: string) {
-  const c = state.chats[id]
-  const me = state.me!.id
-  if (!c?.group || c.group.left) return
-  await Promise.all(others(c).map((m) => deliver(m, { t: 'leave', g: id }).catch(() => {})))
-  mirror({ t: 'sent', chat: id, p: { t: 'leave' } })
-  setChat(id, (c) => ({ ...c, group: { ...c.group!, left: true }, messages: [...c.messages, sysMsg({ k: 'leave', by: me })] }))
-  saveChats()
+  const left = await serial(async () => {
+    const c = state.chats[id]
+    const me = state.me!.id
+    if (!c?.group || c.group.left) return true
+    if (needsTransfer(c.group, me)) {
+      toast('Transfer ownership to another member before leaving')
+      return false
+    }
+    await queueNotice({ t: 'leave', g: id, gv: c.group.v }, others(c))
+    await leftHere(id, c.group.v, Date.now())
+    await saveChats()
+    return true
+  })
+  void groupOutbox.flush()
+  return left
 }
 
-function onLeave(from: string, id: string, ts: number) {
+async function leftHere(id: string, v: number | undefined, ts: number) {
+  const g = state.chats[id]?.group
+  const me = state.me!.id
+  if (!g || g.departed || !currentLeave(g, me, v)) return
+  await dropGroupKeys(id, inboxPage?.records)
+  setChat(id, (c) => ({ ...c, group: { ...c.group!, left: true, departed: true, gone: [...(c.group!.gone ?? []), me] }, messages: [...c.messages, sysMsg({ k: 'leave', by: me }, ts)] }))
+  await releaseBroadcasts()
+}
+
+function onLeave(from: string, id: string, ts: number, v?: number) {
   const c = state.chats[id]
-  if (!c?.group || !c.group.members.includes(from) || c.group.gone?.includes(from)) return
+  if (!c?.group || !currentLeave(c.group, from, v)) return
   setChat(id, (c) => ({ ...c, group: { ...c.group!, gone: [...(c.group!.gone ?? []), from] }, messages: [...c.messages, sysMsg({ k: 'leave', by: from }, ts)] }))
-  if (c.group.owner === state.me?.id) queueMicrotask(() => void updateGroup(id, { remove: [from] }))
+  if (c.group.owner === state.me?.id && !c.group.left && !c.request) queueMicrotask(() => void applyGroupChange(id, { remove: [from] }, from).catch(() => {}))
 }
 
-async function onGroup(from: string, p: Extract<Payload, { t: 'group' }>, ts: number) {
-  const id = p.g!
-  const members = Array.isArray(p.members) ? [...new Set(p.members.filter((m) => typeof m === 'string' && ID_RE.test(m)))].slice(0, MAX_GROUP) : []
-  const name = str(p.name, 64).trim()
-  const avatar = imgUrl(p.avatar, 120_000)
+async function onGroup(from: string, p: GroupPacket, ts: number) {
+  const id = p.g
   const me = state.me!.id
-  const v = Number(p.v)
-  // Only the owner publishes group state, and it must be signed by their identity key.
-  if (from !== p.owner || id.slice(2, 45) !== from || !members.includes(from) || !Number.isInteger(v) || v < 1 || typeof p.sig !== 'string') return
-  const canon = await groupCanon(id, { members, owner: from, v }, name, avatar)
-  if (!verifySig(from, te.encode(canon), unb64(p.sig))) return
-  const hash = await groupHash(canon)
-  const cur = state.chats[id]?.group
+  const signed = await readGroup(from, p)
+  if (!signed) return
+  const { group, name, avatar } = signed
+  const { members } = group
+  const c = state.chats[id]
+  const cur = c?.group
   if (!cur) {
+    const deleted = await inboundRecord<DeletedGroup>('left:' + id)
+    if (deleted) {
+      if (group.v! <= deleted.v) return
+      if (!members.includes(me)) {
+        await inboundRecord<DeletedGroup>('left:' + id, { v: group.v!, awaitingRemoval: false })
+        return
+      }
+      if (deleted.awaitingRemoval) return
+    }
     if (!members.includes(me)) return
-    // A group we created on another of our devices.
-    if (from === me) return setChat(id, () => ({ id, messages: [sysMsg({ k: 'create', by: me, name }, ts)], unread: 0, group: { members, owner: me, v, sig: p.sig, hash }, name, avatar }))
-    if (!isTrusted(from) && requestFull(id)) return
-    setChat(id, () => ({ id, messages: [sysMsg({ k: 'add', by: from, who: [me] }, ts)], unread: 1, group: { members, owner: from, v, sig: p.sig, hash }, name, avatar, request: !isTrusted(from) || undefined }))
+    if (from === me) return setChat(id, () => ({ id, messages: [sysMsg({ k: 'create', by: me, name }, ts)], unread: 0, group, awaiting: awaitingUpgrade(group), name, avatar }))
+    const request = !!deleted || !isTrusted(from)
+    if (request && requestFull(id)) return
+    group.invitedBy = from
+    setChat(id, () => ({ id, messages: [sysMsg({ k: 'add', by: from, who: [me] }, ts)], unread: 1, group, awaiting: awaitingUpgrade(group), name, avatar, request: request || undefined }))
     members.forEach((m) => m !== me && !state.people[m] && resolveName(m))
-    // Not awaited: we're inside the receive queue, and sharing enqueues sends behind it.
-    if (isTrusted(from)) shareWithGroup(id)
+    if (!request) shareWithGroup(id)
     return
   }
-  if (cur.owner !== from) return // ownership never changes
-  if (v === cur.v && hash !== cur.hash) return forked(id, ts)
-  if (v <= (cur.v ?? 0)) return // stale or duplicate
+  if (c.recovering && (!group.grant || group.v! < cur.v!)) return
+  const order = compareGroup(cur, group)
+  if (order === 'older') return
+  if (order === 'conflict' || order === 'replace-conflict') {
+    forked(id, ts)
+    if (order === 'conflict') return
+    group.forkedAt = group.v
+  }
+  if (cur.members.length > PAIRWISE_LIMIT) await dropGroupKeys(id, inboxPage?.records)
   const added = members.filter((m) => !cur.members.includes(m))
-  const removed = cur.members.filter((m) => !members.includes(m) && !cur.gone?.includes(m))
-  const sys: Msg[] = []
-  if (added.length) sys.push(sysMsg({ k: 'add', by: from, who: added }, ts))
-  if (removed.length) sys.push(sysMsg({ k: 'remove', by: from, who: removed }, ts))
-  if (name && name !== state.chats[id].name) sys.push(sysMsg({ k: 'rename', by: from, name }, ts))
-  setChat(id, (c) => ({
-    ...c,
-    name,
-    avatar,
-    group: { members, owner: from, v, sig: p.sig, hash, gone: c.group?.gone?.filter((x) => members.includes(x)), left: !members.includes(me) || c.group?.left },
-    messages: requestFull(id) ? c.messages : [...c.messages, ...sys],
+  // An explicit removal followed by an invitation restores participation. If we chose to
+  // leave, stay out through intervening snapshots and ask before rejoining.
+  const rejoin = added.includes(me)
+  group.departed = !c.recovering && !rejoin && (cur.departed || (!!cur.left && cur.members.includes(me)))
+  group.left = !members.includes(me) || group.departed
+  group.invitedBy = rejoin ? from : cur.invitedBy
+  carryMembership(cur, group)
+  const sys = c.recovering ? [sysMsg({ k: 'upgrade', by: from }, ts)] : groupEvents(c, group, name, from, ts, avatar)
+  setChat(id, (chat) => ({
+    ...chat, name, avatar, group, recovering: undefined, awaiting: awaitingUpgrade(group, chat),
+    request: (rejoin && cur.departed) || chat.request,
+    messages: requestFull(id) ? chat.messages : [...chat.messages, ...sys],
   }))
   added.forEach((m) => m !== me && !state.people[m] && resolveName(m))
-  // Not while the group is still a request: joining is what shows you to its members (see acceptRequest).
-  if (added.length && !state.chats[id]?.request && !state.chats[id]?.group?.left) added.forEach((m) => m !== me && void shareProfile(m).catch(() => {}))
+  if (c.recovering) {
+    clearTimeout(recovering.get(id)?.timer)
+    recovering.delete(id)
+  }
+  if (c.recovering && !group.left && !state.chats[id].request) {
+    // A departure can reach the old device after the handoff it could not
+    // open. The newly recovered owner can now sign out that participant.
+    if (group.owner === me) for (const peer of group.gone ?? []) {
+      queueMicrotask(() => void applyGroupChange(id, { remove: [peer] }, peer).catch(() => {}))
+    }
+    // Previous peers may be holding messages for us. No previous history is requested.
+    for (const peer of others(state.chats[id])) sendReady(id, peer)
+  }
+  if (rejoin) shareWithGroup(id)
+  else if (added.length && !state.chats[id]?.request && !group.left) added.forEach((m) => m !== me && void shareProfile(m).catch(() => {}))
 }
 
-/** Someone holds a different signed state for the same version: the owner equivocated. */
+// A reply can race the signed roster, including while upgrading. Only retain
+// pairwise-authenticated traffic from a known participant. Revalidate membership
+// and the exact signed roster before displaying anything or issuing a receipt.
+type WaitingBroadcast = {
+  m: Arrival; from: string; dev: number
+  g: string; gv: number; gh: string; payload: Payload
+}
+const waitingKey = 'waiting-broadcasts'
+// Reads in the same page see queued changes, even before its transaction commits.
+async function inboundRecord<T>(key: string, value?: T | null): Promise<T | undefined> {
+  const records = inboxPage?.records
+  if (!records) return kv<T>(key, value)
+  if (value !== undefined) {
+    records.set(key, value)
+    return
+  }
+  if (records.has(key)) return (records.get(key) ?? undefined) as T | undefined
+  return kv<T>(key)
+}
+async function deferBroadcast(entry: WaitingBroadcast) {
+  const waiting = (await inboundRecord<WaitingBroadcast[]>(waitingKey)) ?? []
+  const next = [...waiting.filter((w) => w.m.id !== entry.m.id), entry].slice(-32)
+  // One global budget across all groups, including when a sender invents versions.
+  const sizes = next.map((w) => te.encode(JSON.stringify(w.payload)).length)
+  let bytes = sizes.reduce((a, b) => a + b, 0)
+  while (bytes > 512_000) {
+    next.shift()
+    bytes -= sizes.shift()!
+  }
+  await inboundRecord(waitingKey, next)
+}
+
+// Called inside the receive queue, or while booting before it starts.
+async function releaseBroadcasts() {
+  const waiting = await inboundRecord<WaitingBroadcast[]>(waitingKey)
+  if (!waiting?.length) return
+  const keep: WaitingBroadcast[] = []
+  for (const w of waiting) {
+    const c = state.chats[w.g]
+    const g = c?.group
+    if (!g || c.request || isBlocked(w.from) || state.people[w.from]?.gone?.includes(w.dev)) continue
+    if (!isGroupMember(w.g, w.from) && !c.recovering?.includes(w.from)) continue
+    if (c.recovering || w.gv > (g.v ?? 0)) {
+      if (Date.now() - w.m.ts < 86400_000) keep.push(w)
+      continue
+    }
+    if (w.gv !== g.v || w.gh !== g.hash || w.payload?.g !== w.g) continue
+    try {
+      await handlePayload(w.m, w.from, w.dev, w.payload)
+    } catch (e) {
+      if (e instanceof StorageError) throw e
+      // A malformed or replayed ciphertext must not hold up the signed change.
+    }
+  }
+  if (keep.length !== waiting.length) await inboundRecord(waitingKey, keep.length ? keep : null)
+}
+
+/** Two signed snapshots disagree at the same version. Warn once, including on concurrent edits. */
 function forked(id: string, ts: number) {
   const c = state.chats[id]
   if (!c?.group || c.group.forkedAt === c.group.v) return
@@ -2206,13 +2931,13 @@ function onThread(chat: string, from: string, p: Extract<Payload, { t: 'thread' 
   if (!c || !THREAD_RE.test(id)) return
   const cur = c.threads?.[id]
   const fresh = !cur || !cur.v
-  // The owner catching us up on a thread from before we joined. We can't check who really started it
-  // (the owner could claim anyone), so it isn't credited to anyone: `by` stays unknown ('').
-  const sync = fresh && typeof p.by === 'string' && from === c.group?.owner
+  // An admin catching us up on a thread from before we joined. The starter can't be
+  // verified from this snapshot, so the thread isn't credited to anyone.
+  const sync = fresh && typeof p.by === 'string' && manages(c.group, from)
   const prefixOf = (who: string) => id.startsWith(`${who.slice(0, 16)}.`)
   // Started by whoever's id it carries; renamed by them (for a thread we were caught up on: whoever's id
-  // prefix it has) or the group's owner.
-  if (fresh ? !sync && !prefixOf(from) : from !== c.group?.owner && (cur.by ? from !== cur.by : !prefixOf(from))) return
+  // prefix it has) or a group admin.
+  if (fresh ? !sync && !prefixOf(from) : !manages(c.group, from) && (cur.by ? from !== cur.by : !prefixOf(from))) return
   const v = num(p.v, 1, 1e15)
   if (cur && v <= cur.v) return
   const root = typeof p.root === 'string' && c.messages.some((x) => x.id === p.root) ? p.root : cur?.root
@@ -2331,81 +3056,135 @@ function storageFull() {
   toast("This device is out of storage. New messages are waiting on the server until you free up space.")
 }
 const lastReset = new Map<string, number>()
-/**
- * Decrypted messages we couldn't store yet (device full). The ratchet already moved past them in
- * memory, so a redelivery can't be decrypted again; we keep the plaintext until it's saved.
- */
-const unsaved = new Map<number, { from: string; decoded: Payload }>()
+// A failed checkpoint must hold the crypto queue. Subsequent sends cannot
+// persist a ratchet that has already passed an unsaved message. A restart
+// meanwhile re-opens the entire unacknowledged page with the previous keys.
+let resumeSave: (() => void) | undefined
+export const retrySync = () => resumeSave?.()
+async function withStorageRetry(work: () => Promise<void>) {
+  while (!unlinkedNow) {
+    try {
+      return await work()
+    } catch (e) {
+      if (!(e instanceof StorageError)) throw e
+      set({ sync: { saved: 0, total: 0, ...state.sync, paused: true } })
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 10_000)
+        resumeSave = () => { clearTimeout(timer); resolve() }
+      })
+      resumeSave = undefined
+    }
+  }
+}
 
-function receive(m: { id: number; from: string | null; dev?: number; sealed?: boolean; body: string; ts: number }) {
-  serial(async () => {
-    let decoded: Payload
-    let from = m.from ?? ''
-    let dev = m.dev ?? 1
-    const kept = unsaved.get(m.id)
-    unsaved.delete(m.id)
-    // Blocked: not even decrypted. Every fresh session a sender starts leaves a mark in our stored
-    // key state, so decrypting would let them grow it; after an unblock the session just resets.
-    if (!kept && !m.sealed && isBlocked(from)) return ack(m.id)
-    if (kept) ({ from, decoded } = kept)
-    else try {
-      if (m.sealed) {
-        // Sealed: the server doesn't know the sender; the certificate inside tells us, and the
-        // inner Signal message must still decrypt under that sender's identity.
-        if (!pinnedTrust) throw new Error('no trust root')
-        // Certificates are checked at server receipt time, so messages that waited offline still open.
-        let body = unb64(m.body)
-        if (body[0] === WRAPPED) body = await sealUnwrap(body)
+function ackPage(sock: WebSocket, ids: number[]) {
+  if (ws !== sock || sock.readyState !== WebSocket.OPEN || !ids.length || unlinkedNow) return
+  void rpc({ t: 'ack_batch', ids }).catch(() => {
+    // A transient rate limit must not leave the relay waiting for credit.
+    if (ws === sock && state.conn === 'online') setTimeout(() => ackPage(sock, ids), 2000)
+  })
+}
+
+function receivePage(sock: WebSocket, items: Envelope[], session?: Replay, done = false) {
+  return serial(async () => {
+    if (ws !== sock || unlinkedNow) return
+    const page: InboxPage = { records: new Map(), receipts: [], reads: new Map(), people: false }
+    if (session && !state.sync && items.length) set({ sync: { total: session.total, saved: session.saved } })
+    inboxPage = page
+    try {
+      const outer = openWrappers(items)
+      for (const [i, m] of items.entries()) {
+        const sealed = m.sealed ? await outer(i) : undefined
+        if (unlinkedNow) return
+        if (sealed !== null) await receiveOne(m, !!session, sealed)
+      }
+    } finally {
+      inboxPage = undefined
+    }
+    for (const { peer, packet } of page.receipts) receipts.add(peer, packet)
+    for (const [chat, at] of page.reads) pendingReads.set(chat, Math.max(at, pendingReads.get(chat) ?? 0))
+    // A restart can happen between saving a page and sending the combined
+    // receipts. Keep their ids with the page until the catch-up has drained.
+    if (session && (page.receipts.length || page.reads.size)) {
+      page.records.set(pendingReceiptKey, { replies: receipts.snapshot(), reads: [...pendingReads] } satisfies PendingReceipts)
+      receiptsSaved = true
+    }
+    if (items.length) await withStorageRetry(() => saveChats(page))
+    if (unlinkedNow) return
+    // A committed page is safe to acknowledge. Live frames are always outside
+    // the snapshot, even if they arrived while the last page was being saved.
+    if (ws === sock) {
+      if (session?.batch) ackPage(sock, items.map((m) => m.id))
+      else {
+        for (const m of items) unacked.add(m.id)
+        void flushAcks()
+      }
+    }
+    if (session) session.saved += items.length
+    if (ws === sock && state.conn === 'online' && session) {
+      set({ sync: done ? undefined : { total: session.total, saved: session.saved } })
+    } else set(state.sync?.paused ? { sync: undefined } : {})
+    if (!state.sync && mediaQueue.length) drainMedia()
+    void flushReceipts()
+  })
+}
+
+async function receiveOne(m: Envelope, replay: boolean, sealed?: Outer) {
+  let decoded: Payload
+  let from = m.from ?? ''
+  let dev = m.dev ?? 1
+  // Don't establish a session for a blocked sender.
+  if (!m.sealed && isBlocked(from)) return
+  try {
+    if (sealed) {
+      // Sealed: the server doesn't know the sender; the certificate inside tells us, and the
+      // inner Signal message must still decrypt under that sender's identity.
+      if (!pinnedTrust) throw new Error('no trust root')
+      // Certificates are checked at server receipt time, so messages that waited offline still open.
+      const { body, wrapped } = sealed
+      if (wrapped && body[0] === SEALED_GROUP) {
+        const group = acct!.unseal_group(body.subarray(1), unb64(pinnedTrust), m.ts)
+        try {
+          from = group.sender
+          dev = group.device
+          decoded = { t: 'sk', g: group.group, body: b64(group.ciphertext) }
+        } finally {
+          group.free()
+        }
+      } else {
         const out = acct!.unseal(body, unb64(pinnedTrust), m.ts)
         from = td.decode(out.subarray(0, 43))
         dev = out[43]
-        if (state.people[from]?.gone?.includes(dev)) throw new Error('from an unlinked device')
         decoded = JSON.parse(td.decode(unpad(out.subarray(44))))
-      } else decoded = JSON.parse(td.decode(unpad(acct!.decrypt(from, dev, unb64(m.body)))))
-    } catch (e) {
-      // Already handled (its ack was lost): libsignal refuses the reused message key. Nothing to show.
-      if (/old counter/.test(String(e))) return ack(m.id)
-      console.warn('decrypt failed', e)
-      if (m.sealed || !ID_RE.test(from) || isBlocked(from) || from === acct!.id) return ack(m.id)
-      // No session (e.g. we restored on a new device): start a fresh one so their next message works.
-      // At most once per sender per 10 minutes, so a server can't use us to burn people's prekeys.
-      if (from !== acct!.id && !acct!.has_session(from, dev) && Date.now() - (lastReset.get(from) ?? 0) > 600_000) {
-        lastReset.set(from, Date.now())
-        queueMicrotask(() => deliver(from, { t: 'reset' }).catch(() => {}))
       }
-      const unknown = !state.chats[from]
-      if (!state.chats[from]?.messages.some((x) => x.id === `sys-${m.id}`))
-        setChat(from, (c) => ({ ...c, request: unknown || c.request, messages: [...c.messages, { ...sysMsg({ k: 'decrypt', by: from }, m.ts), id: `sys-${m.id}` }] }))
-      await saveChats()
-      ack(m.id)
-      return
+      if (state.people[from]?.gone?.includes(dev)) throw new Error('from an unlinked device')
+    } else decoded = JSON.parse(td.decode(unpad(acct!.decrypt(from, dev, unb64(m.body)))))
+  } catch (e) {
+    // Already handled (its ack was lost): libsignal refuses the reused message key. Nothing to show.
+    if (/old counter/.test(String(e))) return
+    console.warn('decrypt failed', e)
+    if (m.sealed || !ID_RE.test(from) || isBlocked(from) || from === acct!.id) return
+    // No session (e.g. we restored on a new device): start a fresh one so their next message works.
+    // At most once per sender per 10 minutes, so a server can't use us to burn people's prekeys.
+    if (from !== acct!.id && !acct!.has_session(from, dev) && Date.now() - (lastReset.get(from) ?? 0) > 600_000) {
+      lastReset.set(from, Date.now())
+      queueMicrotask(() => deliver(from, { t: 'reset' }).catch(() => {}))
     }
-    // Order matters: chat first, then ratchet state, then ack. If a save fails we stop before the
-    // ack, so the server keeps the message; and the stored ratchet hasn't moved past it, so it can
-    // still be decrypted after a reload.
-    const keep = () => (unsaved.set(m.id, { from, decoded }), storageFull())
-    // Blocked (sealed, so we only know now): dropped. Same for anything that isn't a payload object:
-    // a valid Signal message can still carry `null` or `[]`.
-    const valid = !isBlocked(from) && !!decoded && typeof decoded === 'object' && !Array.isArray(decoded) && typeof decoded.t === 'string'
-    if (valid) noteWrap(from, dev, (decoded as { w?: unknown }).w === 1)
-    try {
-      // From another of our own devices: only sync messages, never chat traffic.
-      if (valid && from === acct!.id) await handleSync(m, dev, decoded)
-      else if (valid) await handlePayload(m, from, dev, decoded)
-    } catch (e) {
-      if (e instanceof StorageError) return keep()
-      // A peer-crafted payload must never wedge our queue: an unacked message comes back on every
-      // reconnect, and enough of them fill the server-side queue so nobody else can reach us.
-      console.warn('dropping message that failed to process', e)
-    }
-    try {
-      await saveAccount()
-    } catch (e) {
-      if (e instanceof StorageError) return keep()
-      throw e
-    }
-    ack(m.id)
-  })
+    const unknown = !state.chats[from]
+    if (!state.chats[from]?.messages.some((x) => x.id === `sys-${m.id}`))
+      setChat(from, (c) => ({ ...c, request: unknown || c.request, messages: [...c.messages, { ...sysMsg({ k: 'decrypt', by: from }, m.ts), id: `sys-${m.id}` }] }))
+    return
+  }
+  if (isBlocked(from) || !decoded || typeof decoded !== 'object' || Array.isArray(decoded) || typeof decoded.t !== 'string') return
+  noteCapabilities(from, dev, decoded)
+  const arrival = { id: m.id, ts: m.ts, replay }
+  try {
+    // From another of our own devices: only sync messages, never chat traffic.
+    await withStorageRetry(() => from === acct!.id ? handleSync(arrival, dev, decoded) : handlePayload(arrival, from, dev, decoded))
+  } catch (e) {
+    // A malformed payload must not prevent the rest of the page from arriving.
+    console.warn('dropping message that failed to process', e)
+  }
 }
 
 /** A chat id we accept in sync messages: a person, a group, or Saved Messages. */
@@ -2415,11 +3194,12 @@ const okChat = (id: unknown): id is string => typeof id === 'string' && (ID_RE.t
  * From another of our own devices: things we did there. Applied as our own actions, never as
  * someone else's message, and nothing is sent onward.
  */
-async function handleSync(m: { id: number; ts: number }, dev: number, p: Payload) {
+async function handleSync(m: Arrival, dev: number, p: Payload) {
   const me = acct!.id
   // Only from devices currently on the account (a just-linked one may not be in our list yet).
   if (!ownDevices.includes(dev)) await refreshDevices()
   if (!ownDevices.includes(dev)) return
+  if ((p.t === 'group-query' || p.t === 'group-proof') && GID_RE.test(p.g)) return groupSync(me, p, m.ts)
   if (p.t === 'sent' && okChat(p.chat) && p.p && typeof p.p === 'object') {
     const chat = p.chat
     const q = p.p
@@ -2431,17 +3211,26 @@ async function handleSync(m: { id: number; ts: number }, dev: number, p: Payload
       if (q.reply) msg.reply = str(q.reply, 64)
       if (q.fwd) msg.fwd = true
       if (ttl) (msg.ttl = ttl), (msg.exp = Date.now() + ttl * 1000)
-      if (Array.isArray(q.men)) msg.men = q.men.filter((x) => typeof x === 'string' && ID_RE.test(x)).slice(0, 50)
+      if (Array.isArray(q.men)) msg.men = q.men.filter((x) => typeof x === 'string' && ID_RE.test(x)).slice(0, MAX_GROUP)
       const att = readAtt(q.att)
       if (att) msg.att = att
       if (q.poll && typeof q.poll === 'object' && Array.isArray(q.poll.o)) msg.poll = { q: str(q.poll.q, 300), o: q.poll.o.map((x) => str(x, 100)).slice(0, 10), multi: !!q.poll.multi }
       if (q.link && typeof q.link === 'object' && /^https?:\/\//.test(str(q.link.url, 2048))) msg.link = { url: str(q.link.url, 2048), title: str(q.link.title, 200) || undefined, desc: str(q.link.desc, 300) || undefined, site: str(q.link.site, 80) || undefined, img: imgUrl(q.link.img, 120_000) }
       Object.assign(msg, readBotParts(q))
       if (typeof q.only === 'string' && ID_RE.test(q.only)) msg.only = q.only
+      if (isGroup(chat) && Array.isArray(p.audience)) {
+        msg.audience = [...new Set(p.audience.filter((x) => typeof x === 'string' && ID_RE.test(x)))].slice(0, MAX_GROUP)
+        if (Number.isSafeInteger(p.groupVersion)) msg.groupVersion = p.groupVersion
+        msg.relayed = true
+        msg.pending = msg.audience
+        msg.status = 'sending'
+      }
       const th = threadOf(chat, q.th)
       if (th) msg.th = th
       setChat(chat, (c) => ({ ...c, request: undefined, archived: undefined, messages: [...c.messages, msg] }))
-      if (att && att.size < 15_000_000) download(att)
+      if (att && att.size < 15_000_000) {
+        prefetchMedia(att, chat, id)
+      }
     } else if (q.t === 'react') {
       setChat(chat, (c) => ({ ...c, messages: c.messages.map((x) => (x.id === q.id ? { ...x, re: withReaction(x.re, 'me', q.emoji ? str(q.emoji, 16) : null) } : x)) }))
     } else if (q.t === 'edit') {
@@ -2467,13 +3256,32 @@ async function handleSync(m: { id: number; ts: number }, dev: number, p: Payload
       onThread(chat, me, q, m.ts)
     } else if (q.t === 'group' && GID_RE.test(chat)) {
       await onGroup(me, { ...q, g: chat }, m.ts)
-    } else if (q.t === 'leave' && state.chats[chat]?.group) {
-      setChat(chat, (c) => ({ ...c, group: { ...c.group!, left: true }, messages: [...c.messages, sysMsg({ k: 'leave', by: me }, m.ts)] }))
-    }
+      await releaseBroadcasts()
+    } else if (q.t === 'leave') await leftHere(chat, q.gv, m.ts)
+  } else if (p.t === 'progress' && okChat(p.chat) && Array.isArray(p.pending)) {
+    updateMessage(p.chat, p.id, (m) => {
+      if (!m.mine || !m.relayed || !m.audience) return m
+      const pending = outstanding(m).filter((x) => p.pending.includes(x))
+      return { ...m, pending: pending.length ? pending : undefined, status: pending.length ? 'failed' : 'sent' }
+    })
   } else if (p.t === 'read' && okChat(p.chat) && state.chats[p.chat]) {
     const at = Number(p.at) || m.ts
     const now = Date.now()
-    setChat(p.chat, (c) => ({ ...c, unread: 0, mentions: 0, markedUnread: false, messages: c.messages.map((x) => (x.mine || x.seen || x.ts > at ? x : { ...x, seen: true, exp: x.ttl ? now + x.ttl * 1000 : undefined })) }))
+    // A delayed read from another device only covers what was there at
+    // that time. Keep more recent messages and mentions in the badge.
+    setChat(p.chat, (c) => {
+      let unread = 0, mentions = 0
+      const messages = c.messages.map((x) => {
+        if (x.mine || x.seen || x.sys) return x
+        if (x.ts > at) {
+          unread++
+          if (x.mentionsMe) mentions++
+          return x
+        }
+        return { ...x, seen: true, exp: x.ttl ? Math.min(now, at) + x.ttl * 1000 : undefined }
+      })
+      return { ...c, unread, mentions, markedUnread: false, messages }
+    })
   } else if (p.t === 'acct') {
     if (p.profile && typeof p.profile === 'object' && Number(p.profile.v) > state.profile.v)
       set({ profile: { name: str(p.profile.name, 64), avatar: imgUrl(p.profile.avatar, 120_000), v: Number(p.profile.v), bot: readBot(p.profile.bot) } })
@@ -2495,17 +3303,13 @@ async function handleSync(m: { id: number; ts: number }, dev: number, p: Payload
     await saveMeta()
   } else if (p.t === 'chatmeta' && okChat(p.chat) && state.chats[p.chat]) {
     const chat = p.chat
-    if (p.deleted) {
-      const c = state.chats[chat]
-      const { [chat]: _, ...rest } = state.chats
-      dirty.add(chat)
-      set({ chats: rest, active: state.active === chat ? null : state.active })
-      c?.messages.forEach((x) => releaseAtt(x.att))
-    } else
+    if (p.deleted) await forgetChat(state.chats[chat])
+    else
       setChat(chat, (c) => ({
         ...c,
         pinned: p.pinned ?? c.pinned,
         muted: p.muted === undefined ? c.muted : p.muted || undefined,
+        alerts: c.group && (p.alerts === 'mentions' || p.alerts === 'all') ? p.alerts : c.alerts,
         archived: p.archived === undefined ? c.archived : p.archived || undefined,
         request: p.accepted ? undefined : c.request,
       }))
@@ -2516,28 +3320,80 @@ async function handleSync(m: { id: number; ts: number }, dev: number, p: Payload
   if (p.t !== 'call') await saveChats()
 }
 
-async function handlePayload(m: { id: number; ts: number }, from: string, dev: number, decoded: Payload) {
+async function handlePayload(m: Arrival, from: string, dev: number, decoded: Payload) {
   // The peer is a trust boundary too: everything below is validated and size-capped.
   const p = decoded
   let chat = from
   if (p.g !== undefined) {
     if (typeof p.g !== 'string' || !GID_RE.test(p.g)) return
+    if (p.t === 'group-query' || p.t === 'group-proof' || p.t === 'group-ready') return groupSync(from, p, m.ts)
     if (p.t === 'group') {
+      const legacy = !state.chats[p.g]?.group?.grant
       await onGroup(from, p, m.ts)
+      const c = state.chats[p.g]
+      if (legacy && c?.group?.grant && !c.request && isGroupMember(p.g, from)) sendReady(p.g, from)
       await saveChats()
       bot?.group?.(p.g)
+      await releaseBroadcasts()
       return
     }
     if (p.t === 'leave') {
-      onLeave(from, p.g, m.ts)
+      onLeave(from, p.g, m.ts, p.gv)
       await saveChats()
       bot?.group?.(p.g)
       return
     }
-    const g = state.chats[p.g]?.group
+    const current = state.chats[p.g]
+    const g = current?.group
+    const tagged = typeof p.gv === 'number' && Number.isSafeInteger(p.gv) && typeof p.gh === 'string' && p.gh.length === 24
+    if (g && tagged && current.recovering?.includes(from) && !current.request && p.gv! >= g.v! && (broadcasts.has(p.t) || p.t === 'sk')) {
+      await deferBroadcast({ m: { id: m.id, ts: m.ts, replay: m.replay }, from, dev, g: p.g, gv: p.gv!, gh: p.gh!, payload: p })
+      return
+    }
     // Group traffic is only accepted from current members.
     if (!g || g.left || !g.members.includes(from) || g.gone?.includes(from)) return
     chat = p.g
+    if (p.t === 'sk-ack') {
+      if (typeof p.id !== 'string' || typeof p.received !== 'boolean' || state.chats[chat].request) return
+      const retry = confirmKey(chat, p.id, from, dev, p.received, typeof p.ref === 'string' ? p.ref : undefined)
+      if (retry) {
+        const msg = state.chats[chat].messages.find((x) => x.id === retry)
+        if (msg?.mine && !msg.only && msg.audience?.includes(from) && eligible(state.chats[chat], msg, from) && (!msg.exp || msg.exp > Date.now())) {
+          void deliverTo(chat, from, textPayload(msg)).catch(() => {})
+        }
+      }
+      return
+    }
+    if (p.t === 'sk') {
+      if (typeof p.body !== 'string' || p.body.length > 190_000) return
+      if (p.key !== undefined && (typeof p.key !== 'string' || p.key.length > 1024)) return
+      if (p.key && tagged && p.gv! > (g.v ?? 0)) {
+        if (!current.request) await deferBroadcast({ m: { id: m.id, ts: m.ts, replay: m.replay }, from, dev, g: chat, gv: p.gv!, gh: p.gh!, payload: p })
+        return
+      }
+      if (!g.hash || !g.grant || g.members.length <= PAIRWISE_LIMIT) return
+      const body = unb64(p.body)
+      const opened = await decryptGroup(chat, g.hash, from, dev, body, p.key ? unb64(p.key) : undefined, inboxPage?.records)
+      if (opened.plaintext) {
+        const inner = JSON.parse(td.decode(unpad(opened.plaintext)))
+        // Never interpret a broadcast as a DM, a private bot reply, an update to the
+        // roster, or a key distribution. The signed payload binds the exact sending device.
+        if (inner?.g !== chat || inner.sender !== from || inner.device !== dev || !broadcasts.has(inner.t) || inner.only) return
+        if (inner.gv !== g.v || inner.gh !== g.hash) {
+          if (inner.gv === g.v) forked(chat, m.ts)
+          return
+        }
+        await handlePayload(m, from, dev, inner)
+        await opened.commit()
+      }
+      if ((p.key || !opened.plaintext) && !state.chats[chat]?.request) {
+        const ref = opened.plaintext ? undefined : await ciphertextRef(body)
+        const packet: Receipt = { t: 'sk-ack', g: chat, id: opened.id, received: !!opened.plaintext, ref }
+        if (inboxPage) inboxPage.receipts.push({ peer: from, packet })
+        else void deliver(from, packet).catch(() => {})
+      }
+      return
+    }
     // Same version, different fingerprint: members were shown different groups.
     if (Number(p.gv) === g.v && typeof p.gh === 'string' && g.hash && p.gh !== g.hash) forked(chat, m.ts)
   }
@@ -2559,7 +3415,7 @@ async function handlePayload(m: { id: number; ts: number }, from: string, dev: n
       const ttl = num(p.ttl, 0, 604800)
       if (ttl) (msg.ttl = ttl), viewing && (msg.exp = Date.now() + ttl * 1000)
       if (inGroup && Array.isArray(p.men)) {
-        msg.men = p.men.filter((x) => typeof x === 'string' && ID_RE.test(x)).slice(0, 50)
+        msg.men = p.men.filter((x) => typeof x === 'string' && ID_RE.test(x)).slice(0, MAX_GROUP)
         msg.mentionsMe = msg.men.includes(state.me!.id)
       }
       const att = readAtt(p.att)
@@ -2589,23 +3445,28 @@ async function handlePayload(m: { id: number; ts: number }, from: string, dev: n
       if (p.only && inGroup) msg.only = state.me!.id
       if (msg.text || msg.att || msg.poll) {
         const c0 = state.chats[chat]
-        const muted = !!c0 && isMuted(c0)
+        const alert = messageAlert(c0, msg)
         setChat(chat, (c) => ({
           ...fresh(c),
           typing: undefined,
           unread: viewing ? 0 : c.unread + 1,
           mentions: !viewing && msg.mentionsMe ? (c.mentions ?? 0) + 1 : c.mentions,
-          // A new message pulls a chat out of the archive unless it's muted (like Telegram).
-          archived: c.archived && (muted || viewing) ? c.archived : undefined,
+          // Only messages that can notify pull an archived chat back into the list.
+          archived: c.archived && (!alert || viewing) ? c.archived : undefined,
           messages: [...c.messages, msg],
         }))
         // Requests get no receipts: they don't learn you've seen anything until you accept.
         if (!req) receipt = { t: 'receipt', ids: [id], s: viewing && state.settings.readReceipts ? 'read' : 'delivered' }
+        // An open conversation marks each arrival seen immediately, so
+        // markRead() has nothing left to mirror to the other devices.
+        if (viewing && !req && inboxPage) inboxPage.reads.set(chat, Math.max(msg.ts, inboxPage.reads.get(chat) ?? 0))
         // Photos, voice notes and other media download right away, like other messengers. Big files
         // wait for a tap, and so does anything in a request (it may be from anyone).
-        if (att && !req && att.kind !== 'file' && att.size < 15_000_000) download(att)
-        if (!viewing && !req && !msg.quiet && (!muted || msg.mentionsMe)) {
-          if (state.settings.sounds) chime()
+        if (att && !req && att.kind !== 'file' && att.size < 15_000_000) {
+          prefetchMedia(att, chat, id)
+        }
+        if (!m.replay && !viewing && alert) {
+          if (state.settings.sounds && !(pushOn && document.hidden)) chime()
           const body = msg.poll ? `📊 ${msg.poll.q}` : msg.text || attLabel(att!)
           notify(chat, inGroup ? `${personName(from)}: ${body}` : body)
         }
@@ -2619,15 +3480,15 @@ async function handlePayload(m: { id: number; ts: number }, from: string, dev: n
       ...c,
       messages: c.messages.map((x) => {
         if (!x.mine || !ids.has(x.id)) return x
-        if (inGroup) return x.rc?.[from] === 'read' ? x : { ...x, rc: { ...x.rc, [from]: s } }
+        if (inGroup) return recordReceipt(x, from, s)
         return rank[s] > rank[x.status ?? 'sent'] ? { ...x, status: s } : x
       }),
     }))
     if (s === 'read' && bot?.read) {
-      const read = state.chats[chat].messages.filter((x) => x.mine && ids.has(x.id)).map((x) => x.id)
+      const read = state.chats[chat].messages.filter((x) => x.mine && ids.has(x.id) && (!inGroup || x.rc?.[from] === 'read')).map((x) => x.id)
       if (read.length) bot.read(chat, read, from)
     }
-  } else if (p.t === 'typing' && known && !state.chats[chat].request) {
+  } else if (p.t === 'typing' && !m.replay && known && !state.chats[chat].request) {
     setChat(chat, (c) => ({ ...c, typing: { by: from, until: Date.now() + 5000 } }))
     setTimeout(() => set({ chats: { ...state.chats } }), 5100)
   } else if (p.t === 'react' && known) {
@@ -2640,7 +3501,12 @@ async function handlePayload(m: { id: number; ts: number }, from: string, dev: n
     bot?.edited?.(chat, own(p.id)!, from)
   } else if (p.t === 'delete' && own(p.id)) {
     const gone = own(p.id)
-    setChat(chat, (c) => ({ ...c, messages: c.messages.filter((x) => x.mine || x.id !== p.id) }))
+    setChat(chat, (c) => ({
+      ...c,
+      messages: c.messages.filter((x) => x !== gone),
+      unread: gone && !gone.seen ? Math.max(0, c.unread - 1) : c.unread,
+      mentions: gone?.mentionsMe && !gone.seen ? Math.max(0, (c.mentions ?? 0) - 1) : c.mentions,
+    }))
     releaseAtt(gone?.att)
     bot?.deleted?.(chat, p.id, from)
   } else if (p.t === 'thread' && known) {
@@ -2662,10 +3528,22 @@ async function handlePayload(m: { id: number; ts: number }, from: string, dev: n
       setChat(chat, (ch) => ({ ...ch, messages: ch.messages.map((x) => (x.id === p.id ? { ...x, votes: withVote(x.votes, from, c) } : x)) }))
     }
   } else if (p.t === 'call' && !inGroup && (p.to === undefined || p.to === acct!.device)) {
+    if (m.replay && Date.now() + relayOffset - m.ts > 45_000) {
+      if (onCall && p.k === 'offer' && !p.gc && typeof p.sdp === 'string' && p.sdp.length <= 30_000 && typeof p.id === 'string' && p.id.length <= 64) {
+        addCallRecord(from, { out: false, video: !!p.video, missed: true }, from, m.ts)
+      }
+      return
+    }
     const sig = p
     setTimeout(() => onCall?.(from, dev, sig), 0)
   } else if (p.t === 'call' && inGroup && known && (p.k === 'ring' || p.k === 'hello' || p.k === 'leave' || p.k === 'screen')) {
     // Group call signals: the sender is a member (checked above), and `gc` is the group itself.
+    if (m.replay && Date.now() + relayOffset - m.ts > 45_000) {
+      if (onCall && p.k === 'ring' && !req && typeof p.id === 'string' && p.id.length <= 64) {
+        addCallRecord(chat, { out: false, video: !!p.video, group: true, missed: true }, from, m.ts)
+      }
+      return
+    }
     const sig = { ...p, gc: chat }
     setTimeout(() => onCall?.(from, dev, sig), 0)
   } else if (p.t === 'timer' && (known || !inGroup)) {
@@ -2684,10 +3562,45 @@ async function handlePayload(m: { id: number; ts: number }, from: string, dev: n
     if (isTrusted(from)) setPerson(from, { sent: undefined }), void shareProfile(from).catch(() => {})
   } else if (p.t === 'profile') {
     setPerson(from, { name: str(p.name, 64).trim() || undefined, avatar: imgUrl(p.avatar, 120_000), ak: typeof p.ak === 'string' && /^[A-Za-z0-9+/]{22}==$/.test(p.ak) ? p.ak : undefined, wk: isWk(p.wk) ? p.wk : state.people[from]?.wk, bot: readBot(p.bot) })
+    // A contact may only send their sealed delivery keys once. A restart between
+    // acknowledging this profile and a debounced save must not lose them.
+    if (!inboxPage) await kv('people', state.people)
   }
   if (p.t !== 'typing' && p.t !== 'call') await saveChats()
-  if (receipt) deliver(from, inGroup ? { ...receipt, g: chat } : receipt).catch(() => {})
+  if (receipt) {
+    const packet = inGroup ? { ...receipt, g: chat } : receipt
+    if (inboxPage) inboxPage.receipts.push({ peer: from, packet })
+    else void deliver(from, packet).catch(() => {})
+  }
   if (!state.people[from]?.username && state.people[from]?.username !== null) resolveName(from)
+}
+
+// Restore text first. Prefetch recent media two files at a time after the
+// backlog, re-checking for intervening deletions and expired messages.
+const mediaQueue: { chat?: string; id?: string; att: Att }[] = []
+const queuedMedia = new Set<string>()
+let fetchingMedia = 0
+/** Automatic loads share a small queue. A tap still calls download() directly. */
+export function prefetchMedia(att: Att, chat?: string, id?: string) {
+  if (queuedMedia.has(att.lid)) return
+  queuedMedia.add(att.lid)
+  mediaQueue.push({ chat, id, att })
+  drainMedia()
+}
+function drainMedia() {
+  while (!state.sync && !unlinkedNow && mediaQueue.length && fetchingMedia < 2) {
+    const { chat, id, att } = mediaQueue.pop()!
+    queuedMedia.delete(att.lid)
+    if (chat && id) {
+      const msg = findMessage(chat, id)
+      if (state.chats[chat]?.request || msg?.att?.lid !== att.lid || (msg.exp && msg.exp <= Date.now())) continue
+    }
+    fetchingMedia++
+    void download(att).catch(() => {}).finally(() => {
+      fetchingMedia--
+      drainMedia()
+    })
+  }
 }
 
 const resolving = new Set<string>()
@@ -2742,20 +3655,12 @@ export function markRead(id: string) {
   saveChatsSoon()
   if (unseen.length || c.unread) mirror({ t: 'read', chat: id, at: now })
   if (!unseen.length || !state.settings.readReceipts || isLocalChat(id) || c.request) return
-  if (!c.group) return void deliver(id, { t: 'receipt', ids: unseen.map((m) => m.id), s: 'read' }).catch(() => {})
-  // In groups, each sender gets receipts for their own messages.
-  const bySender = new Map<string, string[]>()
-  for (const m of unseen) if (m.from) bySender.set(m.from, [...(bySender.get(m.from) ?? []), m.id])
-  bySender.forEach((ids, from) => deliver(from, { t: 'receipt', ids, s: 'read', g: id }).catch(() => {}))
-}
-
-/** Group delivery state for one of our messages: read/delivered only once everyone has. */
-export function msgStatus(c: Chat, m: Msg): Status | undefined {
-  if (!c.group || m.status === 'sending' || m.status === 'failed') return m.status
-  const os = others(c)
-  if (os.length && os.every((o) => m.rc?.[o] === 'read')) return 'read'
-  if (os.length && os.every((o) => m.rc?.[o])) return 'delivered'
-  return m.status
+  // In groups each sender gets receipts for only their own messages.
+  for (const m of unseen) {
+    if (c.group && !m.from) continue
+    receipts.add(c.group ? m.from! : id, { t: 'receipt', ids: [m.id], s: 'read', g: c.group ? id : undefined })
+  }
+  void flushReceipts()
 }
 
 document.addEventListener('visibilitychange', () => state.active && markRead(state.active))

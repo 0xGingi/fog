@@ -17,10 +17,19 @@ const ANSWERS: Record<string, string[]> = {
     'You can also share your invite link or QR code from the same screen. It opens a chat with you straight away.',
     "When a stranger writes first, it lands in Message requests. Nothing is sent back, not even read receipts, until you accept.",
   ],
+  groups: [
+    'Choose *New chat → New group*. Up to 100 people can join. Group calls are available for up to eight people.',
+    'Tap the group name to search members, see *Group activity* or choose *Notifications → Mentions only*. The owner can open a member’s menu to make them an admin or transfer ownership.',
+    'Update all devices to Fog 0.7 before using these roles or going past 50 members. If Fog is updating an older group, keep it open while it checks the member list.',
+  ],
+  delivery: [
+    'Long-press or right-click a message you sent and choose *Info*. You’ll see who received it and who read it. Read receipts depend on each person’s settings.',
+    'Fog retries when you reconnect. If a group message reached only some people, *Retry* sends just the missing copies.',
+  ],
   lost: [
     'Your *24-word recovery phrase* is the only way back into your account. Write it down somewhere safe: Settings → Recovery phrase.',
     "Chat backups are on: once a day your chats are encrypted with a key from that phrase and stored on the server, which can't read them. Restore the phrase on a new phone and your chats come back.",
-    'You can also link a computer or a second phone: Settings → Devices. They keep working if this one is gone.',
+    'Link a computer or a second phone in Settings → Devices. They keep working if this one is gone. Reopen Fog after time away and missed messages will sync quietly.',
   ],
   tricks: [
     'Some things to try right here:\n• *bold*, _italic_, ~strikethrough~ and `code`\n• swipe a message (or long-press it) to reply\n• long-press for reactions, edit, pin and more\n• the 😊 button has stickers and your own saved GIFs',
@@ -30,9 +39,9 @@ const ANSWERS: Record<string, string[]> = {
   devices: ['Settings → Devices → *Link a device*, then scan the QR code on the new device. Your chat history comes along, end-to-end encrypted.'],
   calls: ['Open a chat with someone and use the phone or camera button at the top. Calls are encrypted end to end too, and you can share your screen from a computer.'],
   stickers: ['Tap 😊, then the sticker or *GIF* tab. Add your own, or long-press one someone sends you to save it. Your GIFs stay private: no GIF service is involved.'],
-  hello: ["Hi! 👋 Ask me about privacy, adding people, backups, devices, calls or stickers, or just try things out here."],
+  hello: ["Hi! 👋 Ask me about privacy, groups, adding people, backups, devices, calls or stickers, or just try things out here."],
   thanks: ['Anytime. When you are ready, start a real chat with the pencil button. You can find me again in Settings.'],
-  unknown: ["I'm only a simple guide, not a person, so I understand a few topics: privacy, contacts, backups, devices, calls and stickers. Or tap an option in the poll above."],
+  unknown: ["I'm only a simple guide, not a person, so I understand a few topics: privacy, contacts, groups, delivery, backups, devices, calls and stickers. Or tap an option in the poll above."],
 }
 
 const TOPIC_KEYS = ['private', 'people', 'lost', 'tricks']
@@ -40,6 +49,8 @@ function topicOf(text: string) {
   const t = fog.fold(text)
   if (/\b(hi|hey|hello|yo|hola|sup)\b/.test(t)) return 'hello'
   if (/thank|thx|ty\b|cheers|awesome|great|cool/.test(t)) return 'thanks'
+  if (/deliver|receipts?|retry|not sent|offline/.test(t)) return 'delivery'
+  if (/groups?|admin|owner|mention|mute|notification/.test(t)) return 'groups'
   if (/priva|encrypt|secur|safe|signal|server|read my|spy|track/.test(t)) return 'private'
   if (/add|friend|contact|invite|username|find|people|someone/.test(t)) return 'people'
   if (/lose|lost|phrase|backup|restore|recover|new phone|stolen/.test(t)) return 'lost'
