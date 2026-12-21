@@ -35,7 +35,12 @@ async function client(dir: string) {
   let modernContact = ''
   const encode = (p: unknown) => fog.pad(new TextEncoder().encode(JSON.stringify(p)))
   const unpack = (p: Uint8Array) => JSON.parse(new TextDecoder().decode(fog.unpad(p)))
+  let otherLog = false
   const outgoing = (peer: string, bytes: Uint8Array | number[]) => {
+    if (otherLog) {
+      const p = unpack(Uint8Array.from(bytes))
+      if (p.kt) return encode({ ...p, kt: [p.kt[0], btoa('another log'.padEnd(32))] })
+    }
     if (!legacy || peer === modernContact) return bytes
     const p = unpack(Uint8Array.from(bytes))
     delete p.gr
@@ -75,6 +80,11 @@ async function client(dir: string) {
   let snapshot: unknown
   const actions = {
     legacy(contact = '') { legacy = true; modernContact = contact },
+    claim: fog.claimUsername,
+    find: fog.findPeer,
+    chat: fog.startChat,
+    directory: () => fog.getState().directory,
+    showAnotherLog() { otherLog = true },
     fail(peer: string) { fail = peer; attempts.length = 0 },
     attempts() { return attempts },
     alerts: fog.setGroupAlerts,
@@ -124,6 +134,9 @@ async function client(dir: string) {
     link: (code: string) => fog.linkDevice(code, () => {}, async () => true),
     linked: () => linked,
     unlink: fog.unlinkDevice,
+    phrase: fog.phrase,
+    becomeMain: fog.becomeMain,
+    account: () => ({ main: fog.getState().me?.main, phrase: fog.phrase(), devices: fog.getState().devices.map((d) => [d.id, d.main]), conn: fog.getState().conn }),
   }
   process.on('message', async ({ seq, op, args }: any) => {
     try {
@@ -216,6 +229,59 @@ async function verifyOffline(dir: string, members: ReturnType<typeof offlineMemb
   console.log('ok ', members.length, 'offline accounts verified the signed rosters and decrypted every broadcast')
 }
 
+// An account made in a browser moves its main device to a linked phone, and then on to a laptop.
+async function mainDevice(launch: (name: string) => Promise<any>, a: any) {
+  const link = async (main: any, name: string) => {
+    const p = await launch(name)
+    await main.call('link', await p.call('linkCode'))
+    await p.call('linked')
+    return p
+  }
+  const is = (p: any, main: boolean, devices: [number, boolean][], label: string) => until(async () => {
+    const s = await p.call('account')
+    return s.main === main && !!s.phrase === main && JSON.stringify(s.devices) === JSON.stringify(devices)
+  }, label)
+  let browser = await launch('browser')
+  const dave = await browser.call('register')
+  const phrase = await browser.call('phrase')
+  const phone = await link(browser, 'phone')
+  await assert.rejects(phone.call('becomeMain', new_mnemonic()), /wrong_phrase/)
+  await is(phone, false, [[1, true], [2, false]], 'phone unchanged by another phrase')
+  // The browser is closed: the phrase alone moves it.
+  await browser.stop()
+  await phone.call('becomeMain', phrase)
+  await is(phone, true, [[1, false], [2, true]], 'phone is the main device')
+  browser = await launch('browser')
+  assert.equal(await browser.call('register'), dave)
+  await is(browser, false, [[1, false], [2, true]], 'browser forgets the phrase')
+  await assert.rejects(browser.call('claim', 'dave_e2e'), /main_only/)
+  await phone.call('claim', 'dave_e2e')
+  // It signs in with a key of its own from now on, and both still get messages.
+  await browser.stop()
+  browser = await launch('browser')
+  assert.equal(await browser.call('register'), dave)
+  await a.call('chat', dave)
+  const alice = await a.call('register')
+  await a.call('say', dave, 'To both')
+  for (const p of [browser, phone]) await p.wait(alice, 'message on every device', (s: any) => s.texts?.includes('To both'))
+  // Without device 1 the account works as before.
+  await phone.call('unlink', 1)
+  await is(phone, true, [[2, true]], 'browser unlinked')
+  assert.equal(await a.call('say', dave, 'No device 1'), 'sent')
+  await phone.wait(alice, 'message without device 1', (s: any) => s.texts.includes('No device 1'))
+  await phone.call('accept', alice)
+  await phone.call('say', alice, 'Reply')
+  await a.wait(dave, 'reply from the new main device', (s: any) => s.texts.includes('Reply'))
+  // Again, with the old main device connected this time. It was never device 1.
+  const laptop = await link(phone, 'daves-laptop')
+  await laptop.call('becomeMain', phrase)
+  await is(laptop, true, [[2, false], [3, true]], 'laptop is the main device')
+  await is(phone, false, [[2, false], [3, true]], 'phone forgets the phrase')
+  await a.call('remove', dave)
+  await Promise.all([browser, phone, laptop].map((p) => p.stop()))
+  console.log('ok  main device moved with the recovery phrase, offline and online')
+}
+
 function freeHost() {
   const port = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } })
   const host = '127.0.0.1:' + port.port
@@ -277,6 +343,27 @@ async function suite() {
     const b = await launch('bob')
     let c = await launch('carol')
     const [alice, bob, carol] = await Promise.all([a, b, c].map((p) => p.call('register')))
+    // Usernames are checked against the public log, and contacts compare their copies of it.
+    await b.call('claim', 'bob_e2e')
+    assert.deepEqual(await a.call('find', '@bob_e2e'), { id: bob, username: 'bob_e2e' })
+    assert.deepEqual(await a.call('find', bob), { id: bob, username: 'bob_e2e' })
+    await assert.rejects(a.call('find', '@nobody_e2e'), /not_found/)
+    await c.call('showAnotherLog')
+    for (const [p, id] of [[b, bob], [c, carol]] as const) {
+      await a.call('chat', id)
+      await a.call('say', id, 'Hi')
+      await p.wait(alice, 'first message', (s) => s.texts?.includes('Hi'))
+      await p.call('accept', alice)
+      await p.call('say', alice, 'Hello')
+      await a.wait(id, 'reply', (s) => s.texts.includes('Hello'))
+    }
+    await until(async () => (await a.call('directory')).alerts.length, 'different log noticed')
+    assert.deepEqual((await a.call('directory')).alerts, [{ k: 'peer', peer: carol }])
+    assert.deepEqual((await b.call('directory')).alerts, [])
+    // The rest starts with strangers.
+    for (const [p, id] of [[b, bob], [c, carol]] as const) await Promise.all([p.call('remove', alice), a.call('remove', id)])
+    console.log('ok  usernames checked against the log, and a contact on another log noticed')
+    await mainDevice(launch, a)
     const g = await a.call('create', 'Team', [bob, carol])
     for (const p of [b, c]) {
       await p.wait(g, 'invitation', (s) => s.group?.v === 1)

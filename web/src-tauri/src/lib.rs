@@ -18,7 +18,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![notify, set_unread, push_token, open_url, call_active, lock_secret, lock_biometry, lock_forget, lock_privacy]);
+        .invoke_handler(tauri::generate_handler![notify, set_unread, push_token, open_url, call_active, lock_secret, lock_biometry, lock_forget, lock_privacy, shared, shared_read, shared_done]);
     #[cfg(mobile)]
     let builder = builder
         .plugin(tauri_plugin_fog::init())
@@ -178,6 +178,149 @@ async fn lock_privacy(app: AppHandle, on: bool) {
     let _ = (app, on);
 }
 
+/// Phones: what another app shared with Fog and the page hasn't dealt with yet: text, and the files'
+/// names, types and sizes. Desktop: nothing.
+#[tauri::command]
+async fn shared(app: AppHandle) -> Option<serde_json::Value> {
+    #[cfg(mobile)]
+    return share::current(&app).await;
+    #[cfg(desktop)]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// The next part of a shared file, by its place in the list: the page never names a path.
+#[tauri::command]
+async fn shared_read(id: u32, file: usize, offset: u64) -> Result<tauri::ipc::Response, String> {
+    #[cfg(mobile)]
+    return share::read(id, file, offset).map(tauri::ipc::Response::new).map_err(|e| e.to_string());
+    #[cfg(desktop)]
+    {
+        let _ = (id, file, offset);
+        Err("unsupported".into())
+    }
+}
+
+/// Sent or cancelled: delete our copies.
+#[tauri::command]
+async fn shared_done(id: u32) {
+    #[cfg(mobile)]
+    share::done(id);
+    #[cfg(desktop)]
+    let _ = id;
+}
+
+/// "Share to Fog". Android hands over an intent, which the plugin copies into our cache; iOS copies the
+/// files into our Inbox and opens Fog with their URLs. Either way the page picks them up from here
+/// once it's unlocked, and they're deleted when it's done.
+#[cfg(mobile)]
+mod share {
+    use std::io::{Error, Read, Result, Seek, SeekFrom};
+    use std::sync::Mutex;
+    use tauri::AppHandle;
+    use tauri_plugin_fog::{Shared, SharedFile};
+
+    const PART: u64 = 4 * 1024 * 1024;
+    /// The latest share and its number, so a read meant for the one before can't get this one's files.
+    static NOW: Mutex<(u32, Option<Shared>)> = Mutex::new((0, None));
+
+    fn put(s: Shared) {
+        let mut now = NOW.lock().unwrap();
+        if let Some(old) = now.1.replace(s) {
+            delete(&old);
+        }
+        now.0 += 1;
+    }
+
+    fn delete(s: &Shared) {
+        for f in &s.files {
+            let _ = std::fs::remove_file(&f.path);
+        }
+    }
+
+    pub async fn current(_app: &AppHandle) -> Option<serde_json::Value> {
+        #[cfg(target_os = "android")]
+        if let Some(s) = tauri_plugin_fog::shared(_app).await {
+            put(s);
+        }
+        let now = NOW.lock().unwrap();
+        let s = now.1.as_ref()?;
+        let size = |f: &SharedFile| std::fs::metadata(&f.path).map(|m| m.len()).unwrap_or(0);
+        let files: Vec<_> = s.files.iter().map(|f| serde_json::json!({ "name": f.name, "mime": f.mime, "size": size(f) })).collect();
+        Some(serde_json::json!({ "id": now.0, "text": s.text, "files": files, "failed": s.failed }))
+    }
+
+    pub fn read(id: u32, file: usize, offset: u64) -> Result<Vec<u8>> {
+        let path = {
+            let now = NOW.lock().unwrap();
+            let s = now.1.as_ref().filter(|_| now.0 == id);
+            s.and_then(|s| s.files.get(file)).map(|f| f.path.clone()).ok_or_else(|| Error::other("gone"))?
+        };
+        let mut f = std::fs::File::open(path)?;
+        f.seek(SeekFrom::Start(offset))?;
+        let mut part = Vec::new();
+        f.take(PART).read_to_end(&mut part)?;
+        Ok(part)
+    }
+
+    pub fn done(id: u32) {
+        let mut now = NOW.lock().unwrap();
+        if now.0 == id {
+            if let Some(s) = now.1.take() {
+                delete(&s);
+            }
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn open(app: &AppHandle, urls: &[tauri::Url]) {
+        use tauri::Manager;
+        let files: Vec<SharedFile> = urls
+            .iter()
+            .filter(|u| u.scheme() == "file")
+            .filter_map(|u| u.to_file_path().ok())
+            .map(|p| SharedFile {
+                name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                mime: mime(p.extension().and_then(|e| e.to_str()).unwrap_or_default()).into(),
+                path: p.to_string_lossy().into_owned(),
+            })
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        put(Shared { text: None, files, failed: 0 });
+        // Already running: tell the page. Just launched: it asks by itself once it's ready.
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.eval("window.dispatchEvent(new Event('fog-share'))");
+        }
+    }
+
+    /// What the page needs to show a file as a photo, video or audio; anything else goes as a file.
+    #[cfg(target_os = "ios")]
+    fn mime(ext: &str) -> &'static str {
+        match ext.to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "heic" => "image/heic",
+            "heif" => "image/heif",
+            "avif" => "image/avif",
+            "mp4" | "m4v" => "video/mp4",
+            "mov" => "video/quicktime",
+            "m4a" => "audio/mp4",
+            "mp3" => "audio/mpeg",
+            "wav" => "audio/wav",
+            "aac" => "audio/aac",
+            "pdf" => "application/pdf",
+            "txt" => "text/plain",
+            _ => "application/octet-stream",
+        }
+    }
+}
+
 /// Phones: invite links (https://getfog.org/app/#add=<account id>) tapped in other apps open Fog
 /// (universal links on iOS, app links on Android). The invite goes to the page as its URL fragment,
 /// exactly as the link would in a browser; only a well-formed account id gets through.
@@ -199,6 +342,8 @@ mod links {
     }
 
     fn open(app: &AppHandle, urls: &[Url]) {
+        #[cfg(target_os = "ios")]
+        super::share::open(app, urls);
         let Some(id) = urls.iter().find_map(invite) else { return };
         *PENDING.lock().unwrap() = Some(id.clone());
         if let Some(w) = app.get_webview_window("main") {

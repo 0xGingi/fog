@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 mod groups;
+pub mod kt;
 pub use groups::{GroupEnvelope, SenderChain};
 
 /// The main device (the one holding the recovery phrase) is always device 1; linked devices get 2..=MAX.
@@ -262,8 +263,9 @@ pub struct Account {
     st: State,
     id: String,
     device: u32,
-    /// Linked devices: this device's own login key (the identity key is shared by every device, so it
-    /// can't tell them apart). Empty on the main device, which proves the main-device key instead.
+    /// This device's own login key (the identity key is shared by every device, so it can't tell them
+    /// apart). Empty on device 1 while it has only ever been the main device: it signs in with the
+    /// main-device key instead.
     device_key: Vec<u8>,
 }
 
@@ -414,6 +416,32 @@ impl Account {
     /// XEdDSA signature with the main-device key (device-1 login).
     pub fn main_sign(&self, msg: &[u8]) -> R<Vec<u8>> {
         Ok(self.main_key()?.calculate_signature(msg, &mut rand::rng()).map_err(err)?.into())
+    }
+
+    /// Become the main device: takes the recovery phrase, which has to be this account's.
+    pub fn add_phrase(&mut self, phrase: &str) -> R<()> {
+        let (m, seed) = phrase_seed(phrase, ID_INFO)?;
+        let private = PrivateKey::deserialize(&seed).map_err(err)?;
+        if private.public_key().map_err(err)? != *self.pair().public_key() {
+            return Err(err("this phrase belongs to a different account"));
+        }
+        self.st.phrase = m.to_string();
+        Ok(())
+    }
+
+    /// Another device is the main one now: this one forgets the phrase. It needs its own login key first.
+    pub fn drop_phrase(&mut self) -> R<()> {
+        self.device_private()?;
+        self.st.phrase.clear();
+        Ok(())
+    }
+
+    /// Public half of this device's own login key, made now if it hasn't got one.
+    pub fn login_key(&mut self) -> R<String> {
+        if self.device_key.is_empty() {
+            self.device_key = KeyPair::generate(&mut rand::rng()).private_key.serialize().to_vec();
+        }
+        self.device_public()
     }
 
     fn device_private(&self) -> R<PrivateKey> {
@@ -979,6 +1007,21 @@ mod tests {
         assert!(verify(&alice.main_public().unwrap(), b"login", &sig));
         assert!(!verify(&alice.id(), b"login", &sig), "main key differs from the identity key");
         assert_eq!(Account::create(&alice.phrase(), T).unwrap().main_public().unwrap(), alice.main_public().unwrap());
+
+        // The main device can change: the new one takes the phrase (only this account's), the old one
+        // gets a login key of its own and forgets the phrase.
+        let (mut phone, mut old) = (Account::load(&tablet.save()).unwrap(), Account::load(&alice.save()).unwrap());
+        assert!(phone.add_phrase(&new_mnemonic()).is_err() && !phone.is_main(), "someone else's phrase");
+        phone.add_phrase(&alice.phrase()).unwrap();
+        assert_eq!((phone.device(), phone.main_public().unwrap()), (3, alice.main_public().unwrap()));
+        assert_eq!(phone.backup_key().unwrap(), alice.backup_key().unwrap());
+        assert_eq!(phone.device_public().unwrap(), tablet.device_public().unwrap(), "it signs in as before");
+        assert!(old.drop_phrase().is_err() && old.is_main(), "it couldn't sign in without a key of its own");
+        let key = old.login_key().unwrap();
+        old.drop_phrase().unwrap();
+        let old = Account::load(&old.save()).unwrap();
+        assert_eq!((old.device(), old.is_main(), old.phrase().as_str(), old.device_public().unwrap()), (1, false, "", key));
+        assert!(old.main_sign(b"x").is_err());
 
         // Bob talks to both of Alice's devices; each has its own session.
         bob.start_session(&alice.id(), 1, &bundle(&mut alice), T).unwrap();

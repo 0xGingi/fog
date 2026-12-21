@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import * as fog from './fog'
 import { chatAvatar, chatTitle, isMuted, msgStatus, personName, SAVED, shortId, timerLabel, TIMERS, useFog, type Chat, type Msg } from './fog'
-import { ChatPane } from './chat'
+import { ChatPane, ForwardDialog } from './chat'
 import { CallScreen } from './callscreen'
 import { renderSVG } from 'uqr'
 import { dayLabel, fmtTime, snippet, sysText, Ticks } from './bubble'
@@ -522,11 +522,32 @@ function CreateStep({ onBack }: { onBack: () => void }) {
   )
 }
 
+function PhraseInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const words = value.trim().split(/\s+/).filter(Boolean).length
+  const invalid = words >= 24 && !fog.validPhrase(value.toLowerCase())
+  return (
+    <>
+      <textarea
+        aria-label="Recovery phrase"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        rows={5}
+        autoFocus
+        spellCheck={false}
+        autoCapitalize="none"
+        autoComplete="off"
+        placeholder="word1 word2 word3 …"
+        className="mt-6 w-full resize-none rounded-2xl border border-line bg-raised p-4 text-base outline-none focus:border-lamp"
+      />
+      <p className={`mt-1 text-sm ${invalid ? 'text-danger' : 'text-muted'}`}>{invalid ? "That phrase isn't valid. Check each word's spelling." : `${words} of 24 words`}</p>
+    </>
+  )
+}
+
 function RestoreStep({ onBack }: { onBack: () => void }) {
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
-  const words = text.trim().split(/\s+/).filter(Boolean).length
   const valid = fog.validPhrase(text.toLowerCase())
   return (
     <Centered>
@@ -536,20 +557,7 @@ function RestoreStep({ onBack }: { onBack: () => void }) {
         Enter your 24-word recovery phrase. This becomes your main device, any linked devices are signed out, and your chats come back from your latest backup if backups were on. To add a device instead, use{' '}
         <span className="font-medium text-ink">Link to an existing account</span>.
       </p>
-      <textarea
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        rows={5}
-        autoFocus
-        spellCheck={false}
-        autoCapitalize="none"
-        autoComplete="off"
-        placeholder="word1 word2 word3 …"
-        className="mt-6 w-full resize-none rounded-2xl border border-line bg-raised p-4 text-base outline-none focus:border-lamp"
-      />
-      <p className={`mt-1 text-sm ${words >= 24 && !valid ? 'text-danger' : 'text-muted'}`}>
-        {words >= 24 && !valid ? "That phrase isn't valid. Check each word's spelling." : `${words} of 24 words`}
-      </p>
+      <PhraseInput value={text} onChange={setText} />
       {err && (
         <p role="alert" className="mt-4 text-sm text-danger">
           {err}
@@ -839,6 +847,13 @@ function Main() {
   useEffect(() => {
     if (!lockPrompted) db.lockEnabled().then((on) => (on ? fog.updateSettings({ lockPrompted: true }) : setProtect('ask')))
   }, [])
+  const shared = useFog((s) => s.shared)
+  useEffect(() => {
+    const take = () => void fog.takeShared()
+    take()
+    window.addEventListener('fog-share', take)
+    return () => window.removeEventListener('fog-share', take)
+  }, [])
   const [panel, setPanel] = useState<'none' | 'settings' | 'new' | 'group' | 'archived' | 'requests'>('none')
   const aside = useRef<HTMLElement>(null)
   const width = useFog((s) => s.settings.sidebar ?? 360)
@@ -901,6 +916,15 @@ function Main() {
       >
         {active ? <ChatPane key={active} id={active} onInfo={() => setInfo((v) => !v)} onDelete={() => setDeleteId(active)} /> : <EmptyPane />}
       </main>
+      {shared && (
+        <ForwardDialog
+          key={shared.id}
+          title="Send to…"
+          about={shared.files.length > 1 ? `${shared.files.length} files` : (shared.files[0]?.name ?? shared.text ?? '')}
+          onClose={() => fog.dropShared()}
+          onSend={(targets) => void fog.sendShared(targets)}
+        />
+      )}
       {deleting && <DeleteChatDialog chat={deleting} onClose={() => setDeleteId(undefined)} />}
       {active && info && <ChatInfo key={active} id={active} onClose={() => setInfo(false)} />}
       {protect === 'ask' && (
@@ -976,6 +1000,7 @@ function Sidebar({
           <IconButton icon="menu" label="Settings" onClick={onMenu} />
         </header>
         <InboxProgress compact />
+        <DirectoryWarning compact />
         <ReleaseHint compact />
         <nav className="scroll-thin flex flex-1 flex-col gap-1 overflow-y-auto pb-24" aria-label="Chats">
           <button onClick={onSearch} title="Search" aria-label="Search chats and messages" className="mx-auto grid size-12 shrink-0 place-items-center rounded-full bg-raised text-muted transition hover:text-ink">
@@ -1032,6 +1057,7 @@ function Sidebar({
         </div>
       </header>
       <InboxProgress />
+      <DirectoryWarning />
       {!q && <ReleaseHint />}
       <nav
         className="scroll-thin flex-1 overflow-y-auto px-2 pb-24 md:min-w-[280px]"
@@ -1490,11 +1516,10 @@ function DeleteChatDialog({ chat, onClose }: { chat: Chat; onClose: () => void }
 // ---------- settings ----------
 function WhatsNew({ onClose }: { onClose: () => void }) {
   const updates = [
-    ['users', 'Groups of up to 100', 'Find people in the member list, make admins and transfer ownership.'],
-    ['history', 'See what changed', 'Open Group activity in Group info to see who joined, left or changed a role.'],
-    ['at', 'Quieter groups', 'Choose all messages, mentions only or mute for each group.'],
-    ['sync', 'Catch up quietly', 'When you reopen Fog, missed messages load in batches without repeating alerts.'],
-    ['check', 'Clearer delivery', 'Message info shows who received each message. Fog retries missed deliveries when you reconnect.'],
+    ['shield', 'Checked usernames', 'Fog checks that a username leads to the right account, and warns you if the server gives yours to someone else.'],
+    ['laptop', 'Change your main device', 'Move it from a browser to your phone, for example. On the new one, open Settings → Devices and enter your recovery phrase.'],
+    ['upload', 'Share to Fog', 'In the phone apps, send photos and files to Fog from other apps. On Android, links and text too.'],
+    ['archive', 'Safer in your browser', 'Fog asks your browser to keep your chats when the device runs low on space.'],
   ]
   return (
     <Dialog title={`What’s new in Fog ${fog.RELEASE}`} onClose={onClose} actions={<Button onClick={onClose}>Got it</Button>}>
@@ -1509,8 +1534,60 @@ function WhatsNew({ onClose }: { onClose: () => void }) {
           </div>
         ))}
       </div>
-      <p className="mt-4 rounded-2xl bg-raised px-3 py-2.5 text-sm">Update all your devices before using admin roles, transferring ownership or going past 50 members.</p>
+      <p className="mt-4 rounded-2xl bg-raised px-3 py-2.5 text-sm">Update Fog on all your devices. If you change your main device, the old one keeps your recovery phrase until it’s updated.</p>
     </Dialog>
+  )
+}
+
+/** Something's wrong with the server's public username log (directory.ts). Stays until it's dealt with. */
+function DirectoryWarning({ compact = false }: { compact?: boolean }) {
+  const alerts = useFog((s) => s.directory.alerts)
+  const people = useFog((s) => s.people)
+  const [open, setOpen] = useState(false)
+  if (!alerts.length) return null
+  const say = (a: fog.DirectoryAlert) => {
+    if (a.k === 'name') return [`@${a.name} was given to another account`, `${SERVER.host} listed someone else as the owner of your username, so people looking for you may have reached them. Tell your contacts, and share your invite link or QR code: those can't be redirected.`]
+    if (a.k === 'log') return ['The list of usernames was rewritten', `${SERVER.host} changed entries it had already published, or removed some. That can happen if its owner restored an old backup, or if the server is lying about who has which username. Until you start over, Fog won't look up usernames. Invite links and QR codes still work.`]
+    if (a.k === 'blocked') return ["Your username can't be checked", `For over a day ${SERVER.host} hasn't let Fog confirm that your username is still yours.`]
+    const you = a.peer === fog.getState().me?.id
+    return [you ? 'Your devices see different username lists' : `You and ${personName(a.peer, people[a.peer])} see different username lists`, `Everyone on ${SERVER.host} should see the same list. Either the server shows some people a different one, or ${you ? 'one of your devices' : 'their app'} reported it wrong. Compare safety numbers with anyone you found by username.`]
+  }
+  const label = 'Problem with usernames'
+  return (
+    <>
+      {compact ? <IconButton icon="shield" className="mx-auto text-danger" label={label} onClick={() => setOpen(true)} /> : (
+        <button className="mx-2 mb-2 flex items-center gap-3 rounded-2xl bg-danger/10 px-3 py-2.5 text-left transition hover:bg-danger/15" onClick={() => setOpen(true)}>
+          <Icon name="shield" className="size-5 shrink-0 text-danger" />
+          <span className="min-w-0">
+            <span className="block truncate text-sm font-semibold">{label}</span>
+            <span className="block truncate text-sm text-muted">{say(alerts[0])[0]}</span>
+          </span>
+        </button>
+      )}
+      {open && (
+        <Dialog
+          title={label}
+          onClose={() => setOpen(false)}
+          actions={
+            <>
+              <Button kind="ghost" onClick={() => setOpen(false)}>
+                Not now
+              </Button>
+              <Button onClick={() => (setOpen(false), void fog.dismissDirectoryAlerts())}>{alerts.some((a) => a.k === 'log') ? 'Start over' : 'Dismiss'}</Button>
+            </>
+          }
+        >
+          <div className="mt-3 space-y-4">
+            {alerts.map((a) => (
+              <div key={JSON.stringify(a)}>
+                <h3 className="font-semibold text-ink">{say(a)[0]}</h3>
+                <p className="mt-0.5 text-sm">{say(a)[1]}</p>
+              </div>
+            ))}
+          </div>
+        </Dialog>
+      )}
+    </>
   )
 }
 
@@ -1528,7 +1605,7 @@ function ReleaseHint({ compact = false }: { compact?: boolean }) {
             <Icon name="sparkle" className="size-5 shrink-0 text-lamp" />
             <span className="min-w-0">
               <span className="block truncate text-sm font-semibold">{label}</span>
-              <span className="block truncate text-sm text-muted">Larger groups, admins and more</span>
+              <span className="block truncate text-sm text-muted">Checked usernames, sharing and more</span>
             </span>
           </button>
           <IconButton icon="close" label="Dismiss release notes" onClick={dismiss} className="size-9 shrink-0" />
@@ -1540,6 +1617,7 @@ function ReleaseHint({ compact = false }: { compact?: boolean }) {
 }
 
 function Settings({ onClose }: { onClose: () => void }) {
+  const directory = useFog((s) => s.directory)
   const me = useFog((s) => s.me)!
   const profile = useFog((s) => s.profile)
   const settings = useFog((s) => s.settings)
@@ -1678,6 +1756,7 @@ function Settings({ onClose }: { onClose: () => void }) {
       <Section title="Privacy">
         <Row icon="check" title="Read receipts" sub="Let people see when you've read their messages" right={<Toggle label="Read receipts" on={settings.readReceipts} onChange={(v) => fog.updateSettings({ readReceipts: v })} />} />
         <Row icon="pencil" title="Typing indicators" sub="Show when you're typing" right={<Toggle label="Typing indicators" on={settings.typing} onChange={(v) => fog.updateSettings({ typing: v })} />} />
+        <Row icon="shield" title="Username checks" sub={directory.alerts.length ? 'Something is wrong: see the warning above your chats' : directory.size ? `Checked against the public list of ${directory.size.toLocaleString()} ${directory.size === 1 ? 'change' : 'changes'}` : 'Not checked yet'} />
         <Row icon="lockOn" title="App lock" sub={lockOn ? 'On: unlock required to open Fog' : 'Off'} onClick={() => setDialog('lock')} />
         <Row icon="block" title="Blocked accounts" sub={blocked.length ? `${blocked.length} blocked` : 'None'} onClick={() => setDialog('blocked')} />
         <Row
@@ -1859,15 +1938,17 @@ const ago = (t: number) => {
   const m = Math.round((Date.now() - t) / 60_000)
   return m < 2 ? 'Active now' : m < 60 ? `Active ${m} minutes ago` : m < 1440 ? `Active ${Math.round(m / 60)} hours ago` : `Active ${Math.round(m / 1440)} days ago`
 }
-const deviceLabel = (d: fog.DeviceInfo) => d.name || (d.id === 1 ? 'Main device' : `Device ${d.id}`)
+const deviceLabel = (d: fog.DeviceInfo) => d.name || (d.main ? 'Main device' : `Device ${d.id}`)
 
 function DevicesDialog({ onClose }: { onClose: () => void }) {
   const me = useFog((s) => s.me)!
   const devices = useFog((s) => s.devices)
   const [linking, setLinking] = useState(false)
   const [unlink, setUnlink] = useState<fog.DeviceInfo | null>(null)
+  const [taking, setTaking] = useState(false)
   useEffect(() => void fog.loadDevices(), [])
   if (linking) return <LinkDeviceDialog onClose={() => setLinking(false)} />
+  if (taking) return <MainDeviceDialog onClose={() => setTaking(false)} />
   if (unlink)
     return (
       <Dialog
@@ -1898,6 +1979,7 @@ function DevicesDialog({ onClose }: { onClose: () => void }) {
             Done
           </Button>
           {canAdd && <Button onClick={() => setLinking(true)}>Link a device</Button>}
+          {!me.main && <Button onClick={() => setTaking(true)}>Make this main</Button>}
         </>
       }
     >
@@ -1910,11 +1992,11 @@ function DevicesDialog({ onClose }: { onClose: () => void }) {
             <div className="min-w-0 flex-1">
               <p className="truncate font-medium text-ink">
                 {deviceLabel(d)}
-                {d.id === 1 && <span className="ml-2 rounded-full bg-lamp/20 px-2 py-0.5 text-xs font-semibold text-out-accent">Main</span>}
+                {d.main && <span className="ml-2 rounded-full bg-lamp/20 px-2 py-0.5 text-xs font-semibold text-out-accent">Main</span>}
               </p>
               <p className="text-sm">{d.id === me.device ? 'This device' : !d.ready ? 'Setting up…' : ago(d.seen)}</p>
             </div>
-            {d.id !== 1 && (me.main || d.id === me.device) && (
+            {!d.main && (me.main || d.id === me.device) && (
               <Button kind="soft" className="h-9 px-3 text-sm" onClick={() => setUnlink(d)}>
                 Unlink
               </Button>
@@ -1924,9 +2006,59 @@ function DevicesDialog({ onClose }: { onClose: () => void }) {
       </div>
       <p className="mt-3 text-sm">
         {me.main
-          ? 'Link a browser or the desktop app. Each device gets your chat history and its own encryption keys, and works even when this one is offline.'
+          ? 'Link a browser or the desktop app. Each device gets your chat history and its own encryption keys, and works even when this one is offline. To make another device the main one, open Devices in its settings.'
           : 'Only your main device, the one with your recovery phrase, can link or unlink other devices.'}
       </p>
+    </Dialog>
+  )
+}
+
+/** Linked device: take over as the main one, with the recovery phrase. */
+function MainDeviceDialog({ onClose }: { onClose: () => void }) {
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const old = useFog((s) => s.devices).find((d) => d.main)
+  const submit = async () => {
+    setBusy(true)
+    setErr('')
+    try {
+      await fog.becomeMain(text.toLowerCase())
+      fog.toast('This is your main device now.')
+      onClose()
+    } catch (e) {
+      setErr(
+        { wrong_phrase: 'Those words belong to a different account.', old_server: 'This Fog server needs updating before you can change your main device.' }[(e as Error).message] ??
+          "Couldn't change your main device. Check your connection and try again.",
+      )
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog
+      title="Make this your main device?"
+      onClose={onClose}
+      actions={
+        <>
+          <Button kind="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button disabled={busy || !fog.validPhrase(text.toLowerCase())} onClick={() => void submit()}>
+            {busy ? 'Changing…' : 'Make main'}
+          </Button>
+        </>
+      }
+    >
+      <p>
+        Enter your 24-word recovery phrase. {old ? deviceLabel(old) : 'Your main device'} shows it in Settings. It isn't sent anywhere. From then on this device links and unlinks the others and makes your chat backups; the next one replaces your last.{' '}
+        {old ? deviceLabel(old) : 'The old one'} stays linked, but forgets the phrase.
+      </p>
+      <PhraseInput value={text} onChange={setText} />
+      {err && (
+        <p role="alert" className="mt-3 text-sm text-danger">
+          {err}
+        </p>
+      )}
     </Dialog>
   )
 }
@@ -2105,13 +2237,14 @@ function UsernameDialog({ current, onClose }: { current: string; onClose: () => 
 }
 
 // ---------- new chat / group ----------
+const UNPROVEN = "Fog couldn't confirm whose username this is, so it isn't showing anyone. Ask them for their invite link or QR code instead."
 /** Look someone up by @username or account id as you type. */
 function usePeerSearch(q: string) {
-  const [res, setRes] = useState<{ id: string; username: string | null } | 'none' | 'loading' | null>(null)
+  const [res, setRes] = useState<{ id: string; username: string | null } | 'none' | 'unproven' | 'loading' | null>(null)
   useEffect(() => {
     if (q.trim().replace(/^@/, '').length < 3) return setRes(null)
     setRes('loading')
-    const t = setTimeout(() => fog.findPeer(q).then(setRes, () => setRes('none')), 350)
+    const t = setTimeout(() => fog.findPeer(q).then(setRes, (e) => setRes(e instanceof fog.UnprovenError ? 'unproven' : 'none')), 350)
     return () => clearTimeout(t)
   }, [q])
   return res
@@ -2163,6 +2296,7 @@ function NewChat({ onClose, onGroup }: { onClose: () => void; onGroup: () => voi
                   <Spinner /> Searching
                 </p>
               )}
+              {res === 'unproven' && <p className="px-3 text-sm text-danger">{UNPROVEN}</p>}
               {res === 'none' && <p className="px-3 text-sm text-muted">Nobody found with that username or account ID.</p>}
               {found && (found.id === me.id ? <p className="px-3 text-sm text-muted">That's your own account.</p> : <PersonRow id={found.id} onClick={() => (fog.startChat(found.id), close())} />)}
             </div>
@@ -2380,7 +2514,7 @@ function PeoplePicker({ picked, setPicked, exclude = [] }: { picked: string[]; s
         {contacts.map((id) => (
           <PersonRow key={id} id={id} onClick={() => toggle(id)} right={check(id)} />
         ))}
-        {!contacts.length && !found && <p className="px-3 py-4 text-sm text-muted">{res === 'loading' ? 'Searching…' : 'Type a username or paste an account ID to add someone.'}</p>}
+        {!contacts.length && !found && <p className="px-3 py-4 text-sm text-muted">{res === 'loading' ? 'Searching…' : res === 'unproven' ? UNPROVEN : 'Type a username or paste an account ID to add someone.'}</p>}
       </div>
     </>
   )

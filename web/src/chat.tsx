@@ -828,7 +828,7 @@ function DeleteDialog({ msgs, chat, title, onClose, onDone }: { msgs: Msg[]; cha
   )
 }
 
-export function ForwardDialog({ onClose, onSend }: { onClose: () => void; onSend: (targets: string[]) => void }) {
+export function ForwardDialog({ title = 'Forward to…', about, onClose, onSend }: { title?: string; about?: string; onClose: () => void; onSend: (targets: string[]) => void }) {
   const chats = useFog((s) => s.chats)
   const people = useFog((s) => s.people)
   const [q, setQ] = useState('')
@@ -839,7 +839,7 @@ export function ForwardDialog({ onClose, onSend }: { onClose: () => void; onSend
     .sort((a, b) => Number(b.id === SAVED) - Number(a.id === SAVED) || (b.messages.at(-1)?.ts ?? 0) - (a.messages.at(-1)?.ts ?? 0))
   return (
     <Dialog
-      title="Forward to…"
+      title={title}
       onClose={onClose}
       actions={
         <>
@@ -852,10 +852,11 @@ export function ForwardDialog({ onClose, onSend }: { onClose: () => void; onSend
         </>
       }
     >
+      {about && <p className="truncate text-sm">{about}</p>}
       <input
         value={q}
         onChange={(e) => setQ(e.target.value)}
-        autoFocus
+        autoFocus={!about}
         placeholder="Search chats"
         className="mt-2 h-11 w-full rounded-xl border border-line bg-raised px-3 text-base text-ink outline-none focus:border-lamp"
       />

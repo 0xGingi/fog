@@ -15,6 +15,8 @@ import { ciphertextRef, confirmKey, decryptGroup, dropGroupKeys, dropSendingKey,
 import { activeMembers, canRepeatHandoff, carryMembership, compareGroup, currentLeave, GID_RE, GroupError, ID_RE, manages, MAX_GROUP, needsTransfer, PAIRWISE_LIMIT, readGroup, retirement, signedSnapshot, signGroup, type Group, type GroupPacket, type GroupPatch } from './groups'
 export { activeMembers, canRemove, GroupError, manages, MAX_GROUP, needsTransfer, PAIRWISE_LIMIT, type Group, type GroupPatch } from './groups'
 import { hostedService, TERMS_VERSION } from './hostedTerms'
+import { Directory, ForkError, type DirectoryAlert, type KtHead } from './directory'
+export type { DirectoryAlert } from './directory'
 
 export { new_mnemonic as newPhrase, valid_mnemonic as validPhrase }
 
@@ -124,7 +126,7 @@ export type Chat = {
 }
 export type Person = { username?: string | null; name?: string; avatar?: string; sent?: number; /** Their sealed-sender access key. */ ak?: string; /** Their sealed-sender wrap key (never sent to the server), and which of their devices open wrapped messages. */ wk?: string; wd?: number[]; /** Devices that understand upgraded groups. */ gd?: number[]; /** Safety number confirmed in person. */ verified?: boolean; /** A bot, and what it offers. */ bot?: BotInfo; /** Their devices the server says were unlinked (ids aren't reused): sealed messages from one are refused. */ gone?: number[] }
 export type Profile = { name: string; avatar?: string; v: number; bot?: BotInfo }
-export const RELEASE = '0.7.0'
+export const RELEASE = '0.8.0'
 export type Settings = { seenRelease?: string; readReceipts: boolean; typing: boolean; sounds: boolean; theme: 'system' | 'light' | 'dark'; textSize: number; linkPreviews: boolean; relayCalls: boolean; autoLock: number; lockPrompted?: boolean; /** Encrypted chat backup to the server (main device; on unless turned off). */ backup?: boolean; /** Desktop app: native notifications. */ notifications?: boolean; /** Show the sender and text in notifications (off: just "New message"). */ previews?: boolean; /** Desktop layout: chat list width, or folded to an avatar rail. */ sidebar?: number; sidebarCollapsed?: boolean }
 export type State = {
   localDeletionFailed?: boolean
@@ -150,13 +152,18 @@ export type State = {
   devices: DeviceInfo[]
   /** Chat backup (main device): when the last one was made, and whether one is being made now. */
   backup: { at: number | null; busy: boolean; /** Restoring from the backup failed: no new backup until it works or you choose to start over. */ restoreFailed?: boolean }
+  /** The public log of who has which username (directory.ts), and what's wrong with it, if anything. */
+  directory: { size: number; alerts: readonly DirectoryAlert[] }
   /** A bot answered a tap with something to read, or a form to fill in. */
   alert: { text: string; at: number; from: string } | null
   form: { chat: string; msg: string; bot: string; form: Form } | null
   /** The thread open in the active chat (null: its main conversation). */
   thread: string | null
+  /** Phones: something another app shared with Fog, waiting for you to pick a chat. */
+  shared?: Shared
 }
-export type DeviceInfo = { id: number; name: string | null; created: number; seen: number; ready: boolean }
+export type Shared = { id: number; text?: string | null; files: { name: string; mime: string; size: number }[]; failed: number }
+export type DeviceInfo = { id: number; name: string | null; created: number; seen: number; ready: boolean; /** Has the recovery phrase and manages the others. */ main: boolean }
 
 // Wire form of an attachment pointer (inside the encryption).
 type WireAtt = Omit<Att, 'lid'>
@@ -205,7 +212,7 @@ type Payload = (
   | { t: 'read'; chat: string; at: number }
   | { t: 'acct'; profile?: Profile; blocked?: string[]; ak?: string; /** When that key was made (older apps leave it out). */ akAt?: number; /** The account's sealed-sender wrap key, for linked devices from before it existed. */ wk?: string }
   | { t: 'chatmeta'; chat: string; pinned?: boolean; muted?: number; alerts?: GroupAlerts; archived?: boolean; accepted?: boolean; deleted?: boolean }
-) & { g?: string; /** Sender's view of the group: version + fingerprint. */ gv?: number; gh?: string }
+) & { /** The sender's copy of the username log (directory.ts). */ kt?: KtHead; g?: string; /** Sender's view of the group: version + fingerprint. */ gv?: number; gh?: string }
 
 // ---------- search (on this device only; nothing is sent anywhere) ----------
 /** Lowercase, accents off: "Café" and "cafe" match. */
@@ -237,6 +244,7 @@ let state: State = {
   blocked: [],
   devices: [],
   backup: { at: null, busy: false },
+  directory: { size: 0, alerts: [] },
   alert: null,
   form: null,
   thread: null,
@@ -325,6 +333,13 @@ export function unpad(b: Uint8Array) {
 }
 
 let acct: Account | null = null
+const directory: Directory = new Directory((req) => rpc(req), () => set({ directory: { size: directory.size, alerts: directory.alerts } }))
+export const dismissDirectoryAlerts = async () => (await directory.dismiss(), watchUsername())
+/** Keep our copy of the username log fresh, and make sure our own username is still ours. */
+function watchUsername() {
+  if (acct && state.conn === 'online' && !unlinkedNow) return directory.watch(acct.id, state.me?.username ?? null)
+}
+setInterval(() => void watchUsername(), 6 * 3_600_000)
 let q: Promise<unknown> = Promise.resolve()
 /** Run crypto + persistence one at a time. Ratchet state must never fork. */
 function serial<T>(fn: () => Promise<T> | T): Promise<T> {
@@ -509,6 +524,7 @@ export async function boot() {
     pinnedTrust = meta?.trust ?? null
     set({ me: { id: acct.id, username: meta?.username ?? null, device: acct.device, main: acct.is_main }, profile: meta?.profile ?? state.profile })
   }
+  await directory.load()
   // Deletion stays available to people who decline the terms, even after uninstalling.
   if (!bot && new URLSearchParams(location.search).has('delete')) return openAccountDeletion()
   if (!bot && hostedService(SERVER) && (!saved || await kv('hostedTerms') !== TERMS_VERSION)) {
@@ -688,6 +704,7 @@ export async function claimUsername(name: string) {
   const r = await rpc({ t: 'username', name })
   set({ me: { ...state.me!, username: r.username }, phase: 'app' })
   await saveMeta()
+  void watchUsername()
 }
 
 export async function logout() {
@@ -1025,9 +1042,9 @@ async function flushReceipts() {
 function loginProof(account: Account, nonce: string) {
   const challenge = te.encode(`fog-auth-v1|${SERVER.host}|${nonce}`)
   const auth: Record<string, unknown> = { id: account.id, device: account.device, sig: b64(account.sign(challenge)) }
-  // The main device also proves the key derived from the recovery phrase; linked devices can't.
-  if (account.is_main) Object.assign(auth, { main: account.main_public(), msig: b64(account.main_sign(challenge)) })
-  // Linked devices sign with their own login key, so the shared identity key alone can't sign in as them.
+  // Device 1 also proves the key derived from the recovery phrase, for as long as it's the main device.
+  if (account.is_main && account.device === 1) Object.assign(auth, { main: account.main_public(), msig: b64(account.main_sign(challenge)) })
+  // Every other device signs with its own login key, so the shared identity key alone can't sign in as them.
   else Object.assign(auth, { dkey: account.device_public(), dsig: b64(account.device_sign(challenge)) })
   return auth
 }
@@ -1070,6 +1087,8 @@ async function onPush(m: any, sock: WebSocket) {
       }
       if (ws !== sock || unlinkedNow) return
       if (m.username && m.username !== state.me?.username) {
+        // Only this device can change it, so if we didn't, that's worth seeing.
+        if (acct!.is_main && state.me?.username) toast(`Your username is now @${m.username}`)
         set({ me: { ...state.me!, username: m.username } })
         saveMeta()
       }
@@ -1108,12 +1127,21 @@ async function onPush(m: any, sock: WebSocket) {
   }
 }
 
+/** Ask the browser not to clear Fog's data when the device runs low on space: it holds our keys. */
+async function keepStorage() {
+  try {
+    if (!desktop && !(await navigator.storage.persisted())) await navigator.storage.persist()
+  } catch {} // not supported here
+}
+
 async function afterLogin(sock: WebSocket, newAk: boolean, replenish?: { prekeys: number; kyber?: number }) {
   // Register before sending. A linked device that was offline may still
   // hold a key from before a block and must never put the old one back.
   if (acct!.is_main || newAk) await rpc({ t: 'access', key: myAk }).catch(() => {})
   if (ws !== sock || unlinkedNow) return
   void registerPush()
+  void watchUsername()
+  void keepStorage()
   await waitFor(() => !state.sync || ws !== sock || unlinkedNow)
   if (ws !== sock || state.conn !== 'online' || unlinkedNow) return
 
@@ -1150,13 +1178,75 @@ async function refreshDevices() {
   try {
     const r = await rpc({ t: 'devices' })
     const before = state.devices
-    set({ devices: r.devices })
+    const devices: DeviceInfo[] = r.devices.map((d: DeviceInfo) => ({ ...d, main: d.id === (r.main ?? 1) }))
+    set({ devices })
     ownDevices = r.devices.filter((d: DeviceInfo) => d.ready).map((d: DeviceInfo) => d.id)
     if (pendingReads.size) void flushReceipts()
     // Tell every device when one is added, so a device you didn't link can't hide.
     for (const d of r.devices as DeviceInfo[])
       if (before.length && d.ready && !before.some((b) => b.id === d.id && b.ready) && d.id !== acct?.device) toast(`New device linked to your account: ${d.name ?? `device ${d.id}`}`)
+    // Another device took over as the main one. (Not while restoring: the server hears about that first.)
+    const main = devices.find((d) => d.main)
+    if (r.main && r.main !== acct?.device && acct?.is_main && !takingOver && (await kv('uploaded'))) {
+      if (!devices.some((d) => d.id === acct?.device)) return void unlinkedHere() // and unlinked this one since
+      if (await stepDown()) toast(`${main?.name ?? 'Another device'} is your main device now. This one stays linked.`)
+    } else if (main && main.id !== acct?.device && before.length && !before.some((d) => d.main && d.id === main.id)) toast(`${main.name ?? 'Another device'} is your main device now.`)
+    if (acct && !takingOver && state.me?.main !== acct.is_main) set({ me: { ...state.me!, main: acct.is_main } })
   } catch {}
+}
+let takingOver = false
+/**
+ * Make this linked device the main one. The recovery phrase is typed in here, never sent: signing the
+ * server's challenge with the key derived from it is what proves the change is yours, so it also works
+ * when the old main device is gone. That one forgets the phrase when it next connects (stepDown).
+ */
+export async function becomeMain(phrase: string) {
+  if ((await rpc({ t: 'devices' })).main === undefined) throw new Error('old_server')
+  // The next backup comes from here. Off on the old main device (so none on the server) means off here too.
+  const { id } = await rpc({ t: 'backup' })
+  await kv('backup', null)
+  set({ settings: { ...state.settings, backup: !!id } })
+  takingOver = true
+  try {
+    await serial(async () => {
+      try {
+        acct!.add_phrase(phrase)
+      } catch {
+        throw new Error('wrong_phrase')
+      }
+      // Saved first: if the connection drops halfway, the next sign-in's device list settles who it is.
+      await saveAccount()
+      try {
+        await rpc({ t: 'make_main', sig: b64(acct!.main_sign(te.encode(`fog-main-v1|${SERVER.host}|${authNonce}|${acct!.device}`))) })
+      } catch (e) {
+        if ((e as Error).message !== 'offline') {
+          acct!.login_key()
+          acct!.drop_phrase()
+          await saveAccount()
+        }
+        throw e
+      }
+    })
+  } finally {
+    takingOver = false
+  }
+  if (!myWk) myWk = b64(acct!.wrap_key())
+  await saveMeta()
+  await refreshDevices()
+  void backupSoon()
+}
+/** Another device is the main one now: swap the phrase for a login key of our own. */
+function stepDown() {
+  return serial(async () => {
+    if (!acct?.is_main) return false
+    const key = acct!.login_key()
+    await saveAccount()
+    // The others have had theirs since they were linked.
+    if (acct!.device === 1) await rpc({ t: 'device_key', key })
+    acct!.drop_phrase()
+    await saveAccount()
+    return true
+  })
 }
 /** A label for this device in the main device's list. */
 function deviceName() {
@@ -1641,7 +1731,8 @@ function deliver(peer: string, p: Payload, opts: { openOk?: boolean } = {}) {
     if (p.g && p.gh && p.gh !== state.chats[p.g]?.group?.hash) throw new Error('Group changed during send')
     // fog-bot's allowlist: nothing at all (messages, profile, receipts) goes to anyone not on it.
     if (!self && bot?.reach && !bot.reach(peer)) throw new Error('not_allowed')
-    const bytes = onWire(p)
+    // Contacts compare their copy of the username log with ours (they ignore it from strangers).
+    const bytes = onWire({ ...p, kt: p.t !== 'typing' && (self || isTrusted(peer)) ? directory.tell(peer) : undefined })
     // Worth waking their phone for: messages and incoming calls, not receipts, typing or our own syncs.
     // (The server learns this one bit per message; Signal sends the same.)
     // Incoming calls ring (a 1:1 offer, or a group call starting); offers inside a group call don't.
@@ -2267,6 +2358,55 @@ export function forward(chat: string, ids: string[], targets: string[]) {
   const msgs = (state.chats[chat]?.messages ?? []).filter((m) => ids.includes(m.id) && !m.sys)
   for (const t of targets) for (const m of msgs) sendMessage(t, m.text, { att: m.att, fwd: true })
   toast(targets.length === 1 ? `Forwarded to ${chatTitle(state.chats[targets[0]])}` : `Forwarded to ${targets.length} chats`)
+}
+
+// ---------- shared from other apps ----------
+/** Phones: pick up what another app shared with Fog. It waits in the app's native side until we're unlocked. */
+export async function takeShared() {
+  const s = (await desktop?.invoke('shared').catch(() => null)) as Shared | null | undefined
+  if (!s) return
+  if (s.failed) toast(s.failed === 1 ? "One file couldn't be read" : `${s.failed} files couldn't be read`)
+  if (s.text || s.files.length) set({ shared: s })
+  else dropShared(s)
+}
+export function dropShared(s = state.shared) {
+  if (!s) return
+  if (state.shared?.id === s.id) set({ shared: undefined })
+  desktop?.invoke('shared_done', { id: s.id }).catch(() => {})
+}
+export async function sendShared(targets: string[]) {
+  const s = state.shared
+  if (!s) return
+  set({ shared: undefined })
+  try {
+    const files: File[] = []
+    for (const [file, f] of s.files.entries()) {
+      if (f.size > MAX_FILE) {
+        toast(`${f.name} is over 2 GB`)
+        continue
+      }
+      const parts: BlobPart[] = []
+      for (let offset = 0; offset < f.size; ) {
+        const part = new Uint8Array((await desktop!.invoke('shared_read', { id: s.id, file, offset })) as ArrayBuffer)
+        if (!part.length) throw new Error('short read')
+        parts.push(part)
+        offset += part.length
+      }
+      files.push(new File(parts, f.name, { type: f.mime }))
+    }
+    let text = s.text ?? ''
+    // Longer than a message can be: it goes as a text file, whole.
+    if (text.length > 65_536) files.push(new File([text], 'text.txt', { type: 'text/plain' })), (text = '')
+    for (const t of targets) {
+      if (files.length) await sendFiles(t, files, { caption: text })
+      else if (text) void sendMessage(t, text)
+    }
+    if (targets.length === 1) openChat(targets[0])
+  } catch {
+    toast("Couldn't read what was shared. Try sharing it again.")
+  } finally {
+    dropShared(s)
+  }
 }
 
 // ---------- chat list actions ----------
@@ -3177,6 +3317,8 @@ async function receiveOne(m: Envelope, replay: boolean, sealed?: Outer) {
   }
   if (isBlocked(from) || !decoded || typeof decoded !== 'object' || Array.isArray(decoded) || typeof decoded.t !== 'string') return
   noteCapabilities(from, dev, decoded)
+  // Strangers can't raise alarms; contacts and our own devices can. Not awaited: we're in the receive queue.
+  if (decoded.kt && (from === acct!.id || isTrusted(from))) void directory.compare(from, decoded.kt).catch(() => {})
   const arrival = { id: m.id, ts: m.ts, replay }
   try {
     // From another of our own devices: only sync messages, never chat traffic.
@@ -3608,8 +3750,7 @@ async function resolveName(id: string) {
   if (resolving.has(id)) return
   resolving.add(id)
   try {
-    const r = await rpc({ t: 'profile', id })
-    setPerson(id, { username: r.username ?? null })
+    setPerson(id, { username: (await askDirectory({ t: 'profile', id }, id)).username })
   } catch {
     resolving.delete(id)
   }
@@ -3678,13 +3819,42 @@ setInterval(() => {
   }
 }, 1000)
 
+/** The server's word on who has a username didn't match the public log, so we don't take it. */
+export class UnprovenError extends Error {
+  constructor(name: string) {
+    super(`Fog couldn't confirm who @${name} is`)
+  }
+}
+/** Ask the server who has a username, or which username an account has. Its answer must match the log. */
+async function askDirectory(req: { t: 'lookup'; name: string } | { t: 'profile'; id: string }, id?: string): Promise<{ id: string; username: string | null }> {
+  for (let attempt = 0; ; attempt++) {
+    const r = await rpc(req)
+    if (typeof r.id !== 'string' || !ID_RE.test(r.id) || (id && r.id !== id)) throw new Error('bad answer')
+    const name = req.t === 'lookup' ? req.name : typeof r.username === 'string' ? r.username.toLowerCase() : null
+    if (!name) return { id: r.id, username: null }
+    const ok = await directory.confirms(name, r.id, r.kt).catch((e) => {
+      if (e instanceof ForkError) return false
+      throw e
+    })
+    if (ok) return { id: r.id, username: name }
+    // It may have changed hands between the answer and our copy of the log: ask once more.
+    if (attempt) throw new UnprovenError(name)
+  }
+}
+
 /** Find someone by @username or by pasted account id. */
 export async function findPeer(query: string): Promise<{ id: string; username: string | null }> {
   // Accept a pasted invite link too.
   const q = (/#add=([A-Za-z0-9_-]{43})/.exec(query)?.[1] ?? query).trim().replace(/^@/, '')
-  const r = ID_RE.test(q) ? await rpc({ t: 'profile', id: q }) : await rpc({ t: 'lookup', name: q.toLowerCase() })
-  if (r.id !== state.me?.id) setPerson(r.id, { username: r.username ?? null })
-  return { id: r.id, username: r.username ?? null }
+  // An id is a key and needs no vouching for; only the name shown with it does.
+  const r = ID_RE.test(q)
+    ? await askDirectory({ t: 'profile', id: q }, q).catch((e) => {
+        if (e instanceof UnprovenError) return { id: q, username: null }
+        throw e
+      })
+    : await askDirectory({ t: 'lookup', name: q.toLowerCase() })
+  if (r.id !== state.me?.id) setPerson(r.id, { username: r.username })
+  return r
 }
 
 export function startChat(id: string) {

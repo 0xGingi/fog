@@ -1,6 +1,7 @@
 //! fog-server: authenticates accounts by key, stores prekeys, relays opaque ciphertext.
 //! It never sees plaintext and holds no secrets. It does see who messages whom (see README: sealed sender).
 
+mod directory;
 mod preview;
 mod push;
 
@@ -63,7 +64,9 @@ const MAX_REPORTS: i64 = 1000;
 const MESSAGE_TTL_DAYS: i64 = 30;
 /// Devices per account: the main device plus up to four linked ones.
 const MAX_DEVICES: i64 = 5;
-const MAIN_DEVICE: u32 = 1;
+/// The device a new account starts with, and the one a recovery phrase signs in as. It's the main device
+/// until another one takes over (`Req::MakeMain`), so ask `main_device` who that is.
+const FIRST_DEVICE: u32 = 1;
 /// A new device's link code is good for this long; the app then shows a fresh one.
 const LINK_CHANNEL_LIFE: Duration = Duration::from_secs(180);
 /// Sender certificates (sealed sender). Short, so a device that's been unlinked can't keep using one
@@ -108,6 +111,8 @@ struct App {
     trust_root: Vec<u8>,
     server_cert: Vec<u8>,
     server_key: Vec<u8>,
+    /// Key transparency: the public log of who has which username.
+    directory: directory::Directory,
     /// Push notifications (APNs / FCM), and the queue of devices to wake.
     pusher: push::Pusher,
     wakes: mpsc::UnboundedSender<(String, u32, bool)>,
@@ -194,6 +199,8 @@ struct Ctx<'a> {
     device: u32,
     /// Device 1's verified main-device key, saved when this login creates the account.
     main: Option<&'a str>,
+    /// This login proved the recovery phrase (always as device 1, whichever device is the main one).
+    phrase: bool,
     host: &'a str,
     nonce: &'a str,
     ip: IpAddr,
@@ -246,6 +253,7 @@ async fn main() {
     // The blob holding the account's encrypted chat backup (kept past the attachment expiry).
     let _ = db.execute("ALTER TABLE accounts ADD COLUMN backup TEXT", []);
     let (trust_root, server_cert, server_key) = sealed_keys(&db, &std::path::Path::new(&db_path).with_file_name("trust-root.key"));
+    let directory = directory::Directory::open(&db).expect("username directory");
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let (wakes, wake_rx) = mpsc::unbounded_channel();
     let app = Arc::new(App {
@@ -267,6 +275,7 @@ async fn main() {
         trust_root,
         server_cert,
         server_key,
+        directory,
         pusher: push::Pusher::from_env(),
         wakes,
     });
@@ -338,6 +347,8 @@ fn migrate_devices(db: &Connection) {
     let has = |table: &str, col: &str| db.prepare(&format!("SELECT {col} FROM {table} LIMIT 0")).is_ok();
     let _ = db.execute("ALTER TABLE accounts ADD COLUMN main TEXT", []);
     let _ = db.execute("ALTER TABLE accounts ADD COLUMN next_device INTEGER NOT NULL DEFAULT 2", []);
+    // Which device is the main one: it links and unlinks the others.
+    let _ = db.execute("ALTER TABLE accounts ADD COLUMN main_device INTEGER NOT NULL DEFAULT 1", []);
     // Linked devices' own login keys (the identity key is shared, so it can't tell devices apart).
     let _ = db.execute("ALTER TABLE devices ADD COLUMN key TEXT", []);
     if !has("messages", "device") {
@@ -410,7 +421,9 @@ fn delete_account(app: &App, db: &Connection, account: &str, here: u32) -> Resul
     for d in devices.into_iter().filter(|d| *d != here) {
         remove_device(app, db, account, d)?;
     }
-    let backup: Option<String> = db.query_row("SELECT backup FROM accounts WHERE id=?", [account], |r| r.get(0)).map_err(e)?;
+    let (backup, username): (Option<String>, Option<String>) = db.query_row("SELECT backup, username FROM accounts WHERE id=?", [account], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
+    let tx = db.unchecked_transaction().map_err(e)?;
+    app.directory.forget(db, account, username.as_deref()).map_err(e)?;
     for sql in [
         "DELETE FROM devices WHERE account=?",
         "DELETE FROM prekeys WHERE account=?",
@@ -422,20 +435,26 @@ fn delete_account(app: &App, db: &Connection, account: &str, here: u32) -> Resul
     ] {
         db.execute(sql, [account]).map_err(e)?;
     }
+    tx.commit().map_err(e)?;
     if let Some(b) = backup.filter(|b| blob_id_ok(b)) {
         let _ = std::fs::remove_file(app.blobs.join(b));
     }
     Ok(())
 }
 
-/// Device-management calls need the main-device key on record (older accounts get it at first login).
-fn has_main_key(db: &Connection, account: &str) -> bool {
-    db.query_row("SELECT main IS NOT NULL FROM accounts WHERE id=?", [account], |r| r.get(0)).unwrap_or(false)
+/// The account's main device. Device-management calls also need the main-device key on record (older
+/// accounts get it at first login).
+fn is_main(db: &Connection, account: &str, device: u32) -> bool {
+    db.query_row("SELECT main IS NOT NULL AND main_device=? FROM accounts WHERE id=?", params![device, account], |r| r.get(0)).unwrap_or(false)
+}
+
+fn main_device(db: &Connection, account: &str) -> u32 {
+    db.query_row("SELECT main_device FROM accounts WHERE id=?", [account], |r| r.get(0)).unwrap_or(FIRST_DEVICE)
 }
 
 /// The device is still on the account. Checked on every request, so an unlinked device can't carry on.
 fn device_exists(app: &App, account: &str, device: u32) -> bool {
-    device == MAIN_DEVICE || app.db.lock().unwrap().query_row("SELECT 1 FROM devices WHERE account=? AND id=?", params![account, device], |_| Ok(())).optional().ok().flatten().is_some()
+    app.db.lock().unwrap().query_row("SELECT 1 FROM devices WHERE account=? AND id=?", params![account, device], |_| Ok(())).optional().ok().flatten().is_some()
 }
 
 fn push_all(app: &App, account: &str, v: Value) {
@@ -684,7 +703,7 @@ async fn post_sealed(State(app): State<Shared>, headers: HeaderMap, ConnectInfo(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let msgs = match req.body {
-        Some(body) if req.msgs.is_empty() => vec![DeviceMsg { device: MAIN_DEVICE, body }],
+        Some(body) if req.msgs.is_empty() => vec![DeviceMsg { device: FIRST_DEVICE, body }],
         _ => req.msgs,
     };
     // At most one copy per device, checked before the database lock is taken.
@@ -1042,7 +1061,7 @@ fn auth_message(host: &str, nonce: &str) -> Vec<u8> {
 struct Auth {
     id: String,
     sig: String,
-    #[serde(default = "main_device")]
+    #[serde(default = "first_device")]
     device: u32,
     /// Device 1: the main-device public key and a signature with it over the same challenge.
     #[serde(default)]
@@ -1064,8 +1083,8 @@ struct Auth {
     sync: bool,
 }
 
-fn main_device() -> u32 {
-    MAIN_DEVICE
+fn first_device() -> u32 {
+    FIRST_DEVICE
 }
 
 /// Device 1's login. `recorded`: None when the account doesn't exist yet, Some(None) for an account that
@@ -1103,21 +1122,23 @@ fn never_linked(db: &Connection, account: &str) -> bool {
 
 /// Which devices may log in. Every device holds the identity key, so that alone can't tell them
 /// apart: device 1 must also sign with the main-device key (derived from the recovery phrase, which
-/// linked devices never get), and linked devices must be on the account's device list.
-fn authorize(app: &App, me: &str, auth: &Auth, challenge: &[u8]) -> Result<(), &'static str> {
+/// linked devices never get), and linked devices must be on the account's device list. Device 1 can
+/// itself have become a linked device, with a login key like theirs. True: the phrase was proven.
+fn authorize(app: &App, me: &str, auth: &Auth, challenge: &[u8]) -> Result<bool, &'static str> {
     let db = app.db.lock().unwrap();
     if !(1..=127).contains(&auth.device) {
         return Err("bad_auth");
     }
     let main: Option<Option<String>> = db.query_row("SELECT main FROM accounts WHERE id=?", [me], |r| r.get(0)).optional().map_err(|_| "bad_auth")?;
-    if auth.device == MAIN_DEVICE {
+    // `msig` decides, so an app too old to send either is told "bad_auth", not that it was unlinked.
+    if auth.device == FIRST_DEVICE && (auth.msig.is_some() || auth.dsig.is_none()) {
         let signed = |key: &str| auth.msig.as_ref().and_then(|s| B64.decode(s).ok()).is_some_and(|s| verify(key, challenge, &s));
         let legacy_ok = std::env::var_os("FOG_LEGACY_MAIN_LOGIN").is_some() && never_linked(&db, me);
         let record = main_login(main.as_ref().map(|m| m.as_deref()), auth.main.as_deref(), signed, legacy_ok)?;
         if let Some(key) = record {
             db.execute("UPDATE accounts SET main=? WHERE id=? AND main IS NULL", params![key, me]).map_err(|_| "bad_auth")?;
         }
-        return Ok(());
+        return Ok(true);
     }
     // Linked devices sign with their own login key, so knowing the identity key isn't enough to
     // sign in as one (for instance, from a device that's been unlinked).
@@ -1125,7 +1146,7 @@ fn authorize(app: &App, me: &str, auth: &Auth, challenge: &[u8]) -> Result<(), &
     let known: Option<Option<String>> = db.query_row("SELECT key FROM devices WHERE account=? AND id=?", params![me, auth.device], |r| r.get(0)).optional().map_err(|_| "bad_auth")?;
     if let Some(key) = known {
         return match key {
-            Some(key) if device_signed(&key) => Ok(()),
+            Some(key) if device_signed(&key) => Ok(false),
             _ => Err("unlinked"),
         };
     }
@@ -1136,7 +1157,7 @@ fn authorize(app: &App, me: &str, auth: &Auth, challenge: &[u8]) -> Result<(), &
     let name: Option<String> = auth.name.as_ref().map(|n| n.chars().take(64).collect());
     db.execute("INSERT INTO devices(account, id, keys, name, created, seen, key) VALUES(?, ?, NULL, ?, ?, ?, ?)", params![me, auth.device, name, now_ms(), now_ms(), dkey])
         .map_err(|_| "bad_auth")?;
-    Ok(())
+    Ok(false)
 }
 
 async fn conn(app: Shared, mut sock: WebSocket, host: String, ip: IpAddr) -> Result<(), String> {
@@ -1152,18 +1173,21 @@ async fn conn(app: Shared, mut sock: WebSocket, host: String, ip: IpAddr) -> Res
         send(&mut sock, json!({"t": "error", "error": "bad_auth"})).await?;
         return Err("bad auth".into());
     }
-    if let Err(why) = authorize(&app, &auth.id, &auth, &challenge) {
-        send(&mut sock, json!({"t": "error", "error": why})).await?;
-        return Err(why.into());
-    }
+    let phrase = match authorize(&app, &auth.id, &auth, &challenge) {
+        Ok(phrase) => phrase,
+        Err(why) => {
+            send(&mut sock, json!({"t": "error", "error": why})).await?;
+            return Err(why.into());
+        }
+    };
     let me = auth.id.clone();
     let device = auth.device;
     // Devices name themselves ("Chrome on macOS") so the device list is readable.
     if let Some(name) = auth.name.as_ref().map(|n| n.chars().take(64).collect::<String>()) {
         let _ = app.db.lock().unwrap().execute("UPDATE devices SET name=? WHERE account=? AND id=?", params![name, me, device]);
     }
-    // authorize() checked msig against `main` for device 1.
-    let main_key = if device == MAIN_DEVICE { auth.main.clone().filter(|_| auth.msig.is_some()) } else { None };
+    // authorize() checked msig against `main`.
+    let main_key = auth.main.clone().filter(|_| phrase);
     let key = format!("{me}.{device}");
 
     // A newer connection for the same device replaces this one.
@@ -1181,7 +1205,7 @@ async fn conn(app: Shared, mut sock: WebSocket, host: String, ip: IpAddr) -> Res
         // Unlinked after authorize() but before it joined the online list (so unlinking couldn't end
         // it): it gets nothing. Checked under the same lock as the queue read, so from here on an
         // unlink finds this connection and ends it.
-        if device != MAIN_DEVICE && db.query_row("SELECT 1 FROM devices WHERE account=? AND id=?", params![me, device], |_| Ok(())).optional().map_err(|e| e.to_string())?.is_none() {
+        if !phrase && db.query_row("SELECT 1 FROM devices WHERE account=? AND id=?", params![me, device], |_| Ok(())).optional().map_err(|e| e.to_string())?.is_none() {
             return Err("unlinked".into());
         }
         let username: Option<Option<String>> = db
@@ -1275,7 +1299,7 @@ async fn conn(app: Shared, mut sock: WebSocket, host: String, ip: IpAddr) -> Res
                             continue;
                         }
                     }
-                    let reply = handle(&app, &Ctx { me: &me, device, main: main_key.as_deref(), host: &host, nonce: &nonce, ip }, &text);
+                    let reply = handle(&app, &Ctx { me: &me, device, main: main_key.as_deref(), phrase, host: &host, nonce: &nonce, ip }, &text);
                     if let Some(id) = reply["acked"].as_i64() {
                         outstanding.retain(|last| *last != id);
                     }
@@ -1387,6 +1411,10 @@ enum Req {
     Username { name: String },
     Lookup { name: String },
     Profile { id: String },
+    /// Key transparency: the username log, from an entry on.
+    KtLog { from: i64 },
+    /// Key transparency: the entries about our own username.
+    KtMine { name: String },
     /// One device's prekey bundle (device 1 if omitted).
     Bundle {
         id: String,
@@ -1430,6 +1458,11 @@ enum Req {
     Devices,
     /// Main device: approve linking one new device. Returns its device id and a one-time token.
     LinkBegin,
+    /// Make the calling device the main one. `sig`: the main-device key's signature over this
+    /// connection's nonce and the device id, so only someone with the recovery phrase can.
+    MakeMain { sig: String },
+    /// Device 1, no longer the main device: the login key it signs in with from now on.
+    DeviceKey { key: String },
     /// Main device: the Kyber public key the new device left on its link channel.
     LinkKem { channel: String },
     /// Main device: hand the encrypted transfer to the new device's link channel.
@@ -1478,10 +1511,12 @@ fn handle(app: &App, cx: &Ctx, text: &str) -> Value {
         Req::Bundle { .. } | Req::Bundles { .. } => ("bundle", 1.0, 100.0),
         // Fetching a link channel's Kyber key is a read: it doesn't use up the allowance for linking itself.
         Req::Devices | Req::LinkKem { .. } => ("devices", 1.0, 30.0),
-        Req::LinkBegin | Req::Provision { .. } | Req::Unlink { .. } => ("link", 0.05, 10.0),
+        Req::LinkBegin | Req::Provision { .. } | Req::Unlink { .. } | Req::MakeMain { .. } | Req::DeviceKey { .. } => ("link", 0.05, 10.0),
         Req::Upload { .. } => ("upload", 0.5, 60.0),
         Req::Keys { .. } => ("keys", 0.2, 10.0),
-        Req::Username { .. } => ("username", 0.1, 10.0),
+        // Every change is an entry all clients download, so ten a day.
+        Req::Username { .. } => ("username", 10.0 / 86_400.0, 10.0),
+        Req::KtLog { .. } | Req::KtMine { .. } => ("kt", 1.0, 100.0),
         Req::Report { .. } => ("report", 0.05, 5.0),
         Req::Ice => ("ice", 0.2, 10.0),
         // Roomy: an older app whose clock runs fast renews before every sealed send. Minting one is cheap.
@@ -1501,13 +1536,18 @@ fn handle(app: &App, cx: &Ctx, text: &str) -> Value {
     if !matches!(rpc.req, Req::Keys { .. } | Req::Ack { .. } | Req::AckBatch { .. }) && !is_registered(app, me) {
         return json!({"rid": rpc.rid, "error": "not_registered"});
     }
-    if !device_exists(app, me, cx.device) {
+    // The phrase can restore or delete the account without being on its device list. Nothing else.
+    let owner = cx.phrase && matches!(rpc.req, Req::Keys { .. } | Req::DeleteAccount | Req::Devices);
+    if !owner && !device_exists(app, me, cx.device) {
         return json!({"rid": rpc.rid, "error": "unlinked"});
     }
-    if matches!(rpc.req, Req::Username { .. }) && cx.device != MAIN_DEVICE {
+    if matches!(rpc.req, Req::Username { .. }) && cx.device != main_device(&app.db.lock().unwrap(), me) {
         return json!({"rid": rpc.rid, "error": "main_only"});
     }
     if matches!(rpc.req, Req::Lookup { .. } | Req::Profile { .. } | Req::Bundle { .. } | Req::Bundles { .. }) && !app.limits.allow(&format!("{bucket}-ip:{}", ip_key(cx.ip)), 3.0, 300.0) {
+        return json!({"rid": rpc.rid, "error": "slow_down"});
+    }
+    if matches!(rpc.req, Req::Username { .. }) && !app.limits.allow(&format!("username-ip:{}", ip_key(cx.ip)), 1.0 / 60.0, app.signup_burst * 3.0) {
         return json!({"rid": rpc.rid, "error": "slow_down"});
     }
     if let Req::Send { to, .. } = &rpc.req {
@@ -1522,7 +1562,7 @@ fn handle(app: &App, cx: &Ctx, text: &str) -> Value {
     let mut out = match rpc.req {
         Req::Send { to, msgs, body, urgent, call } => {
             let msgs = match body {
-                Some(body) if msgs.is_empty() => vec![DeviceMsg { device: MAIN_DEVICE, body }],
+                Some(body) if msgs.is_empty() => vec![DeviceMsg { device: FIRST_DEVICE, body }],
                 _ => msgs,
             };
             // A call still wakes their phone, but only as a message: a ringing push is for sealed sends,
@@ -1538,14 +1578,14 @@ fn handle(app: &App, cx: &Ctx, text: &str) -> Value {
         }
         Req::Ice => Ok(ice(app, me, cx.host)),
         Req::LinkKem { channel } => {
-            if cx.device != MAIN_DEVICE || !has_main_key(&app.db.lock().unwrap(), me) {
+            if !is_main(&app.db.lock().unwrap(), me, cx.device) {
                 Err("main_only".into())
             } else {
                 app.channels.lock().unwrap().get(&channel).and_then(|c| c.2.clone()).map(|key| json!({ "key": key })).ok_or_else(|| "gone".to_string())
             }
         }
         Req::Provision { channel, body } => {
-            if cx.device != MAIN_DEVICE || !has_main_key(&app.db.lock().unwrap(), me) {
+            if !is_main(&app.db.lock().unwrap(), me, cx.device) {
                 Err("main_only".into())
             } else if body.len() > MAX_BODY {
                 Err("too_large".into())
@@ -1625,7 +1665,7 @@ fn rpc_db(db: &Connection, app: &App, cx: &Ctx, req: Req) -> Result<Value, Strin
             }
             // New accounts cost a little CPU (proof-of-work) and are capped per IP.
             let exists = db.query_row("SELECT 1 FROM accounts WHERE id=?", [me], |_| Ok(())).optional().map_err(e)?.is_some();
-            if !exists && cx.device != MAIN_DEVICE {
+            if !exists && !cx.phrase {
                 return Err("not_registered".into());
             }
             if !exists {
@@ -1642,14 +1682,17 @@ fn rpc_db(db: &Connection, app: &App, cx: &Ctx, req: Req) -> Result<Value, Strin
             if !exists {
                 db.execute("INSERT INTO accounts(id, keys, created, main) VALUES(?1, '{}', ?2, ?3)", params![me, now_ms(), cx.main]).map_err(e)?;
             }
-            if cx.device == MAIN_DEVICE {
+            // The recovery phrase on a new install: a new account, or one being restored.
+            let fresh = !exists || (cx.phrase && replace);
+            if fresh {
                 db.execute(
                     "INSERT INTO devices(account, id, keys, created, seen) VALUES(?1, ?2, ?3, ?4, ?4)
-                     ON CONFLICT(account, id) DO UPDATE SET keys=excluded.keys",
+                     ON CONFLICT(account, id) DO UPDATE SET keys=excluded.keys, key=NULL",
                     params![me, cx.device, stored.to_string(), now_ms()],
                 )
                 .map_err(e)?;
-            // A linked device only updates its own row: once unlinked it can't put itself back.
+                db.execute("UPDATE accounts SET main_device=? WHERE id=?", params![cx.device, me]).map_err(e)?;
+            // Any other device only updates its own row: once unlinked it can't put itself back.
             } else if db.execute("UPDATE devices SET keys=? WHERE account=? AND id=?", params![stored.to_string(), me, cx.device]).map_err(e)? == 0 {
                 return Err("unlinked".into());
             }
@@ -1658,9 +1701,9 @@ fn rpc_db(db: &Connection, app: &App, cx: &Ctx, req: Req) -> Result<Value, Strin
                 db.execute("DELETE FROM kyber_prekeys WHERE account=? AND device=?", params![me, cx.device]).map_err(e)?;
                 // A fresh main device (new account, or restored from the recovery phrase) signs out
                 // every linked device, as in Signal: that's how you recover a lost or stolen one.
-                if cx.device == MAIN_DEVICE {
+                if fresh {
                     app.links.lock().unwrap().remove(me);
-                    let others: Vec<u32> = active_devices(db, me).into_iter().chain(pending_devices(db, me)).filter(|d| *d != MAIN_DEVICE).collect();
+                    let others: Vec<u32> = active_devices(db, me).into_iter().chain(pending_devices(db, me)).filter(|d| *d != cx.device).collect();
                     for d in others {
                         remove_device(app, db, me, d)?;
                     }
@@ -1683,29 +1726,51 @@ fn rpc_db(db: &Connection, app: &App, cx: &Ctx, req: Req) -> Result<Value, Strin
             if !valid_username(&name) {
                 return Err("invalid_username".into());
             }
+            let old: Option<String> = db.query_row("SELECT username FROM accounts WHERE id=?", [me], |r| r.get(0)).optional().map_err(e)?.flatten();
+            if old.as_deref() == Some(&name) {
+                return Ok(json!({"username": name}));
+            }
+            // The change and its entries in the public log go together, or not at all.
+            let tx = db.unchecked_transaction().map_err(e)?;
             match db.execute("UPDATE accounts SET username=? WHERE id=?", params![name, me]) {
                 Ok(0) => Err("not_registered".into()),
-                Ok(_) => Ok(json!({"username": name})),
+                Ok(_) => {
+                    if let Some(old) = old {
+                        app.directory.append(db, &old.to_lowercase(), "").map_err(e)?;
+                    }
+                    app.directory.append(db, &name, me).map_err(e)?;
+                    tx.commit().map_err(e)?;
+                    Ok(json!({"username": name}))
+                }
                 Err(rusqlite::Error::SqliteFailure(f, _)) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
                     Err("taken".into())
                 }
                 Err(x) => Err(x.to_string()),
             }
         }
-        Req::Lookup { name } => db
-            .query_row("SELECT id, username FROM accounts WHERE username=?", [name.trim_start_matches('@')], |r| {
-                Ok(json!({"id": r.get::<_, String>(0)?, "username": r.get::<_, String>(1)?}))
-            })
-            .optional()
-            .map_err(e)?
-            .ok_or_else(|| "not_found".into()),
-        Req::Profile { id } => db
-            .query_row("SELECT username FROM accounts WHERE id=?", [&id], |r| r.get::<_, Option<String>>(0))
-            .optional()
-            .map_err(e)?
-            .map(|u| json!({"id": id, "username": u}))
-            .ok_or_else(|| "not_found".into()),
-        Req::Bundle { id, device } => Ok(json!({"bundle": bundle(app, db, &id, device.unwrap_or(MAIN_DEVICE), Some(me))?})),
+        // Both say which account a username means, so both come with what's needed to check it in the log.
+        Req::Lookup { name } => {
+            let (id, username): (String, String) = db
+                .query_row("SELECT id, username FROM accounts WHERE username=?", [name.trim_start_matches('@')], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(e)?
+                .ok_or("not_found")?;
+            let kt = app.directory.proof(db, &username.to_lowercase()).map_err(e)?;
+            Ok(json!({"id": id, "username": username, "kt": kt}))
+        }
+        Req::Profile { id } => {
+            let username: Option<String> = db.query_row("SELECT username FROM accounts WHERE id=?", [&id], |r| r.get(0)).optional().map_err(e)?.ok_or("not_found")?;
+            let kt = username.as_ref().map(|u| app.directory.proof(db, &u.to_lowercase())).transpose().map_err(e)?;
+            Ok(json!({"id": id, "username": username, "kt": kt}))
+        }
+        Req::KtLog { from } => app.directory.log(db, from).map_err(e),
+        Req::KtMine { name } => {
+            if !valid_username(&name) {
+                return Err("invalid_username".into());
+            }
+            app.directory.mine(db, me, &name).map_err(e)
+        }
+        Req::Bundle { id, device } => Ok(json!({"bundle": bundle(app, db, &id, device.unwrap_or(FIRST_DEVICE), Some(me))?})),
         Req::Bundles { id } => {
             let devices: Vec<u32> = active_devices(db, &id).into_iter().filter(|d| !(id == me && *d == cx.device)).collect();
             if devices.is_empty() && id != me {
@@ -1742,10 +1807,31 @@ fn rpc_db(db: &Connection, app: &App, cx: &Ctx, req: Req) -> Result<Value, Strin
                 .query_map([me], |r| Ok(json!({"id": r.get::<_, u32>(0)?, "name": r.get::<_, Option<String>>(1)?, "created": r.get::<_, i64>(2)?, "seen": r.get::<_, i64>(3)?, "ready": r.get::<_, bool>(4)?})))
                 .and_then(|rows| rows.collect())
                 .map_err(e)?;
-            Ok(json!({"devices": list, "me": cx.device}))
+            Ok(json!({"devices": list, "me": cx.device, "main": main_device(db, me)}))
+        }
+        Req::MakeMain { sig } => {
+            let key: Option<String> = db.query_row("SELECT main FROM accounts WHERE id=?", [me], |r| r.get(0)).map_err(e)?;
+            let msg = format!("fog-main-v1|{}|{}|{}", cx.host, cx.nonce, cx.device);
+            let signed = B64.decode(&sig).is_ok_and(|s| key.is_some_and(|k| verify(&k, msg.as_bytes(), &s)));
+            // A device that hasn't uploaded its keys can't receive anything yet.
+            if !signed || !active_devices(db, me).contains(&cx.device) {
+                return Err("not_allowed".into());
+            }
+            db.execute("UPDATE accounts SET main_device=? WHERE id=?", params![cx.device, me]).map_err(e)?;
+            // A device the previous main one was about to link needs approving again.
+            app.links.lock().unwrap().remove(me);
+            push_all(app, me, json!({"t": "devices"}));
+            Ok(json!({}))
+        }
+        Req::DeviceKey { key } => {
+            if !cx.phrase || main_device(db, me) == cx.device || !valid_id(&key) {
+                return Err("not_allowed".into());
+            }
+            db.execute("UPDATE devices SET key=? WHERE account=? AND id=?", params![key, me, cx.device]).map_err(e)?;
+            Ok(json!({}))
         }
         Req::LinkBegin => {
-            if cx.device != MAIN_DEVICE || !has_main_key(db, me) {
+            if !is_main(db, me, cx.device) {
                 return Err("main_only".into());
             }
             let count: i64 = db.query_row("SELECT count(*) FROM devices WHERE account=?", [me], |r| r.get(0)).map_err(e)?;
@@ -1763,14 +1849,14 @@ fn rpc_db(db: &Connection, app: &App, cx: &Ctx, req: Req) -> Result<Value, Strin
             Ok(json!({"device": device, "token": token}))
         }
         Req::DeleteAccount => {
-            if cx.device != MAIN_DEVICE || !has_main_key(db, me) {
+            if !cx.phrase && !is_main(db, me, cx.device) {
                 return Err("main_only".into());
             }
             delete_account(app, db, me, cx.device)?;
             Ok(json!({}))
         }
         Req::Unlink { device } => {
-            if device == MAIN_DEVICE || (cx.device != MAIN_DEVICE && device != cx.device) || (cx.device == MAIN_DEVICE && !has_main_key(db, me)) {
+            if device == main_device(db, me) || (device != cx.device && !is_main(db, me, cx.device)) {
                 return Err("not_allowed".into());
             }
             remove_device(app, db, me, device)?;
@@ -1824,7 +1910,7 @@ fn rpc_db(db: &Connection, app: &App, cx: &Ctx, req: Req) -> Result<Value, Strin
             Ok(json!({ "id": id }))
         }
         Req::Backup { id: Some(id) } => {
-            if cx.device != MAIN_DEVICE || !has_main_key(db, me) {
+            if !is_main(db, me, cx.device) {
                 return Err("main_only".into());
             }
             // Backups turned off: the copy goes too.
@@ -2341,6 +2427,8 @@ mod tests {
         )
         .unwrap();
         migrate_devices(&db);
+        db.execute_batch("CREATE TABLE server_keys(name TEXT PRIMARY KEY, value BLOB NOT NULL)").unwrap();
+        let directory = directory::Directory::open(&db).unwrap();
         let (wakes, _) = mpsc::unbounded_channel();
         App {
             db: Mutex::new(db),
@@ -2361,6 +2449,7 @@ mod tests {
             trust_root: vec![],
             server_cert: vec![],
             server_key: vec![],
+            directory,
             pusher: push::Pusher::from_env(),
             wakes,
         }
@@ -2381,6 +2470,7 @@ mod tests {
             me: "alice",
             device: 2,
             main: None,
+            phrase: false,
             host: "localhost",
             nonce: "",
             ip: "127.0.0.1".parse().unwrap(),
@@ -2412,6 +2502,109 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(remaining, [1, 2, 4, 6]);
+    }
+
+    #[test]
+    fn another_device_can_become_the_main_one() {
+        use fog_core::Account;
+        let app = test_app();
+        let mut browser = Account::create(&fog_core::new_mnemonic(), 0.0).unwrap();
+        let identity = browser.link_identity().unwrap();
+        let [mut phone, mut laptop] = [2, 3].map(|d| Account::create_linked(&identity, d, 0.0).unwrap());
+        let me = browser.id();
+        {
+            let db = app.db.lock().unwrap();
+            db.execute("INSERT INTO accounts(id, keys, created, main, next_device) VALUES(?, '{}', 0, ?, 4)", params![me, browser.main_public().unwrap()]).unwrap();
+            db.execute("INSERT INTO devices(account, id, keys, created, seen) VALUES(?, 1, '{}', 0, 0)", [&me]).unwrap();
+            for a in [&phone, &laptop] {
+                db.execute("INSERT INTO devices(account, id, keys, created, seen, key) VALUES(?, ?, '{}', 0, 0, ?)", params![me, a.device(), a.device_public().unwrap()]).unwrap();
+            }
+        }
+        // Sign in as the app does. Ok(phrase): whether the login proved the recovery phrase.
+        let login = |a: &Account| {
+            let mut auth = json!({"id": me, "device": a.device(), "sig": ""});
+            if a.is_main() && a.device() == 1 {
+                auth["main"] = a.main_public().unwrap().into();
+                auth["msig"] = B64.encode(a.main_sign(b"c").unwrap()).into();
+            } else {
+                auth["dkey"] = a.device_public().unwrap().into();
+                auth["dsig"] = B64.encode(a.device_sign(b"c").unwrap()).into();
+            }
+            authorize(&app, &me, &serde_json::from_value(auth).unwrap(), b"c")
+        };
+        let call = |a: &Account, mut req: Value| {
+            req["rid"] = 1.into();
+            app.limits.0.lock().unwrap().clear();
+            let main = a.is_main().then(|| a.main_public().unwrap());
+            let cx = Ctx { me: &me, device: a.device(), main: main.as_deref(), phrase: login(a)?, host: "h", nonce: "n", ip: "127.0.0.1".parse().unwrap() };
+            match handle(&app, &cx, &req.to_string()) {
+                v if v["error"].is_string() => Err(["not_allowed", "main_only", "unlinked"].into_iter().find(|e| v["error"] == *e).unwrap_or_else(|| panic!("{v}"))),
+                v => Ok(v),
+            }
+        };
+        let take = |a: &Account, signer: &Account, nonce: &str, device: u32| {
+            let sig = signer.main_sign(format!("fog-main-v1|h|{nonce}|{device}").as_bytes()).unwrap();
+            call(a, json!({"t": "make_main", "sig": B64.encode(sig)}))
+        };
+        let main = || main_device(&app.db.lock().unwrap(), &me);
+        let refused = |r: Result<Value, &str>, why: &str| assert_eq!(r.unwrap_err(), why);
+
+        // Being linked isn't enough, nor is a signature by another phrase, for another login or for another device.
+        let other = Account::create(&fog_core::new_mnemonic(), 0.0).unwrap();
+        refused(call(&phone, json!({"t": "make_main", "sig": B64.encode(phone.sign(b"fog-main-v1|h|n|2").unwrap())})), "not_allowed");
+        refused(take(&phone, &other, "n", 2), "not_allowed");
+        refused(take(&phone, &browser, "old", 2), "not_allowed");
+        refused(take(&laptop, &browser, "n", 2), "not_allowed");
+        refused(call(&phone, json!({"t": "link_begin"})), "main_only");
+        refused(call(&browser, json!({"t": "device_key", "key": phone.device_public().unwrap()})), "not_allowed");
+        assert_eq!(main(), 1);
+
+        // With the phrase, the phone takes over: it manages devices now, and the browser can't.
+        phone.add_phrase(&browser.phrase()).unwrap();
+        take(&phone, &phone, "n", 2).unwrap();
+        assert_eq!(main(), 2);
+        assert_eq!(call(&laptop, json!({"t": "devices"})).unwrap()["main"], 2);
+        call(&phone, json!({"t": "link_begin"})).unwrap();
+        refused(call(&browser, json!({"t": "link_begin"})), "main_only");
+        refused(call(&browser, json!({"t": "username", "name": "someone"})), "main_only");
+        refused(call(&browser, json!({"t": "unlink", "device": 2})), "not_allowed");
+        refused(call(&browser, json!({"t": "unlink", "device": 3})), "not_allowed");
+
+        // The browser swaps the phrase for a login key of its own, and stays linked.
+        let key = browser.login_key().unwrap();
+        call(&browser, json!({"t": "device_key", "key": key})).unwrap();
+        browser.drop_phrase().unwrap();
+        assert_eq!(login(&browser), Ok(false));
+        call(&browser, json!({"t": "devices"})).unwrap();
+        refused(call(&browser, json!({"t": "delete_account"})), "main_only");
+        // Without the phrase, uploading keys as a new install doesn't make it the main device or sign anyone out.
+        let keys: Value = serde_json::from_str(&browser.keys(1, 1).unwrap()).unwrap();
+        call(&browser, json!({"t": "keys", "keys": keys, "replace": true})).unwrap();
+        assert_eq!((main(), active_devices(&app.db.lock().unwrap(), &me)), (2, vec![1, 2, 3]));
+
+        // The new main device can unlink it like any other. It can't sign in after that, and an install
+        // that still had the phrase (it was offline for all this) can't put itself back or send.
+        call(&phone, json!({"t": "unlink", "device": 1})).unwrap();
+        assert_eq!(login(&browser), Err("unlinked"));
+        browser.add_phrase(&phone.phrase()).unwrap();
+        let keys: Value = serde_json::from_str(&browser.keys(1, 1).unwrap()).unwrap();
+        refused(call(&browser, json!({"t": "keys", "keys": keys})), "unlinked");
+        refused(call(&browser, json!({"t": "send", "to": other.id(), "msgs": []})), "unlinked");
+        assert_eq!(call(&browser, json!({"t": "devices"})).unwrap()["devices"].as_array().unwrap().len(), 2);
+
+        // Restoring from the phrase still works, and still signs out everything else.
+        let mut restored = Account::create(&phone.phrase(), 0.0).unwrap();
+        let keys: Value = serde_json::from_str(&restored.keys(1, 1).unwrap()).unwrap();
+        call(&restored, json!({"t": "keys", "keys": keys, "replace": true})).unwrap();
+        assert_eq!((main(), active_devices(&app.db.lock().unwrap(), &me)), (1, vec![1]));
+        assert_eq!(login(&phone), Err("unlinked"));
+        laptop.add_phrase(&restored.phrase()).unwrap();
+        refused(take(&laptop, &laptop, "n", 3), "unlinked");
+
+        // The phrase deletes the account whichever device is the main one.
+        app.db.lock().unwrap().execute("UPDATE accounts SET main_device=9", []).unwrap();
+        call(&restored, json!({"t": "delete_account"})).unwrap();
+        assert!(!is_registered(&app, &me));
     }
 
     #[test]

@@ -106,3 +106,28 @@ pub async fn lock_privacy<R: Runtime>(app: &AppHandle<R>, on: bool) {
     }
     let _ = app.state::<Native<R>>().0.run_mobile_plugin_async::<()>("privacy", Args { on }).await;
 }
+
+/// What another app shared with Fog.
+#[derive(Deserialize)]
+pub struct Shared {
+    pub text: Option<String>,
+    pub files: Vec<SharedFile>,
+    /// Files that couldn't be read.
+    pub failed: u32,
+}
+#[derive(Deserialize)]
+pub struct SharedFile {
+    pub path: String,
+    pub name: String,
+    pub mime: String,
+}
+
+/// Android: a share that arrived since we last asked, its files copied into our cache.
+#[cfg(target_os = "android")]
+pub async fn shared<R: Runtime>(app: &AppHandle<R>) -> Option<Shared> {
+    #[derive(Deserialize)]
+    struct Reply {
+        share: Option<Shared>,
+    }
+    app.state::<Native<R>>().0.run_mobile_plugin_async::<Reply>("shared", ()).await.ok()?.share
+}

@@ -17,14 +17,17 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
+import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.google.firebase.FirebaseApp
@@ -46,6 +49,7 @@ import android.util.Base64
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.fragment.app.FragmentActivity
+import java.io.File
 import java.net.URL
 import java.security.KeyStore
 import javax.crypto.KeyGenerator
@@ -59,7 +63,16 @@ private const val BIO_KEY = "fog-applock-bio"
 
 @TauriPlugin
 class FogPlugin(private val activity: Activity) : Plugin(activity) {
+    private var web: WebView? = null
+    /** Another app shared something with Fog, and the page hasn't asked for it yet. */
+    private var share: Intent? = null
+    private val shareDir get() = File(activity.cacheDir, "shared")
+
     override fun load(webView: WebView) {
+        web = webView
+        shareDir.deleteRecursively() // anything Fog was closed on before it was sent
+        // Reopened from the recent apps: Android repeats the intent that first started Fog.
+        if (activity.intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) keepShare(activity.intent)
         // Pushes arrive while Fog is closed, so the channel (heads-up, with sound) must exist up front.
         activity.getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel("messages", "Messages", NotificationManager.IMPORTANCE_HIGH))
@@ -75,6 +88,66 @@ class FogPlugin(private val activity: Activity) : Plugin(activity) {
             .requestedPermissions.orEmpty().contains(Manifest.permission.REQUEST_INSTALL_PACKAGES)
     } catch (_: Exception) {
         false
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        if (keepShare(intent)) web?.evaluateJavascript("window.dispatchEvent(new Event('fog-share'))", null)
+    }
+
+    private fun keepShare(intent: Intent): Boolean {
+        if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return false
+        share = intent
+        return true
+    }
+
+    /**
+     * The share that's waiting, if any, with its files copied into our cache: the other app only lends
+     * them to us for a while. The page asks once it's unlocked.
+     */
+    @Command
+    fun shared(invoke: Invoke) {
+        val intent = share ?: return invoke.resolve(JSObject())
+        share = null
+        thread {
+            val uris = when (intent.action) {
+                Intent.ACTION_SEND -> listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+                else -> IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty().filterNotNull()
+            }.take(100)
+            shareDir.deleteRecursively()
+            shareDir.mkdirs()
+            val files = JSArray()
+            var failed = 0
+            uris.forEachIndexed { i, uri ->
+                try {
+                    files.put(copyShared(uri, File(shareDir, "$i"), intent.type))
+                } catch (e: Exception) {
+                    Log.w("Fog", "shared file: ${e.message}")
+                    failed++
+                }
+            }
+            invoke.resolve(JSObject().apply {
+                put("share", JSObject().apply {
+                    put("text", intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
+                    put("files", files)
+                    put("failed", failed)
+                })
+            })
+        }
+    }
+
+    private fun copyShared(uri: Uri, to: File, type: String?): JSObject {
+        // Only what another app provides. A path, or one of our own files, would be an app tricking Fog
+        // into sending its own database. (The authority may carry a user id: "0@org.getfog.app...".)
+        val from = uri.authority?.substringAfterLast('@').orEmpty()
+        if (uri.scheme != "content" || from.startsWith(activity.packageName)) throw SecurityException("not a shared file")
+        val resolver = activity.contentResolver
+        resolver.openInputStream(uri)!!.use { input -> to.outputStream().use { input.copyTo(it) } }
+        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
+        return JSObject().apply {
+            put("path", to.path)
+            put("name", name ?: "file")
+            put("mime", resolver.getType(uri) ?: type?.takeUnless { '*' in it } ?: "application/octet-stream")
+        }
     }
 
     // Opening Fog clears its "New message" notifications.

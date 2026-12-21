@@ -24,5 +24,24 @@
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
+  <!-- Share to Fog: files of any kind can be sent here from other apps' share sheets. iOS copies them
+       into our Inbox and opens Fog with their URLs (src/lib.rs, mod share). -->
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>File</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.data</string>
+      </array>
+    </dict>
+  </array>
+  <key>LSSupportsOpeningDocumentsInPlace</key>
+  <false/>
 </dict>
 </plist>

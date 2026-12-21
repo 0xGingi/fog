@@ -57,6 +57,9 @@ jobs:
       - name: Device catch-up, notifications and encrypted local storage
         working-directory: web
         run: bun test inbox.test.ts && bun inbox.e2e.ts && bun applock-check.ts
+      - name: Username checks, against an honest server and a lying one
+        working-directory: web
+        run: bun test directory.test.ts
       - name: Group permissions, offline delivery and Sender Keys
         working-directory: web
         run: bun test groups.test.ts && bun groups.e2e.ts

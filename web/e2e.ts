@@ -31,8 +31,8 @@ async function client(acct: Account, opts: { token?: string; noMainSig?: boolean
         nonce = m.nonce
         const challenge = te.encode(`fog-auth-v1|${HOST}|${m.nonce}`)
         const auth: any = { id: acct.id, device: opts.asDevice ?? acct.device, sig: b64(acct.sign(challenge)) }
-        if (acct.is_main && !opts.noMainSig) Object.assign(auth, { main: acct.main_public(), msig: b64(acct.main_sign(challenge)) })
-        if (!acct.is_main) Object.assign(auth, { dkey: acct.device_public(), dsig: b64(acct.device_sign(challenge)) })
+        if (acct.is_main && acct.device === 1 && !opts.noMainSig) Object.assign(auth, { main: acct.main_public(), msig: b64(acct.main_sign(challenge)) })
+        if (!acct.is_main || acct.device !== 1) Object.assign(auth, { dkey: acct.device_public(), dsig: b64(acct.device_sign(challenge)) })
         if (opts.token) Object.assign(auth, { token: opts.token, name: 'Test laptop' })
         ws.send(JSON.stringify(auth))
       } else if (m.t === 'ready' || m.t === 'error') res(m)
@@ -259,7 +259,7 @@ assert(await until(() => L.pushes.some((p) => p.t === 'unlinked')), 'laptop is t
 assert(await until(() => L.ws.readyState === WebSocket.CLOSED), "the laptop's open connection is closed")
 assert((await client(laptop)).ready.error === 'unlinked', "an unlinked device can't log back in")
 assert((await client(laptop, { asDevice: phone2.device })).ready.error === 'unlinked', "an unlinked device can't sign in as another linked device")
-assert((await client(laptop, { asDevice: 1 })).ready.error === 'bad_auth', "an unlinked device can't sign in as the main device")
+assert((await client(laptop, { asDevice: 1 })).ready.error === 'unlinked', "an unlinked device can't sign in as the main device")
 assert(!(await A.rpc({ t: 'unlink', device: phone2.device })).error, 'unlink the second device too')
 assert(await until(() => P2.ws.readyState === WebSocket.CLOSED), 'its connection closes as well')
 const after = await B2.rpc({ t: 'send', to: alice.id, msgs: [enc(bob, alice.id, 1, 'a'), enc(bob, alice.id, laptop.device, 'b')] })

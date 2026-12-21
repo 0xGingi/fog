@@ -46,6 +46,7 @@
       <ul>
         <li><strong>Account ID and public keys.</strong> Your account ID is a public key. We keep it, the public keys others need to start encrypted chats with you, and when the account was created, until you delete your account.</li>
         <li><strong>Username (optional).</strong> If you choose a username, it's stored in plain text and anyone can look it up to find your account. You can change it any time, and it's deleted with your account.</li>
+        <li><strong>Username log.</strong> So that nobody, including us, can secretly give your username to someone else, each time a username is claimed or released we add an entry to a public log that every Fog app downloads. Entries are scrambled: they don't show the username or the account. They stay in the log permanently. When you delete your account, we delete what we need to read yours.</li>
         <li><strong>Devices.</strong> For each device on your account: a label such as "Fog for Android" or "Chrome on macOS", when it was linked and when it last connected. Kept until you unlink the device or delete your account.</li>
       </ul>
       <h3>Messages and files in transit</h3>

@@ -1,6 +1,6 @@
 [package]
 name = "fog-core"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
@@ -22,6 +22,7 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 uuid = "1"
 wasm-bindgen = "=0.2.130"
+vrf-r255 = "0.1.0"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom02 = { version = "0.2", package = "getrandom", features = ["js"] }

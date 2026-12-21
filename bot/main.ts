@@ -10,7 +10,7 @@ import wasmPath from '../web/src/core/fog_core_bg.wasm' with { type: 'file' }
 
 import { hostedService, TERMS_VERSION } from '../web/src/hostedTerms'
 
-const VERSION = '0.7.0'
+const VERSION = '0.8.0'
 const USAGE = `fog-bot ${VERSION}: run a Fog account as a bot, with a local HTTP API.
 
   fog-bot init [--server URL] [--username NAME] [--name "Display name"] [--owner @you] [--restore]
@@ -182,7 +182,7 @@ async function lookup(list: string, die: (msg: string) => never = fail) {
   await fog.waitOnline()
   const ids: string[] = []
   for (const raw of list.split(/[\s,]+/).filter(Boolean)) {
-    const p = await fog.findPeer(raw).catch(() => die(`No Fog account ${raw}.`))
+    const p = await fog.findPeer(raw).catch((e) => die(e instanceof fog.UnprovenError ? `${e.message}. Use their account id or invite link.` : `No Fog account ${raw}.`))
     if (p.id === fog.getState().me?.id) die(`${raw} is the bot itself.`)
     console.log(`  ${raw} → ${p.id}${p.username ? ` (@${p.username})` : ''}`)
     ids.push(p.id)
