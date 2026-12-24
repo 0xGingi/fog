@@ -4,9 +4,9 @@
 # compare it with what getfog.org serves (web/verify.ts).
 
 # ---- Rust: server binary + wasm crypto core ----
-FROM rust:1.100.0-bookworm AS rust
+FROM rust:1.100.1-trixie AS rust
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler && rm -rf /var/lib/apt/lists/*
-RUN rustup target add wasm32-unknown-unknown && cargo install wasm-bindgen-cli --version 0.2.130 --locked
+RUN rustup target add wasm32-unknown-unknown && cargo install wasm-bindgen-cli --version 0.2.131 --locked
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY core core
@@ -16,7 +16,7 @@ RUN cargo build --release -p fog-server \
  && wasm-bindgen --target web --out-dir /core target/wasm32-unknown-unknown/release/fog_core.wasm
 
 # ---- Web: bun + vite ----
-FROM oven/bun:1.4.5 AS web
+FROM oven/bun:1.5.0 AS web
 WORKDIR /web
 COPY web/package.json web/bun.lock ./
 RUN bun install --frozen-lockfile
@@ -25,7 +25,7 @@ COPY --from=rust /core src/core
 RUN bun run build
 
 # ---- Runtime ----
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 fog && mkdir -p /data && chown fog /data
 COPY --from=rust /src/target/release/fog-server /usr/local/bin/fog-server

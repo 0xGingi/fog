@@ -21,7 +21,7 @@ then set `FOG_BOT_TOKEN` and `FOG_ALLOWED_USERS`). It already does everything he
 
 Get the binary from the Fog releases (`fog-bot-linux-x64`, `-linux-arm64`, `-darwin-arm64`, `-darwin-x64`,
 `-windows-x64.exe`), or build it from the fog repo (needs Rust with the `wasm32-unknown-unknown` target and
-`wasm-bindgen-cli` 0.2.130, as in the repo README): `cd web && bun install && bun run core && cd .. && bun build --compile bot/main.ts --outfile fog-bot`.
+`wasm-bindgen-cli` 0.2.131, as in the repo README): `cd web && bun install && bun run core && cd .. && bun build --compile bot/main.ts --outfile fog-bot`.
 
 On getfog.org, the adult running the bot must personally accept the current [Terms of Use](https://getfog.org/terms/). The CLI prints the dated flag to add to the command. Self-hosted servers set their own rules.
 

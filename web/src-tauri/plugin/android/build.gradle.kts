@@ -25,11 +25,11 @@ kotlin {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.appcompat:appcompat:1.8.0")
     // App lock: fingerprint / face unlock (BiometricPrompt bound to a Keystore key).
-    implementation("androidx.biometric:biometric:1.4.0-rc01")
+    implementation("androidx.biometric:biometric:1.4.0")
     // Push: Firebase Cloud Messaging only (no analytics). Needs Google Play services on the phone.
-    implementation("com.google.firebase:firebase-messaging:26.0.2")
+    implementation("com.google.firebase:firebase-messaging:26.0.3")
     implementation(project(":tauri-android"))
 }

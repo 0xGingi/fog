@@ -42,7 +42,7 @@ services:
   # TURN relays call media when a direct connection isn't possible, and hides IPs when
   # "relay all calls" is on. Host networking because TURN needs a wide UDP port range.
   turn:
-    image: coturn/coturn:4.7
+    image: coturn/coturn:4.19.2
     restart: unless-stopped
     network_mode: host
     # The secret goes into a private copy of the config, not onto the command line, where any process

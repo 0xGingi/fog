@@ -210,7 +210,7 @@ The relay separates new arrivals from the login snapshot so live messages can st
 - **Rust** toolchain (`rustup`) with the WASM target:
   ```sh
   rustup target add wasm32-unknown-unknown
-  cargo install wasm-bindgen-cli --version 0.2.130 --locked
+  cargo install wasm-bindgen-cli --version 0.2.131 --locked
   ```
 - **Protocol Buffers compiler** (`protoc`), required to build `libsignal`:
   ```sh

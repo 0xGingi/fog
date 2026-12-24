@@ -25,12 +25,12 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.100.0 # same as the Dockerfile
+          toolchain: 1.100.1 # same as the Dockerfile
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: wasm-bindgen@0.2.130 # must match the wasm-bindgen crate version in core/Cargo.toml
+          tool: wasm-bindgen@0.2.131 # must match the wasm-bindgen crate version in core/Cargo.toml
       - run: cargo build --release -p fog-core --target wasm32-unknown-unknown
       - run: wasm-bindgen --target web --out-dir web/src/core target/wasm32-unknown-unknown/release/fog_core.wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -49,23 +49,31 @@ jobs:
       matrix:
         include:
           - { name: macOS (Apple silicon), os: macos-15, target: aarch64-apple-darwin, asset: Fog-macOS-arm64 }
-          - { name: Linux x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, asset: Fog-Linux-x64 }
-          - { name: Linux arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, asset: Fog-Linux-arm64 }
+          - { name: Linux x64, os: ubuntu-24.04, container: 'ubuntu:22.04', target: x86_64-unknown-linux-gnu, asset: Fog-Linux-x64 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm, container: 'ubuntu:22.04', target: aarch64-unknown-linux-gnu, asset: Fog-Linux-arm64 }
           - { name: Windows x64, os: windows-2025, target: x86_64-pc-windows-msvc, asset: Fog-Windows-x64 }
     runs-on: ${{ matrix.os }}
+    # Linux builds run inside Ubuntu 22.04, so they keep working on systems with older glibc (2.35 and
+    # up). Empty for macOS and Windows: no container.
+    container: ${{ matrix.container }}
     env:
       HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
     defaults:
       run:
         shell: bash
     steps:
+      # The bare container lacks tools GitHub's runners come with; the steps below need these.
+      - name: Container basics
+        if: matrix.container
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends sudo git curl ca-certificates unzip xz-utils xdg-utils glib-networking
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: fog-core
           path: web/src/core
 
-      # Ubuntu 22.04 keeps the Linux builds compatible with older glibc versions.
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -82,7 +90,7 @@ jobs:
           key: ${{ matrix.target }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - run: bun install --frozen-lockfile
         working-directory: web
 
@@ -116,7 +124,7 @@ jobs:
           sudo mdutil -a -i off || true
           sudo pkill -9 XProtect || true
 
-      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+      - uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Signs the auto-update files; installed apps only accept updates signed with this key.
@@ -176,7 +184,7 @@ jobs:
           key: android
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - run: bun install --frozen-lockfile
         working-directory: web
       - name: Android SDK pieces
@@ -220,7 +228,7 @@ jobs:
           aab=$(find src-tauri/gen/android/app/build/outputs/bundle -name '*.aab' | head -1)
           cp "$aab" "$GITHUB_WORKSPACE/Fog-Android.aab"
           # Guard: the Play bundle must not be able to install packages (Play rejects self-updaters).
-          if unzip -p "$GITHUB_WORKSPACE/Fog-Android.aab" base/manifest/AndroidManifest.xml | grep -q REQUEST_INSTALL_PACKAGES; then
+          if unzip -p "$GITHUB_WORKSPACE/Fog-Android.aab" base/manifest/AndroidManifest.xml | grep REQUEST_INSTALL_PACKAGES > /dev/null; then
             echo "::error::Fog-Android.aab still has REQUEST_INSTALL_PACKAGES"; exit 1
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -256,7 +264,7 @@ jobs:
           path: web/src/core
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - run: bun install --frozen-lockfile
         working-directory: web
       # fog-telegram (telegram/README.md) has its own dependencies.
@@ -329,7 +337,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: env.HAS_IOS == 'true'
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - run: bun install --frozen-lockfile
         if: env.HAS_IOS == 'true'
         working-directory: web

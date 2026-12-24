@@ -1516,10 +1516,8 @@ function DeleteChatDialog({ chat, onClose }: { chat: Chat; onClose: () => void }
 // ---------- settings ----------
 function WhatsNew({ onClose }: { onClose: () => void }) {
   const updates = [
-    ['shield', 'Checked usernames', 'Fog checks that a username leads to the right account, and warns you if the server gives yours to someone else.'],
-    ['laptop', 'Change your main device', 'Move it from a browser to your phone, for example. On the new one, open Settings → Devices and enter your recovery phrase.'],
-    ['upload', 'Share to Fog', 'In the phone apps, send photos and files to Fog from other apps. On Android, links and text too.'],
-    ['archive', 'Safer in your browser', 'Fog asks your browser to keep your chats when the device runs low on space.'],
+    ['lock', 'Updated encryption', 'Fog now uses the latest version of libsignal, the open-source library that encrypts your messages.'],
+    ['shield', 'Maintenance under the hood', 'The other components Fog is built on are up to date too. Nothing changes in how you use Fog.'],
   ]
   return (
     <Dialog title={`What’s new in Fog ${fog.RELEASE}`} onClose={onClose} actions={<Button onClick={onClose}>Got it</Button>}>
@@ -1534,7 +1532,7 @@ function WhatsNew({ onClose }: { onClose: () => void }) {
           </div>
         ))}
       </div>
-      <p className="mt-4 rounded-2xl bg-raised px-3 py-2.5 text-sm">Update Fog on all your devices. If you change your main device, the old one keeps your recovery phrase until it’s updated.</p>
+      <p className="mt-4 rounded-2xl bg-raised px-3 py-2.5 text-sm">Update Fog on all your devices.</p>
     </Dialog>
   )
 }
