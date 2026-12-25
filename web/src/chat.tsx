@@ -7,7 +7,7 @@ import { chatAvatar, chatTitle, msgStatus, others, personName, SAVED, timerLabel
 import { MAX_GROUP_CALL, startCall, startGroupCall } from './call'
 import { fmtDur, fmtSize, MAX_FILE, MAX_NOTE, previewThumb, record, recordVideoNote, type Att, type Recording, type VideoNoteRec } from './media'
 import { Bubble, dayLabel, fullDate, MediaViewer, snippet, Sticker, sysText, Ticks, TextViewer } from './bubble'
-import { Avatar, BotBadge, Button, copy, Dialog, Icon, IconButton, InboxProgress, Menu, MenuItem, Spinner, type MenuAt } from './ui'
+import { Avatar, BotBadge, Button, copy, Dialog, Icon, IconButton, InboxProgress, Menu, MenuItem, Spinner, usePressMenu, type MenuAt } from './ui'
 
 const REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🙏', '🔥']
 const PAGE = 80
@@ -146,6 +146,7 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
   if (!chat) return null
   const title = chatTitle(chat, person)
   const left = !!chat.group?.left
+  const asking = chat.asks && !left ? fog.waitingToJoin(chat).length : 0
   const shown = msgs.slice(-limit)
   const hidden = msgs.length - shown.length
   const byId = (mid?: string) => (mid ? chat.messages.find((x) => x.id === mid) : undefined)
@@ -285,6 +286,13 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
       )}
       <InboxProgress mobile />
       {!fog.isLocalChat(id) && <SyncBanner chat={chat} />}
+      {asking > 0 && (
+        <button onClick={onInfo} className="flex shrink-0 items-center gap-3 border-b border-line bg-panel px-4 py-2 text-left text-sm transition hover:bg-hover">
+          <Icon name="user" className="size-5 shrink-0 text-lamp" />
+          <span className="flex-1 font-semibold">{trn(asking, '1 person asks to join', '{n} people ask to join')}</span>
+          <Icon name="next" className="size-5 text-muted" />
+        </button>
+      )}
       {!!chat.pins?.length && !selected && !th && (
         <PinnedBar
           chat={chat}
@@ -421,6 +429,8 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
           </Button>
         </div>
       ) : (
+        <>
+        {chat.later && <LaterBar chat={chat} />}
         <Composer
           id={id}
           title={title}
@@ -443,6 +453,7 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
             setReply(null)
           }}
         />
+        </>
       )}
 
       {dragging && (
@@ -498,7 +509,7 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
               onClick={() => (fog.pinMessage(id, menu.m.id, !chat.pins?.includes(menu.m.id)), setMenu(null))}
             />
           )}
-          <MenuItem icon="forward" label={tr('Forward')} onClick={() => (setForwarding([menu.m.id]), setMenu(null))} />
+          {!menu.m.once && <MenuItem icon="forward" label={tr('Forward')} onClick={() => (setForwarding([menu.m.id]), setMenu(null))} />}
           {menu.m.mine && !fog.isLocalChat(id) && <MenuItem icon="info" label={tr('Info')} onClick={() => (setInfo(menu.m.id), setMenu(null))} />}
           <MenuItem icon="select" label={tr('Select')} onClick={() => (setSelected(new Set([menu.m.id])), setMenu(null))} />
           <MenuItem icon="trash" label={tr('Delete')} danger onClick={() => (setDeleting([menu.m]), setMenu(null))} />
@@ -546,9 +557,10 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
       {files && (
         <AttachDialog
           files={files}
+          chat={id}
           onClose={() => setFiles(null)}
-          onSend={(caption, asFile) => {
-            fog.sendFiles(id, files, { caption, reply: reply?.id, asFile, th: thread ?? undefined })
+          onSend={(o) => {
+            fog.sendFiles(id, files, { ...o, reply: reply?.id, th: thread ?? undefined })
             stick.current = true
             setReply(null)
             setFiles(null)
@@ -882,13 +894,131 @@ export function ForwardDialog({ title = tr('Forward to…'), about, onClose, onS
   )
 }
 
-function AttachDialog({ files, onClose, onSend }: { files: File[]; onClose: () => void; onSend: (caption: string, asFile: boolean) => void }) {
+type SendHow = { quiet?: boolean; at?: number }
+const pad2 = (n: number) => String(n).padStart(2, '0')
+/** For <input type="datetime-local">: local time, to the minute. */
+const localTime = (ts: number) => {
+  const d = new Date(ts)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+const whenText = (ts: number) => new Date(ts).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
+
+function ScheduleDialog({ initial, onPick, onClose }: { initial?: number; onPick: (at: number) => void; onClose: () => void }) {
+  const tomorrow = () => new Date(new Date().setHours(33, 0, 0, 0)).getTime() // 9:00 the next day
+  const [value, setValue] = useState(() => localTime(initial ?? tomorrow()))
+  const at = new Date(value).getTime()
+  const ok = at > Date.now()
+  return (
+    <Dialog
+      title={tr('Schedule message')}
+      onClose={onClose}
+      actions={
+        <>
+          <Button kind="ghost" onClick={onClose}>
+            {tr('Cancel')}
+          </Button>
+          <Button disabled={!ok} onClick={() => onPick(at)}>
+            {tr('Schedule')}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-wrap gap-2">
+        {(
+          [
+            [tr('In 1 hour'), () => Date.now() + 3600_000],
+            [tr('Tomorrow at {time}', { time: new Date(tomorrow()).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) }), tomorrow],
+          ] as const
+        ).map(([label, t]) => (
+          <Button key={label} kind="soft" className="h-10 px-3 text-sm" onClick={() => setValue(localTime(t()))}>
+            {label}
+          </Button>
+        ))}
+      </div>
+      <input
+        type="datetime-local"
+        value={value}
+        min={localTime(Date.now())}
+        onChange={(e) => setValue(e.target.value)}
+        aria-label={tr('Date and time')}
+        className="mt-3 h-12 w-full rounded-xl border border-line bg-raised px-4 text-base text-ink outline-none focus:border-lamp dark:[color-scheme:dark]"
+      />
+      {!ok && <p className="mt-2 text-sm text-danger">{tr('Choose a time in the future.')}</p>}
+      <p className="mt-3 text-sm">{tr("It waits on this device and is sent from here. If Fog isn't open then, it goes the next time you open it.")}</p>
+    </Dialog>
+  )
+}
+
+/** Right-click or hold a Send button: without a sound, or later. */
+function useSendMenu(chat: string, send: (how: SendHow) => void) {
+  const [at, setAt] = useState<MenuAt | null>(null)
+  const [picking, setPicking] = useState(false)
+  const press = usePressMenu(setAt)
+  return {
+    // Letting go after a long press is still a click: not one that sends.
+    click: () => !at && send({}),
+    press: chat === fog.GUIDE ? {} : press,
+    picking,
+    ui: (
+      <>
+        {at && (
+          <Menu at={at} onClose={() => setAt(null)}>
+            {chat !== SAVED && <MenuItem icon="bellOff" label={tr('Send without sound')} onClick={() => (setAt(null), send({ quiet: true }))} />}
+            <MenuItem icon="timer" label={tr('Schedule message')} onClick={() => (setAt(null), setPicking(true))} />
+          </Menu>
+        )}
+        {picking && <ScheduleDialog onClose={() => setPicking(false)} onPick={(at) => (setPicking(false), send({ at }), fog.toast(tr('Scheduled for {time}', { time: whenText(at) })))} />}
+      </>
+    ),
+  }
+}
+
+/** The messages waiting to be sent from this device, above the message box. */
+function LaterBar({ chat }: { chat: Chat }) {
+  const [open, setOpen] = useState(false)
+  const [moving, setMoving] = useState<fog.Later | null>(null)
+  const list = chat.later!
+  return (
+    <>
+      <button data-slide onClick={() => setOpen(true)} className="flex shrink-0 items-center gap-3 border-t border-line/60 bg-panel px-5 py-2 text-left text-sm transition hover:bg-hover">
+        <Icon name="timer" className="size-5 shrink-0 text-lamp" />
+        <span className="font-semibold">{trn(list.length, '1 scheduled message', '{n} scheduled messages')}</span>
+        <span className="ml-auto truncate text-muted">{whenText(list[0].at)}</span>
+      </button>
+      {open && !moving && (
+        <Dialog title={tr('Scheduled messages')} onClose={() => setOpen(false)} actions={<Button onClick={() => setOpen(false)}>{tr('Done')}</Button>}>
+          <ul className="scroll-thin -mx-2 max-h-[52dvh] overflow-y-auto">
+            {list.map((l) => (
+              <li key={l.id} className="flex items-center gap-1 rounded-xl px-2 py-2 text-ink">
+                <span className="min-w-0 flex-1">
+                  <span className="line-clamp-2 [overflow-wrap:anywhere]">{l.opts.once ? tr('📷 View-once photo') : l.text || (l.opts.att && fog.attLabel(l.opts.att))}</span>
+                  <span className="block text-sm text-muted">{l.at > Date.now() ? whenText(l.at) : tr("Goes out when you're connected")}</span>
+                </span>
+                <IconButton icon="send" label={tr('Send now')} onClick={() => fog.sendLaterNow(chat.id, l.id)} />
+                <IconButton icon="timer" label={tr('Change time')} onClick={() => setMoving(l)} />
+                <IconButton icon="trash" label={tr('Delete')} onClick={() => fog.dropLater(chat.id, l.id)} />
+              </li>
+            ))}
+          </ul>
+        </Dialog>
+      )}
+      {moving && <ScheduleDialog initial={Math.max(moving.at, Date.now() + 60_000)} onClose={() => setMoving(null)} onPick={(at) => (fog.moveLater(chat.id, moving.id, at), setMoving(null))} />}
+    </>
+  )
+}
+
+function AttachDialog({ files, chat, onClose, onSend }: { files: File[]; chat: string; onClose: () => void; onSend: (o: { caption: string; asFile: boolean; once: boolean } & SendHow) => void }) {
   const [caption, setCaption] = useState('')
   const [asFile, setAsFile] = useState(false)
+  const [once, setOnce] = useState(false)
+  const canOnce = !fog.isLocalChat(chat) && files.every((f) => f.type.startsWith('image/'))
+  const menu = useSendMenu(chat, (how) => onSend({ caption: once ? '' : caption.trim(), asFile, once, ...how }))
   const previews = useMemo(() => files.map((f) => (f.type.startsWith('image/') || f.type.startsWith('video/') ? URL.createObjectURL(f) : null)), [files])
   useEffect(() => () => previews.forEach((u) => u && URL.revokeObjectURL(u)), [previews])
   const visual = files.some((f) => f.type.startsWith('image/') || f.type.startsWith('video/'))
+  if (menu.picking) return menu.ui
   return (
+    <>
     <Dialog
       title={files.length === 1 ? (visual && !asFile ? (files[0].type.startsWith('video/') ? tr('Send video') : tr('Send photo')) : tr('Send file')) : tr('Send {n} items', { n: files.length })}
       onClose={onClose}
@@ -897,7 +1027,7 @@ function AttachDialog({ files, onClose, onSend }: { files: File[]; onClose: () =
           <Button kind="ghost" onClick={onClose}>
             {tr('Cancel')}
           </Button>
-          <Button onClick={() => onSend(caption.trim(), asFile)}>{tr('Send')}</Button>
+          <Button onClick={menu.click} {...menu.press} title={tr('Right-click or hold for more ways to send')}>{tr('Send')}</Button>
         </>
       }
     >
@@ -922,22 +1052,33 @@ function AttachDialog({ files, onClose, onSend }: { files: File[]; onClose: () =
           ),
         )}
       </div>
-      {visual && (
+      {canOnce && (
+        <label className="mt-3 flex cursor-pointer items-center gap-2 text-sm text-ink">
+          <input type="checkbox" checked={once} onChange={(e) => (setOnce(e.target.checked), setAsFile(false))} className="size-4 accent-[var(--lamp)]" />
+          {tr('View once')}
+        </label>
+      )}
+      {once && <p className="mt-1 text-sm">{tr("It can be opened once and can't be saved or forwarded in Fog. Nothing can stop someone from taking a screenshot.")}</p>}
+      {visual && !once && (
         <label className="mt-3 flex cursor-pointer items-center gap-2 text-sm text-ink">
           <input type="checkbox" checked={asFile} onChange={(e) => setAsFile(e.target.checked)} className="size-4 accent-[var(--lamp)]" />
           {tr('Send without compression')}
         </label>
       )}
       {files.some((f) => f.size > MAX_FILE) && <p className="mt-2 text-sm text-danger">{tr('Files over 2 GB will be skipped.')}</p>}
-      <input
-        value={caption}
-        onChange={(e) => setCaption(e.target.value)}
-        onKeyDown={(e) => e.key === 'Enter' && onSend(caption.trim(), asFile)}
-        autoFocus
-        placeholder={tr('Add a caption')}
-        className="mt-4 h-12 w-full rounded-xl border border-line bg-raised px-4 text-base text-ink outline-none focus:border-lamp"
-      />
+      {!once && (
+        <input
+          value={caption}
+          onChange={(e) => setCaption(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && menu.click()}
+          autoFocus
+          placeholder={tr('Add a caption')}
+          className="mt-4 h-12 w-full rounded-xl border border-line bg-raised px-4 text-base text-ink outline-none focus:border-lamp"
+        />
+      )}
     </Dialog>
+    {menu.ui}
+    </>
   )
 }
 
@@ -1329,7 +1470,7 @@ function Composer(props: {
     if (matchMedia('(pointer: fine)').matches) ref.current?.focus()
   }, [id])
 
-  const send = () => {
+  const send = (how: SendHow = {}) => {
     const t = text.trim()
     if (editing) {
       if (t) fog.editMessage(id, editing.id, t)
@@ -1339,9 +1480,10 @@ function Composer(props: {
       return
     }
     if (!t) return
-    sendText(t)
+    sendText(t, cmdBot, how)
   }
-  const sendText = (t: string, toBot = cmdBot) => {
+  const menu = useSendMenu(id, send)
+  const sendText = (t: string, toBot = cmdBot, { quiet, at }: SendHow = {}) => {
     setText('')
     fog.setDraft(id, '')
     setMention(null)
@@ -1349,7 +1491,9 @@ function Composer(props: {
     onSent()
     // In a group, a command is addressed to its bot (bots there may only answer when mentioned).
     const men = members.filter((p) => hasMention(t, handle(p)) || (t.startsWith('/') && p === toBot))
-    fog.sendMessage(id, t, { reply: reply?.id, men, link: link && link !== 'loading' ? link : undefined, th: thread ?? undefined })
+    const opts: fog.SendOpts = { reply: reply?.id, men, link: link && link !== 'loading' ? link : undefined, th: thread ?? undefined, quiet }
+    if (at) fog.sendLater(id, t, at, opts)
+    else void fog.sendMessage(id, t, opts)
     setLink(null)
     setDismissed(null)
   }
@@ -1613,7 +1757,9 @@ function Composer(props: {
               key="send"
               // Keep the focus (and the phone's keyboard) in the message box when tapping Send.
               onMouseDown={(e) => e.preventDefault()}
-              onClick={rec ? stopRec : send}
+              onClick={rec ? stopRec : editing ? () => send() : menu.click}
+              {...(rec || editing ? {} : menu.press)}
+              title={rec || editing ? undefined : tr('Right-click or hold for more ways to send')}
               disabled={!rec && !canSend}
               aria-label={editing ? tr('Save edit') : rec ? tr('Send voice message') : tr('Send')}
               className="pop grid size-12 shrink-0 place-items-center rounded-full bg-lamp text-lamp-ink transition hover:brightness-105 active:scale-90 disabled:opacity-50"
@@ -1627,6 +1773,7 @@ function Composer(props: {
           )}
         </div>
       </div>
+      {menu.ui}
       {attachMenu && (
         <Menu at={attachMenu} onClose={() => setAttachMenu(null)}>
           <MenuItem icon="image" label={tr('Photo or video')} onClick={() => (setAttachMenu(null), media.current?.click())} />

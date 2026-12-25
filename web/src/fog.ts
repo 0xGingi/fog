@@ -7,14 +7,16 @@ import { InboxBuffer, PAGE_SIZE, queuedBeforeResume, Receipts, type Arrival, typ
 import { isUnlocked, kv, kvBatch, kvClear, lockEnabled, lockPrivacy, StorageError } from './db'
 import { chime, DEFAULT_SERVER, dropLocal, MAX_FILE, SERVER, prepare, prepareSticker, upload, download, clearTransfer, expired, localBlob, MAX_COPY, onExpired, uploadCopy, type Att, type Kind } from './media'
 
-import { badgeCount, messageAlert, type GroupAlerts } from './chatPreferences'
-export { alertMode, groupActivity, isMuted, type GroupAlerts } from './chatPreferences'
+import { alertMode, badgeCount, messageAlert, readFolders, type Folder, type GroupAlerts } from './chatPreferences'
+export { alertMode, badgeCount, groupActivity, isMuted, MAX_FOLDERS, type Folder, type GroupAlerts } from './chatPreferences'
 import { audience, checkpoint, eligible, outstanding, receipt as recordReceipt, waitingForUpgrade } from './delivery'
 export { audience, canRetry, deliveryCount, msgStatus, outstanding, recipients, recipientStatus } from './delivery'
 import { GroupOutbox, type GroupNotice } from './groupOutbox'
 import { ciphertextRef, confirmKey, decryptGroup, dropGroupKeys, dropSendingKey, encryptGroup, hasKey, rememberBroadcast } from './senderKeys'
 import { activeMembers, canRepeatHandoff, carryMembership, compareGroup, currentLeave, GID_RE, GroupError, ID_RE, manages, MAX_GROUP, needsTransfer, PAIRWISE_LIMIT, readGroup, retirement, signedSnapshot, signGroup, type Group, type GroupPacket, type GroupPatch } from './groups'
 export { activeMembers, canRemove, GroupError, manages, MAX_GROUP, needsTransfer, PAIRWISE_LIMIT, type Group, type GroupPatch } from './groups'
+import { joinUrl, linkWorks, MAX_ASKS, MAX_LINKS, mergeLinks, readJoins, readJoinUrl, tidy, type Ask, type GroupLink, type Join, type JoinLink } from './groupLinks'
+export { linkWorks, MAX_LINKS, readJoinUrl, type GroupLink } from './groupLinks'
 import { hostedService, TERMS_VERSION } from './hostedTerms'
 import { Directory, ForkError, type DirectoryAlert, type KtHead } from './directory'
 export type { DirectoryAlert } from './directory'
@@ -92,7 +94,12 @@ export type Msg = {
   th?: string
   /** Not sent: the recipient's server refused it as a sealed (anonymous) message. Sending it anyway would reveal it's from us. */
   sealFail?: boolean
+  /** View-once photo: the file, until it's opened (then `true`, and the file and its key are gone). Kept apart
+   *  from `att`, so nothing that saves, forwards, backs up or lists files can touch it. */
+  once?: Att | true
 }
+/** A message to send later. It waits here, on the device it was written on. */
+export type Later = { id: string; at: number; text: string; opts: SendOpts }
 export type Chat = {
   id: string
   messages: Msg[]
@@ -124,10 +131,15 @@ export type Chat = {
   threads?: Record<string, Thread>
   /** From someone we haven't accepted yet: no receipts, no ringing, no notifications. */
   request?: boolean
+  /** Scheduled messages, soonest first. */
+  later?: Later[]
+  /** Groups: invite links we made, and who's waiting for our approval. */
+  links?: GroupLink[]
+  asks?: Ask[]
 }
 export type Person = { username?: string | null; name?: string; avatar?: string; sent?: number; /** Their sealed-sender access key. */ ak?: string; /** Their sealed-sender wrap key (never sent to the server), and which of their devices open wrapped messages. */ wk?: string; wd?: number[]; /** Devices that understand upgraded groups. */ gd?: number[]; /** Safety number confirmed in person. */ verified?: boolean; /** A bot, and what it offers. */ bot?: BotInfo; /** Their devices the server says were unlinked (ids aren't reused): sealed messages from one are refused. */ gone?: number[] }
 export type Profile = { name: string; avatar?: string; v: number; bot?: BotInfo }
-export const RELEASE = '0.9.0'
+export const RELEASE = '0.10.0'
 export type Settings = { seenRelease?: string; readReceipts: boolean; typing: boolean; sounds: boolean; theme: 'system' | 'light' | 'dark'; textSize: number; linkPreviews: boolean; relayCalls: boolean; autoLock: number; lockPrompted?: boolean; /** Encrypted chat backup to the server (main device; on unless turned off). */ backup?: boolean; /** With it, a copy of photos, voice messages, stickers and GIFs (off unless turned on). */ backupMedia?: boolean; /** Web: notifications through the browser's push service while Fog is closed (off unless turned on). */ webPush?: boolean; /** Desktop app: native notifications. */ notifications?: boolean; /** Show the sender and text in notifications (off: just "New message"). */ previews?: boolean; /** Desktop layout: chat list width, or folded to an avatar rail. */ sidebar?: number; sidebarCollapsed?: boolean }
 export type State = {
   localDeletionFailed?: boolean
@@ -162,6 +174,10 @@ export type State = {
   thread: string | null
   /** Phones: something another app shared with Fog, waiting for you to pick a chat. */
   shared?: Shared
+  folders: Folder[]
+  /** Groups we asked to join through a link, and a link just opened. */
+  joins: Join[]
+  joining?: JoinLink
 }
 export type Shared = { id: number; text?: string | null; files: { name: string; mime: string; size: number }[]; failed: number }
 export type DeviceInfo = { id: number; name: string | null; created: number; seen: number; ready: boolean; /** Has the recovery phrase and manages the others. */ main: boolean }
@@ -170,7 +186,7 @@ export type DeviceInfo = { id: number; name: string | null; created: number; see
 type WireAtt = Omit<Att, 'lid'>
 // Payloads inside the encryption. The server never sees these. `g` scopes a payload to a group.
 type Payload = (
-  | { t: 'text'; id: string; text: string; ts: number; reply?: string; att?: WireAtt; fwd?: boolean; ttl?: number; men?: string[]; poll?: Poll; link?: LinkPreview; md?: 1; kb?: Row[]; card?: Card; live?: 1; quiet?: 1; /** Sent to one group member only (to our devices: which one). */ only?: 1 | string; th?: string }
+  | { t: 'text'; id: string; text: string; ts: number; reply?: string; att?: WireAtt; /** A view-once photo. Older apps only show `text`, which says so. */ once?: WireAtt; fwd?: boolean; ttl?: number; men?: string[]; poll?: Poll; link?: LinkPreview; md?: 1; kb?: Row[]; card?: Card; live?: 1; quiet?: 1; /** Sent to one group member only (to our devices: which one). */ only?: 1 | string; th?: string }
   | { t: 'vote'; id: string; c: number[] }
   /** `to`: only that device of the recipient acts on it. 'elsewhere': answered or declined on another of our devices. */
   /** 'screen': the sender started (`on`) or stopped sharing their screen, so the other side shows it whole.
@@ -203,6 +219,11 @@ type Payload = (
   /** A Sender Key distribution and the first message for a new or unconfirmed device. */
   | { t: 'sk'; g: string; key?: string; body: string; urgent?: boolean }
   | { t: 'leave' }
+  /** Asking to join a group through an invite link, to the admin who made it; and the answer, unless it's simply being added. */
+  | { t: 'join'; r: string; k: string }
+  | { t: 'joined'; r: string; s: 'wait' | 'no' }
+  /** A view-once photo was opened: tells its sender, and (with `chat`) our other devices. */
+  | { t: 'opened'; id: string; chat?: string }
   | { t: 'timer'; s: number }
   | { t: 'pin'; id: string; on: boolean }
   // Between our own devices only:
@@ -217,6 +238,10 @@ type Payload = (
   /** We read a chat up to `at` on another device. */
   | { t: 'read'; chat: string; at: number }
   | { t: 'acct'; profile?: Profile; blocked?: string[]; ak?: string; /** When that key was made (older apps leave it out). */ akAt?: number; /** The account's sealed-sender wrap key, for linked devices from before it existed. */ wk?: string }
+  /** Our invite links for a group, and someone whose request we've dealt with. */
+  | { t: 'links'; chat: string; links: GroupLink[]; done?: string }
+  | { t: 'joins'; joins: Join[] }
+  | { t: 'folders'; folders: Folder[]; at: number }
   | { t: 'chatmeta'; chat: string; pinned?: boolean; muted?: number; alerts?: GroupAlerts; archived?: boolean; accepted?: boolean; deleted?: boolean }
 ) & { /** The sender's copy of the username log (directory.ts). */ kt?: KtHead; g?: string; /** Sender's view of the group: version + fingerprint. */ gv?: number; gh?: string }
 
@@ -254,6 +279,8 @@ let state: State = {
   alert: null,
   form: null,
   thread: null,
+  folders: [],
+  joins: [],
 }
 // Owned by the serial receive queue. While opening a page, publish its chat
 // and profile changes together instead of re-rendering the whole list per item.
@@ -433,6 +460,9 @@ export function openExternal(url: string) {
 /** onClick for a plain `<a target="_blank">`: in the native apps, hand the link to the browser instead. */
 export function externalClick(e: { preventDefault(): void; stopPropagation(): void }, url: string) {
   e.stopPropagation()
+  // An invite link from our own server: that's us.
+  const u = URL.parse(url)
+  if (u?.origin === SERVER.origin && /^#(add|join)=/.test(u.hash)) return e.preventDefault(), void (location.hash = u.hash)
   if (desktop) (e.preventDefault(), openExternal(url))
 }
 if (desktop) {
@@ -635,7 +665,7 @@ export async function boot() {
     connect()
   }
   kept = (await kv<Kept>('kept')) ?? {}
-  set({ chats: await loadChats(), people: (await kv<Record<string, Person>>('people')) ?? {}, stickers: (await kv<Att[]>('stickers')) ?? [], gifs: (await kv<Att[]>('gifs')) ?? [], blocked: meta?.blocked ?? [] })
+  set({ chats: await loadChats(), people: (await kv<Record<string, Person>>('people')) ?? {}, stickers: (await kv<Att[]>('stickers')) ?? [], gifs: (await kv<Att[]>('gifs')) ?? [], blocked: meta?.blocked ?? [], folders: (await kv<Folders>('folders'))?.list ?? [], joins: (await kv<Join[]>('joins')) ?? [] })
   // The outbox is written before the local chat. Repair a crash between those
   // commits before replaying incoming messages or publishing the queued snapshots.
   for (const p of queued) {
@@ -1465,18 +1495,21 @@ export function parseLinkCode(code: string) {
 
 type LinkPayload = { v: 1; identity: string; device: number; token: string; ak: string; wk?: string; username: string | null; skipped: boolean; profile: Profile; archive?: ArchiveRef }
 type ArchiveRef = { id: string; key: string; gz: boolean }
-type Archive = { v: 1; chats: Record<string, Chat>; people: Record<string, Person>; stickers: Att[]; gifs?: Att[]; blocked: string[]; profile?: Profile; /** What's in the media backup, and the keys to it. */ kept?: Kept }
+type Archive = { v: 1; chats: Record<string, Chat>; people: Record<string, Person>; stickers: Att[]; gifs?: Att[]; blocked: string[]; profile?: Profile; /** What's in the media backup, and the keys to it. */ kept?: Kept; folders?: Folder[] }
 
 const pipe = async (data: Uint8Array, t: CompressionStream | DecompressionStream) => new Uint8Array(await new Response(new Blob([bytes(data)]).stream().pipeThrough(t)).arrayBuffer())
+
+/** A copy of the history never holds the way to a view-once photo. */
+const withoutOnce = (m: Msg): Msg => (!m.once || m.once === true ? m : { ...m, once: m.mine ? { ...m.once, id: undefined, key: undefined } : true })
 
 /** Our chat history as JSON (gzipped where the browser can). */
 async function packArchive(withProfile = false) {
   // Attachments travel as their encrypted pointers (re-downloaded while the server keeps them);
   // unsent messages stay behind so the new device doesn't send them a second time.
   const chats = Object.fromEntries(
-    Object.entries(state.chats).map(([id, c]) => [id, { ...c, typing: undefined, draft: undefined, messages: c.messages.filter((m) => !(m.mine && (m.status === 'sending' || m.status === 'failed'))) }]),
+    Object.entries(state.chats).map(([id, c]) => [id, { ...c, typing: undefined, draft: undefined, later: undefined, messages: c.messages.filter((m) => !(m.mine && (m.status === 'sending' || m.status === 'failed'))).map(withoutOnce) }]),
   )
-  const archive: Archive = { v: 1, chats, people: state.people, stickers: state.stickers, gifs: state.gifs, blocked: state.blocked, profile: withProfile ? state.profile : undefined, kept: Object.keys(kept).length ? kept : undefined }
+  const archive: Archive = { v: 1, chats, people: state.people, stickers: state.stickers, gifs: state.gifs, blocked: state.blocked, profile: withProfile ? state.profile : undefined, kept: Object.keys(kept).length ? kept : undefined, folders: state.folders.length ? state.folders : undefined }
   const json = te.encode(JSON.stringify(archive))
   const gz = typeof CompressionStream !== 'undefined'
   return { data: gz ? await pipe(json, new CompressionStream('gzip')) : json, gz, json }
@@ -1722,6 +1755,7 @@ async function mergeArchive(a: Archive) {
   Object.keys(chats).forEach((id) => dirty.add(id))
   if (a.kept) await kv('kept', (kept = { ...a.kept, ...kept }))
   set({ chats, people: { ...a.people, ...state.people }, stickers: a.stickers ?? [], gifs: a.gifs ?? [], blocked: a.blocked ?? [] })
+  if (a.folders && !state.folders.length) await keepFolders(readFolders(a.folders), Date.now())
   await findRetiredGroups()
   recoverGroups()
   await saveChats()
@@ -2232,7 +2266,7 @@ type MediaRef = { lid: string; chat?: string; id?: string }
 const mediaAt = (r: MediaRef) => (r.chat && r.id ? findMessage(r.chat, r.id)?.att : [...state.stickers, ...state.gifs].find((a) => a.lid === r.lid))
 const asked = new Map<string, number>()
 onExpired((att) => kept[att.id!], (att) => {
-  if (!otherDevices().length) return false
+  if (!otherDevices().length || Object.values(state.chats).some((c) => c.messages.some((m) => m.once && m.once !== true && m.once.lid === att.lid))) return false
   // The request waits on the server for devices that are offline, so asking once in a while is plenty.
   if (Date.now() - (asked.get(att.lid) ?? 0) < 600_000) return true
   asked.set(att.lid, Date.now())
@@ -2258,12 +2292,12 @@ function answerNeed(r: MediaRef) {
   }).catch((e) => console.warn("couldn't send a file to our other device", e))
 }
 
-export type SendOpts = { reply?: string; att?: Att; fwd?: boolean; men?: string[]; poll?: Poll; link?: LinkPreview; md?: boolean; kb?: Row[]; card?: Card; live?: boolean; quiet?: boolean; only?: string; th?: string }
+export type SendOpts = { reply?: string; att?: Att; fwd?: boolean; men?: string[]; poll?: Poll; link?: LinkPreview; md?: boolean; kb?: Row[]; card?: Card; live?: boolean; quiet?: boolean; only?: string; th?: string; /** `att` is a photo to be seen once. */ once?: boolean }
 /** Send a message. Resolves (with its id) once it's sent, or has failed: see its status. */
 export async function sendMessage(chat: string, text: string, opts: SendOpts = {}) {
   const ttl = state.chats[chat]?.timer || undefined
   const now = Date.now()
-  const m: Msg = { id: msgId(), mine: true, text, ts: now, status: 'sending', reply: opts.reply, att: opts.att, fwd: opts.fwd, ttl, exp: ttl ? now + ttl * 1000 : undefined, men: opts.men?.length ? opts.men : undefined, poll: opts.poll, link: opts.link }
+  const m: Msg = { id: msgId(), mine: true, text, ts: now, status: 'sending', reply: opts.reply, att: opts.once ? undefined : opts.att, once: opts.once ? opts.att : undefined, fwd: opts.fwd, ttl, exp: ttl ? now + ttl * 1000 : undefined, men: opts.men?.length ? opts.men : undefined, poll: opts.poll, link: opts.link }
   const c = state.chats[chat]
   if (c?.group) {
     m.audience = opts.only ? [opts.only] : others(c)
@@ -2280,7 +2314,7 @@ export async function sendMessage(chat: string, text: string, opts: SendOpts = {
 const botWire = (m: Msg) => ({ md: m.md ? 1 : undefined, kb: m.kb, card: m.card, live: m.live ? 1 : undefined, quiet: m.quiet ? 1 : undefined, th: m.th }) as const
 
 /** Attach files: each becomes its own message (caption goes on the first). */
-export async function sendFiles(chat: string, files: File[], opts: { caption?: string; reply?: string; asFile?: boolean; th?: string } = {}) {
+export async function sendFiles(chat: string, files: File[], opts: { caption?: string; reply?: string; asFile?: boolean; th?: string; quiet?: boolean; once?: boolean; /** Send it then instead. */ at?: number } = {}) {
   for (const [i, f] of files.entries()) {
     if (f.size > MAX_FILE) {
       toast(tr('{name} is over 2 GB', { name: f.name }))
@@ -2288,8 +2322,15 @@ export async function sendFiles(chat: string, files: File[], opts: { caption?: s
     }
     try {
       const att = await prepare(f, opts.asFile)
+      if (opts.once) {
+        if (att.kind !== 'photo') throw (dropLocal(att.lid), new Error('not a photo'))
+        Object.assign(att, { thumb: undefined, name: 'photo' })
+      }
+      const text = i === 0 ? opts.caption ?? '' : ''
+      const o: SendOpts = { att, reply: i === 0 ? opts.reply : undefined, th: opts.th, quiet: opts.quiet, once: opts.once }
       // Don't wait for the upload: every file shows up immediately with its own progress.
-      void sendMessage(chat, i === 0 ? opts.caption ?? '' : '', { att, reply: i === 0 ? opts.reply : undefined, th: opts.th })
+      if (opts.at) sendLater(chat, text, opts.at, o)
+      else void sendMessage(chat, text, o)
     } catch {
       toast(tr("Couldn't send {name}", { name: f.name }))
     }
@@ -2300,8 +2341,62 @@ export async function sendAtt(chat: string, att: Att, text = '', reply?: string,
   await sendMessage(chat, text, { att, reply, th })
 }
 
+// ---------- scheduled messages ----------
+// They wait on this device and go out from it, so the server never learns they exist. If Fog isn't
+// running (or is offline) when one is due, it goes as soon as Fog is back.
+export function sendLater(chat: string, text: string, at: number, opts: SendOpts = {}) {
+  setChat(chat, (c) => ({ ...c, later: [...(c.later ?? []), { id: crypto.randomUUID(), at, text, opts }].sort((a, b) => a.at - b.at) }))
+  saveChatsSoon()
+}
+function takeLater(chat: string, id: string) {
+  const l = state.chats[chat]?.later?.find((x) => x.id === id)
+  if (l) setChat(chat, (c) => ({ ...c, later: c.later!.length > 1 ? c.later!.filter((x) => x !== l) : undefined }))
+  saveChatsSoon()
+  return l
+}
+export function moveLater(chat: string, id: string, at: number) {
+  const l = takeLater(chat, id)
+  if (l) sendLater(chat, l.text, at, l.opts)
+}
+export function sendLaterNow(chat: string, id: string) {
+  const l = takeLater(chat, id)
+  // Taken from the list and added to the chat before anything is saved: never lost, never sent twice.
+  if (l) void sendMessage(chat, l.text, l.opts)
+}
+export function dropLater(chat: string, id: string) {
+  const l = takeLater(chat, id)
+  if (l?.opts.att) dropLocal(l.opts.att.lid)
+}
+function sendDue() {
+  if (state.conn !== 'online' || state.phase !== 'app' || state.sync || unlinkedNow) return
+  for (const c of Object.values(state.chats)) {
+    if (!c.later || c.request || c.recovering || c.group?.left || isBlocked(c.id)) continue
+    for (const l of c.later) if (l.at <= Date.now()) sendLaterNow(c.id, l.id)
+  }
+}
+
+// ---------- view-once photos ----------
+/**
+ * Open a view-once photo: a URL that shows it, or null if it couldn't be downloaded (try again).
+ * Its file and key are gone from this device before it's shown, so closing Fog doesn't buy a second look.
+ */
+export async function openOnce(chat: string, id: string): Promise<string | null> {
+  const m = findMessage(chat, id)
+  if (!m || m.mine || !m.once || m.once === true || !(await download(m.once))) return null
+  const { lid } = m.once
+  const file = await localBlob(lid)
+  const bytes = await file?.arrayBuffer()
+  if (!file || !bytes || findMessage(chat, id)?.once === true) return null
+  patchMsg(chat, id, { once: true })
+  dropLocal(lid)
+  await serial(saveChats)
+  mirror({ t: 'opened', chat, id })
+  if (!isGroup(chat) && !state.chats[chat]?.request && state.settings.readReceipts) void deliver(chat, { t: 'opened', id }).catch(() => {})
+  return URL.createObjectURL(new Blob([bytes], { type: file.type }))
+}
+
 function textPayload(m: Msg, att = m.att): Extract<Payload, { t: 'text' }> {
-  return { t: 'text', id: m.id, text: m.text, ts: m.ts, reply: m.reply, fwd: m.fwd, att: att && wire(att), ttl: m.ttl, men: m.men, poll: m.poll, link: m.link, ...botWire(m) }
+  return { t: 'text', id: m.id, text: m.once ? tr('View-once photo. Update Fog to see it.') : m.text, once: m.once && m.once !== true ? wire(m.once) : undefined, ts: m.ts, reply: m.reply, fwd: m.fwd, att: att && wire(att), ttl: m.ttl, men: m.men, poll: m.poll, link: m.link, ...botWire(m) }
 }
 
 const sending = new Map<string, Promise<void>>()
@@ -2343,7 +2438,11 @@ async function sendAttempt(chat: string, m: Msg, openOk: boolean) {
     if (group) await serial(saveChats)
     if (state.conn !== 'online') throw new Error('offline')
     let att = m.att
-    if (att && !att.id) {
+    if (m.once && m.once !== true && !m.once.id) {
+      const once = await upload(m.once, (size) => rpc({ t: 'upload', size }).then((r) => r.id))
+      patchMsg(chat, m.id, { once })
+      dropLocal(once.lid) // not even we can look again
+    } else if (att && !att.id) {
       att = await upload(att, (size) => rpc({ t: 'upload', size }).then((r) => r.id))
       patchMsg(chat, m.id, { att })
     } else if (att) att = await renew(att)
@@ -2572,6 +2671,11 @@ export function addCallRecord(peer: string, call: CallRecord, by?: string, histo
  */
 export const inviteLink = () => `${SERVER.origin}/app/#add=${state.me?.id}`
 async function handleInvite() {
+  const join = readJoinUrl(location.hash)
+  if (join) {
+    history.replaceState(null, '', location.pathname)
+    return openJoinLink(join)
+  }
   const m = /^#add=([A-Za-z0-9_-]{43})$/.exec(location.hash)
   if (!m) return
   history.replaceState(null, '', location.pathname)
@@ -2608,8 +2712,10 @@ function applyEdit(x: Msg, p: Extract<Payload, { t: 'edit' }>): Partial<Msg> {
   return patch
 }
 
-/** Drop a local attachment copy unless another message (e.g. a forward) still uses it. */
-function releaseAtt(att?: Att) {
+/** Drop a deleted message's local file unless another message (e.g. a forward) still uses it. */
+function releaseAtt(m?: Msg) {
+  if (m?.once && m.once !== true) dropLocal(m.once.lid)
+  const att = m?.att
   if (!att) return
   for (const c of Object.values(state.chats)) if (c.messages.some((m) => m.att?.lid === att.lid)) return
   dropLocal(att.lid)
@@ -2618,7 +2724,7 @@ function releaseAtt(att?: Att) {
 export function deleteMessages(chat: string, ids: string[], everyone: boolean) {
   const gone = state.chats[chat]?.messages.filter((x) => ids.includes(x.id)) ?? []
   setMsgs(chat, (ms) => ms.filter((x) => !ids.includes(x.id)))
-  gone.forEach((m) => releaseAtt(m.att))
+  gone.forEach(releaseAtt)
   if (everyone)
     for (const m of gone)
       if (m.mine && (m.status !== 'failed' || audience(m)?.length)) {
@@ -2630,7 +2736,8 @@ export function deleteMessages(chat: string, ids: string[], everyone: boolean) {
 
 /** Forward copies (attachments reuse the uploaded blob, unless the server has deleted it: see renew). */
 export function forward(chat: string, ids: string[], targets: string[]) {
-  const msgs = (state.chats[chat]?.messages ?? []).filter((m) => ids.includes(m.id) && !m.sys)
+  const msgs = (state.chats[chat]?.messages ?? []).filter((m) => ids.includes(m.id) && !m.sys && !m.once)
+  if (!msgs.length) return
   for (const t of targets) for (const m of msgs) sendMessage(t, m.text, { att: m.att, fwd: true })
   toast(trn(targets.length, 'Forwarded to {chat}', 'Forwarded to {n} chats', { chat: chatTitle(state.chats[targets[0]]) }))
 }
@@ -2719,6 +2826,17 @@ export function archiveChat(chat: string, archived: boolean) {
   mirror({ t: 'chatmeta', chat, archived, ...(archived ? { pinned: false } : {}) })
   if (archived && state.active === chat) openChat(null)
 }
+// Folders are only a way to look at the chat list: synced between our devices, unknown to the server.
+type Folders = { list: Folder[]; at: number }
+async function keepFolders(list: Folder[], at: number) {
+  set({ folders: list })
+  await kv<Folders>('folders', { list, at })
+}
+export function setFolders(folders: Folder[]) {
+  const at = Date.now()
+  void keepFolders(readFolders(folders), at).catch(storageFull)
+  mirror({ t: 'folders', folders: state.folders, at })
+}
 export function openSaved() {
   if (!state.chats[SAVED]) setChat(SAVED, (c) => c)
   saveChatsSoon()
@@ -2738,7 +2856,7 @@ export function pinMessage(chat: string, id: string, on: boolean) {
   setChat(chat, (c) => ({
     ...c,
     pins: on ? [...(c.pins ?? []).filter((x) => x !== id), id] : (c.pins ?? []).filter((x) => x !== id),
-    messages: on && m ? [...c.messages, sysMsg({ k: 'pin', by: state.me!.id, name: m.text.slice(0, 60) || attLabel(m.att!) })] : c.messages,
+    messages: on && m ? [...c.messages, sysMsg({ k: 'pin', by: state.me!.id, name: msgLabel(m).slice(0, 60) })] : c.messages,
   }))
   saveChats()
   deliverChat(chat, { t: 'pin', id, on }).catch(() => {})
@@ -2788,7 +2906,7 @@ export async function report(id: string) {
   rpc({ t: 'report', id }).catch(() => {})
   block(id)
   if (state.chats[id]) deleteChat(id)
-  toast('Reported and blocked')
+  toast(tr('Reported and blocked'))
 }
 
 export async function deleteChat(chat: string) {
@@ -2820,7 +2938,8 @@ async function forgetChat(c: Chat) {
   dirty.add(chat)
   set({ chats: rest, active: state.active === chat ? null : state.active })
   if (c.group) await releaseBroadcasts()
-  c.messages.forEach((m) => releaseAtt(m.att))
+  c.messages.forEach(releaseAtt)
+  c.later?.forEach((l) => l.opts.att && dropLocal(l.opts.att.lid))
 }
 
 // ---------- groups ----------
@@ -3029,6 +3148,117 @@ async function applyGroupChange(id: string, patch: GroupPatch, departed?: string
   for (const m of added) for (const t of threads) deliverTo(id, m, { t: 'thread', id: t.id, name: t.name, v: t.v, by: '' }).catch(() => {})
 }
 
+// ---------- group invite links ----------
+export const groupLink = (chat: string, l: GroupLink) => joinUrl(SERVER.origin, state.me!.id, chat, l, state.chats[chat]?.name ?? '')
+export function addGroupLink(chat: string, o: { exp?: number; max?: number; ask?: boolean }) {
+  const l: GroupLink = { k: b64url(crypto.getRandomValues(new Uint8Array(16))), at: Date.now(), used: [], ...o }
+  if ((state.chats[chat]?.links ?? []).filter((x) => linkWorks(x, Date.now())).length < MAX_LINKS) setLinks(chat, (ls) => [...ls, l])
+  return l
+}
+export const stopGroupLink = (chat: string, k: string) => setLinks(chat, (ls) => ls.map((l) => (l.k === k ? { ...l, off: true } : l)))
+function setLinks(chat: string, fn: (ls: GroupLink[]) => GroupLink[], done?: string) {
+  setChat(chat, (c) => ({ ...c, links: tidy(fn(c.links ?? [])), asks: c.asks?.filter((a) => a.id !== done) }))
+  saveChatsSoon()
+  mirror({ t: 'links', chat, links: state.chats[chat].links!, done })
+}
+/** People waiting for our approval who still aren't in. */
+export const waitingToJoin = (c: Chat) => (c.asks ?? []).filter((a) => !isGroupMember(c.id, a.id) && !isBlocked(a.id))
+
+/** Someone opened one of our links. A link we don't know gets no answer, so there's nothing to probe for. */
+function onJoin(from: string, p: Extract<Payload, { t: 'join' }>, ts: number) {
+  const c = Object.values(state.chats).find((c) => c.group && c.id.endsWith(`:${p.r}`) && c.links?.some((l) => l.k === p.k))
+  const l = c?.links?.find((l) => l.k === p.k)
+  if (!c?.group || !l || from === acct!.id) return
+  const answer = (s: 'wait' | 'no') => void deliver(from, { t: 'joined', r: p.r, s }).catch(() => {})
+  const inside = isGroupMember(c.id, from)
+  if (!inside && (!linkWorks(l, ts, from) || c.group.left || c.request || !manages(c.group, acct!.id) || (c.group.members.length >= MAX_GROUP && !c.group.members.includes(from)))) return answer('no')
+  // Whoever an admin removed doesn't walk back in through the same link.
+  const last = c.messages.findLast((m) => (m.sys?.k === 'add' || m.sys?.k === 'remove') && m.sys.who?.includes(from))
+  if (!inside && (l.ask || last?.sys?.k === 'remove')) {
+    if (!c.asks?.some((a) => a.id === from)) {
+      if (waitingToJoin(c).length >= MAX_ASKS) return answer('no')
+      setChat(c.id, (c) => ({ ...c, markedUnread: state.active === c.id ? c.markedUnread : true, asks: [...waitingToJoin(c), { id: from, k: l.k, ts }] }))
+      if (!state.people[from]?.username) void resolveName(from)
+      if (alertMode(c) === 'all') notify(c.id, tr('{name} asks to join', { name: personName(from) }))
+    }
+    return answer('wait')
+  }
+  setChat(c.id, (c) => ({ ...c, links: c.links!.map((x) => (x === l ? withUse(x, from) : x)) }))
+  // Every device of ours that's online gets this. They take turns, so only one of them signs.
+  admit(c.id, from, otherDevices().filter((d) => d < acct!.device).length * 5000)
+}
+const withUse = (l: GroupLink, who: string) => (l.used.includes(who) ? l : { ...l, used: [...l.used, who] })
+
+let admitting: Promise<unknown> = Promise.resolve()
+function admit(chat: string, who: string, delay = 0) {
+  admitting = admitting.then(async () => {
+    if (delay) await new Promise((done) => setTimeout(done, delay))
+    await waitFor(() => !state.sync) // the group may have changed meanwhile
+    const c = state.chats[chat]
+    const g = c?.group
+    if (!g || g.left) return
+    if (isGroupMember(chat, who)) {
+      // Already in, but they don't seem to know: the last update may be ours to repeat.
+      if (g.by === acct!.id) await deliver(who, { ...signedSnapshot(chat, c.name!, c.avatar, g), gh: g.hash })
+      return
+    }
+    if (g.gone?.includes(who)) await applyGroupChange(chat, { remove: [who] }, who) // they left, and that isn't signed yet
+    await updateGroup(chat, { add: [who] })
+  }).catch((e) => console.warn("couldn't let someone into the group", e))
+  return admitting
+}
+/** Let someone who's waiting in, or turn them away. */
+export async function answerAsk(chat: string, who: string, yes: boolean) {
+  const a = state.chats[chat]?.asks?.find((a) => a.id === who)
+  if (!a) return
+  setLinks(chat, (ls) => (yes ? ls.map((l) => (l.k === a.k ? withUse(l, who) : l)) : ls), who)
+  if (yes) return admit(chat, who)
+  await deliver(who, { t: 'joined', r: chat.slice(-22), s: 'no' }).catch(() => {})
+}
+
+/** Show what a group link leads to, or the group itself if we're in it. */
+export async function openJoinLink(j: JoinLink) {
+  const c = Object.values(state.chats).find((c) => c.group && !c.group.left && c.id.endsWith(`:${j.r}`))
+  if (c || j.by === state.me?.id) return c ? openChat(c.id) : toast(tr("You're no longer a member of this group."))
+  try {
+    await findPeer(j.by)
+    set({ joining: j })
+  } catch {
+    toast(tr("That invite link doesn't match any account"))
+  }
+}
+export const closeJoinLink = () => set({ joining: undefined })
+function setJoins(joins: Join[], tell = false) {
+  set({ joins })
+  void kv('joins', joins).catch(() => {})
+  if (tell) mirror({ t: 'joins', joins })
+}
+/** Asked from this device just now: open the group when it comes. */
+let askedHere = ''
+export async function joinGroup(j: JoinLink) {
+  if (isBlocked(j.by)) return toast(tr('You blocked {title}.', { title: personName(j.by) }))
+  askedHere = j.r
+  // Remembered first (our other devices too), so the group is expected when it arrives.
+  const before = state.joins
+  setJoins([...before.filter((x) => x.r !== j.r), { ...j, at: Date.now() }].slice(-50), true)
+  try {
+    await shareProfile(j.by)
+    await deliver(j.by, { t: 'join', r: j.r, k: j.k })
+  } catch (e) {
+    setJoins(state.joins.filter((x) => x.r !== j.r), true)
+    throw e
+  }
+}
+export const cancelJoin = (r: string) => setJoins(state.joins.filter((x) => x.r !== r), true)
+/** The group a link promised: from the admin we asked, and that very group. */
+function joined(from: string, id: string) {
+  const j = state.joins.find((j) => j.by === from && id.endsWith(`:${j.r}`))
+  if (!j) return false
+  setJoins(state.joins.filter((x) => x !== j))
+  if (askedHere === j.r && Date.now() - j.at < 15_000) setTimeout(() => state.chats[id] && openChat(id), 0) // still looking at it
+  return true
+}
+
 /** Leaving is its own message; the owner then signs a new member list without us. */
 export async function leaveGroup(id: string) {
   const left = await serial(async () => {
@@ -3085,7 +3315,7 @@ async function onGroup(from: string, p: GroupPacket, ts: number) {
     }
     if (!members.includes(me)) return
     if (from === me) return setChat(id, () => ({ id, messages: [sysMsg({ k: 'create', by: me, name }, ts)], unread: 0, group, awaiting: awaitingUpgrade(group), name, avatar }))
-    const request = !!deleted || !isTrusted(from)
+    const request = !joined(from, id) && (!!deleted || !isTrusted(from))
     if (request && requestFull(id)) return
     group.invitedBy = from
     setChat(id, () => ({ id, messages: [sysMsg({ k: 'add', by: from, who: [me] }, ts)], unread: 1, group, awaiting: awaitingUpgrade(group), name, avatar, request: request || undefined }))
@@ -3106,6 +3336,7 @@ async function onGroup(from: string, p: GroupPacket, ts: number) {
   // An explicit removal followed by an invitation restores participation. If we chose to
   // leave, stay out through intervening snapshots and ask before rejoining.
   const rejoin = added.includes(me)
+  const asked = rejoin && joined(from, id)
   group.departed = !c.recovering && !rejoin && (cur.departed || (!!cur.left && cur.members.includes(me)))
   group.left = !members.includes(me) || group.departed
   group.invitedBy = rejoin ? from : cur.invitedBy
@@ -3113,7 +3344,7 @@ async function onGroup(from: string, p: GroupPacket, ts: number) {
   const sys = c.recovering ? [sysMsg({ k: 'upgrade', by: from }, ts)] : groupEvents(c, group, name, from, ts, avatar)
   setChat(id, (chat) => ({
     ...chat, name, avatar, group, recovering: undefined, awaiting: awaitingUpgrade(group, chat),
-    request: (rejoin && cur.departed) || chat.request,
+    request: asked ? undefined : (rejoin && cur.departed) || chat.request,
     messages: requestFull(id) ? chat.messages : [...chat.messages, ...sys],
   }))
   added.forEach((m) => m !== me && !state.people[m] && resolveName(m))
@@ -3464,6 +3695,9 @@ export const answerSuggest = (chat: string, to: string, q: string, o: { l: strin
 
 export const attLabel = (a: Att) => ({ photo: tr('📷 Photo'), video: tr('🎬 Video'), voice: tr('🎤 Voice message'), audio: `🎵 ${a.name}`, file: `📎 ${a.name}`, sticker: tr('✨ Sticker'), videonote: tr('📹 Video message') })[a.kind]
 
+/** A message in a few words, for notifications and pins. */
+const msgLabel = (m: Msg) => (m.poll ? `📊 ${m.poll.q}` : m.text || (m.once ? tr('📷 View-once photo') : m.att ? attLabel(m.att) : ''))
+
 let warnedFull = 0
 function storageFull() {
   if (Date.now() - warnedFull < 600_000) return
@@ -3631,6 +3865,8 @@ async function handleSync(m: Arrival, dev: number, p: Payload) {
       if (Array.isArray(q.men)) msg.men = q.men.filter((x) => typeof x === 'string' && ID_RE.test(x)).slice(0, MAX_GROUP)
       const att = readAtt(q.att)
       if (att) msg.att = att
+      const once = readAtt(q.once)
+      if (once) (msg.once = once), (msg.text = '')
       if (q.poll && typeof q.poll === 'object' && Array.isArray(q.poll.o)) msg.poll = { q: str(q.poll.q, 300), o: q.poll.o.map((x) => str(x, 100)).slice(0, 10), multi: !!q.poll.multi }
       if (q.link && typeof q.link === 'object' && /^https?:\/\//.test(str(q.link.url, 2048))) msg.link = { url: str(q.link.url, 2048), title: str(q.link.title, 200) || undefined, desc: str(q.link.desc, 300) || undefined, site: str(q.link.site, 80) || undefined, img: imgUrl(q.link.img, 120_000) }
       Object.assign(msg, readBotParts(q))
@@ -3655,7 +3891,7 @@ async function handleSync(m: Arrival, dev: number, p: Payload) {
     } else if (q.t === 'delete') {
       const gone = state.chats[chat]?.messages.find((x) => x.id === q.id && x.mine)
       setChat(chat, (c) => ({ ...c, messages: c.messages.filter((x) => !(x.mine && x.id === q.id)) }))
-      releaseAtt(gone?.att)
+      releaseAtt(gone)
     } else if (q.t === 'vote' && Array.isArray(q.c)) {
       setChat(chat, (c) => ({ ...c, messages: c.messages.map((x) => (x.id === q.id && x.poll ? { ...x, votes: withVote(x.votes, 'me', q.c.map(Number).filter((i) => Number.isInteger(i) && i >= 0 && i < x.poll!.o.length)) } : x)) }))
     } else if (q.t === 'timer') {
@@ -3667,7 +3903,7 @@ async function handleSync(m: Arrival, dev: number, p: Payload) {
         setChat(chat, (c) => ({
           ...c,
           pins: q.on ? [...(c.pins ?? []).filter((x) => x !== q.id), q.id] : (c.pins ?? []).filter((x) => x !== q.id),
-          messages: q.on ? [...c.messages, sysMsg({ k: 'pin', by: me, name: target.text.slice(0, 60) || attLabel(target.att!) }, m.ts)] : c.messages,
+          messages: q.on ? [...c.messages, sysMsg({ k: 'pin', by: me, name: msgLabel(target).slice(0, 60) }, m.ts)] : c.messages,
         }))
     } else if (q.t === 'thread') {
       onThread(chat, me, q, m.ts)
@@ -3726,6 +3962,16 @@ async function handleSync(m: Arrival, dev: number, p: Payload) {
     // Linked before wrap keys existed: this is where we get ours (it never changes afterwards).
     if (!myWk && isWk(p.wk)) myWk = p.wk
     await saveMeta()
+  } else if (p.t === 'opened' && okChat(p.chat)) {
+    const m = findMessage(p.chat, p.id)
+    if (m?.once && !m.mine) releaseAtt(m), patchMsg(p.chat, m.id, { once: true })
+  } else if (p.t === 'links' && okChat(p.chat) && state.chats[p.chat]?.group) {
+    setChat(p.chat, (c) => ({ ...c, links: mergeLinks(c.links, p.links), asks: c.asks?.filter((a) => a.id !== p.done) }))
+  } else if (p.t === 'joins') {
+    setJoins(readJoins(p.joins))
+  } else if (p.t === 'folders') {
+    const at = Number(p.at)
+    if (at > ((await kv<Folders>('folders'))?.at ?? 0)) await keepFolders(readFolders(p.folders), Math.min(at, Date.now()))
   } else if (p.t === 'chatmeta' && okChat(p.chat) && state.chats[p.chat]) {
     const chat = p.chat
     if (p.deleted) await forgetChat(state.chats[chat])
@@ -3748,6 +3994,17 @@ async function handleSync(m: Arrival, dev: number, p: Payload) {
 async function handlePayload(m: Arrival, from: string, dev: number, decoded: Payload) {
   // The peer is a trust boundary too: everything below is validated and size-capped.
   const p = decoded
+  if (p.t === 'join') {
+    if (typeof p.r === 'string' && typeof p.k === 'string') onJoin(from, p, m.ts)
+    return saveChats()
+  }
+  if (p.t === 'joined') {
+    const j = state.joins.find((j) => j.by === from && j.r === p.r)
+    if (!j) return
+    setJoins(p.s === 'wait' ? state.joins.map((x) => (x === j ? { ...j, wait: true } : x)) : state.joins.filter((x) => x !== j))
+    if (p.s !== 'wait') toast(tr("You can't join {name} with that link", { name: j.name || tr('Group') }))
+    return
+  }
   let chat = from
   if (p.g !== undefined) {
     if (typeof p.g !== 'string' || !GID_RE.test(p.g)) return
@@ -3845,6 +4102,9 @@ async function handlePayload(m: Arrival, from: string, dev: number, decoded: Pay
       }
       const att = readAtt(p.att)
       if (att) msg.att = att
+      const once = readAtt(p.once)
+      // (A bot can't open one: it gets the text older apps show.)
+      if (once?.kind === 'photo' && !bot?.message) (msg.once = { ...once, thumb: undefined }), (msg.text = '')
       if (p.poll && typeof p.poll === 'object' && Array.isArray(p.poll.o)) {
         const o = p.poll.o.map((x) => str(x, 100).trim()).filter(Boolean).slice(0, 10)
         const q = str(p.poll.q, 300).trim()
@@ -3868,7 +4128,7 @@ async function handlePayload(m: Arrival, from: string, dev: number, decoded: Pay
       if (th) msg.th = th
       // "Only you can see this": in a group, a message sent to us alone.
       if (p.only && inGroup) msg.only = state.me!.id
-      if (msg.text || msg.att || msg.poll) {
+      if (msg.text || msg.att || msg.poll || msg.once) {
         const c0 = state.chats[chat]
         const alert = messageAlert(c0, msg)
         setChat(chat, (c) => ({
@@ -3892,7 +4152,7 @@ async function handlePayload(m: Arrival, from: string, dev: number, decoded: Pay
         }
         if (!m.replay && !viewing && alert) {
           if (state.settings.sounds && !(pushOn && document.hidden)) chime()
-          const body = msg.poll ? `📊 ${msg.poll.q}` : msg.text || attLabel(att!)
+          const body = msgLabel(msg)
           notify(chat, inGroup ? `${personName(from)}: ${body}` : body)
         }
         bot?.message?.(chat, msg, from)
@@ -3913,6 +4173,8 @@ async function handlePayload(m: Arrival, from: string, dev: number, decoded: Pay
       const read = state.chats[chat].messages.filter((x) => x.mine && ids.has(x.id) && (!inGroup || x.rc?.[from] === 'read')).map((x) => x.id)
       if (read.length) bot.read(chat, read, from)
     }
+  } else if (p.t === 'opened' && known && !inGroup) {
+    if (typeof p.id === 'string' && findMessage(chat, p.id)?.mine) updateMessage(chat, p.id, (x) => (x.once ? { ...x, once: true } : x))
   } else if (p.t === 'typing' && !m.replay && known && !state.chats[chat].request) {
     setChat(chat, (c) => ({ ...c, typing: { by: from, until: Date.now() + 5000 } }))
     setTimeout(() => set({ chats: { ...state.chats } }), 5100)
@@ -3932,7 +4194,7 @@ async function handlePayload(m: Arrival, from: string, dev: number, decoded: Pay
       unread: gone && !gone.seen ? Math.max(0, c.unread - 1) : c.unread,
       mentions: gone?.mentionsMe && !gone.seen ? Math.max(0, (c.mentions ?? 0) - 1) : c.mentions,
     }))
-    releaseAtt(gone?.att)
+    releaseAtt(gone)
     bot?.deleted?.(chat, p.id, from)
   } else if (p.t === 'thread' && known) {
     onThread(chat, from, p, m.ts)
@@ -3980,7 +4242,7 @@ async function handlePayload(m: Arrival, from: string, dev: number, decoded: Pay
       setChat(chat, (c) => ({
         ...c,
         pins: p.on ? [...(c.pins ?? []).filter((x) => x !== p.id), p.id] : (c.pins ?? []).filter((x) => x !== p.id),
-        messages: p.on ? [...c.messages, sysMsg({ k: 'pin', by: from, name: target.text.slice(0, 60) || attLabel(target.att!) }, m.ts)] : c.messages,
+        messages: p.on ? [...c.messages, sysMsg({ k: 'pin', by: from, name: msgLabel(target).slice(0, 60) }, m.ts)] : c.messages,
       }))
   } else if (p.t === 'akreq') {
     // Not awaited: we're inside the receive queue.
@@ -4098,12 +4360,13 @@ document.addEventListener('visibilitychange', () => state.active && markRead(sta
 // Disappearing messages vanish (with their attachments) once their deadline passes.
 // ponytail: scans every message each second; index deadlines if histories get huge.
 setInterval(() => {
+  sendDue()
   const now = Date.now()
   for (const c of Object.values(state.chats)) {
     if (!c.messages.some((m) => m.exp && m.exp <= now)) continue
     const gone = c.messages.filter((m) => m.exp && m.exp <= now)
     setChat(c.id, (c) => ({ ...c, messages: c.messages.filter((m) => !(m.exp && m.exp <= now)), pins: c.pins?.filter((p) => !gone.some((g) => g.id === p)) }))
-    gone.forEach((m) => releaseAtt(m.att))
+    gone.forEach(releaseAtt)
     saveChatsSoon()
   }
 }, 1000)

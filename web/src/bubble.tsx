@@ -1,6 +1,7 @@
 // Message rendering: bubbles, attachments (photo, video, voice, audio, any file), viewers.
 import { tr, trn } from './i18n'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import * as fog from './fog'
 import { attLabel, chatTitle, msgStatus, personName, timerLabel, useFog, type Chat, type LinkPreview, type Msg } from './fog'
 import { fmtDur as dur } from './media'
@@ -21,7 +22,7 @@ const plain = (t: string) => t.replace(/```/g, '').replace(/(^|[^\p{L}\p{N}])([*
 // Previews show a line or three, so only the start is cleaned up: the patterns above aren't linear on
 // a hostile 64 KB message, and the chat list renders this for every chat.
 const flat = (m: Msg) => (m.md ? mdPlain(m.text.slice(0, 600)) : plain(m.text.slice(0, 600))).replace(/\s*\n\s*/g, ' ')
-export const snippet = (m: Msg) => (m.sys ? sysText(m) : m.poll ? `📊 ${m.poll.q}` : m.att ? (m.text ? `${attLabel(m.att).split(' ')[0]} ${flat(m)}` : attLabel(m.att)) : flat(m))
+export const snippet = (m: Msg) => (m.sys ? sysText(m) : m.once ? tr('📷 View-once photo') : m.poll ? `📊 ${m.poll.q}` : m.att ? (m.text ? `${attLabel(m.att).split(' ')[0]} ${flat(m)}` : attLabel(m.att)) : flat(m))
 
 export function sysText(m: Msg) {
   const s = m.sys!
@@ -367,7 +368,7 @@ export function Bubble(props: BubbleProps) {
   // Media fetches itself as it scrolls into view, but not in a message request (that waits for a tap)
   // and not when it's big.
   const auto = !chat.request && (a?.size ?? 0) < 15_000_000
-  const big = (!a && !m.reply && !m.fwd && !m.link && isEmojiOnly(m.text)) || (a?.kind === 'sticker' && !m.text && !m.reply)
+  const big = (!a && !m.once && !m.reply && !m.fwd && !m.link && isEmojiOnly(m.text)) || (a?.kind === 'sticker' && !m.text && !m.reply)
   const counts = new Map<string, number>()
   for (const e of Object.values(m.re ?? {})) counts.set(e, (counts.get(e) ?? 0) + 1)
   // A photo/video with nothing else is shown as the media itself, shaped like a bubble (no fill, no tail).
@@ -417,6 +418,7 @@ export function Bubble(props: BubbleProps) {
   const meta = (
     <span className={`flex flex-wrap items-center justify-end gap-1 text-[11.5px] whitespace-nowrap ${m.mine ? 'text-out-meta' : 'text-muted'}`} title={fullDate(m.ts)}>
       {m.ttl && <Icon name="timer" className="size-3.5" />}
+      {m.quiet && m.mine && <span title={tr('Sent without sound')}><Icon name="bellOff" className="size-3.5" /><span className="sr-only">{tr('Sent without sound')}</span></span>}
       {m.only && <span title={tr("The sender says they sent this to you alone. Fog can't check what they sent anyone else.")}>{m.mine ? tr('private') : tr('to you')}</span>}
       {m.edited && <span>{tr('edited')}</span>}
       {fmtTime(m.ts)}
@@ -477,6 +479,7 @@ export function Bubble(props: BubbleProps) {
             )}
           </div>
         )}
+        {m.once && <Once m={m} chat={chat.id} meta={meta} selecting={selecting} />}
         {m.poll && <PollView m={m} chat={chat} meta={meta} />}
         {m.link && !big && <LinkCard l={m.link} mine={m.mine} />}
         {a?.kind === 'voice' && <Voice a={a} mine={m.mine} meta={m.text ? null : meta} />}
@@ -489,7 +492,7 @@ export function Bubble(props: BubbleProps) {
               <span className="rounded-full bg-black/25 px-2 py-0.5 backdrop-blur-sm [&_*]:!text-white">{meta}</span>
             </div>
           </div>
-        ) : m.text || m.card ? (
+        ) : !m.once && (m.text || m.card) ? (
           <div className={`text-msg relative flow-root px-3 pt-1.5 pb-1.5 break-words ${m.md ? '' : 'whitespace-pre-wrap'}`}>
             {m.card ? (
               <div className="my-0.5 border-l-[3px] pl-2.5" style={{ borderColor: m.card.color ?? 'currentColor' }}>
@@ -833,6 +836,63 @@ export function Quote({ m, chat, mine }: { m?: Msg; chat: Chat; mine: boolean })
         <span className="block truncate opacity-80">{m ? snippet(m) : tr('Deleted message')}</span>
       </span>
     </button>
+  )
+}
+
+// ---------- view-once photos ----------
+function Once({ m, chat, meta, selecting }: { m: Msg; chat: string; meta: ReactNode; selecting: boolean }) {
+  const [url, setUrl] = useState<string | null>(null)
+  const opened = m.once === true
+  const t = useTransfer(opened ? '' : (m.once as Att).lid)
+  const open = async () => {
+    const u = await fog.openOnce(chat, m.id).catch(() => null)
+    if (u) setUrl(u)
+  }
+  const sub = opened ? null : m.mine ? tr('They can open it once') : t?.err ? (goneText(t) ?? tr('Download failed. Tap to try again.')) : tr('You can open it once')
+  return (
+    <div className="px-2 pt-2 pb-1.5">
+      <button
+        onClick={() => !selecting && void open()}
+        disabled={opened || m.mine || (!!t && !t.err)}
+        className="flex min-w-52 items-center gap-3 rounded-xl p-1 text-left enabled:hover:bg-black/5 dark:enabled:hover:bg-white/5"
+      >
+        <span className={`grid size-11 shrink-0 place-items-center rounded-full ${opened ? 'border-2 border-dashed border-current/30 opacity-60' : m.mine ? 'bg-black/10' : 'bg-lamp text-lamp-ink'}`}>
+          {t && !t.err ? <Spinner /> : <Icon name={opened ? 'check' : 'eye'} className="size-5" />}
+        </span>
+        <span className="min-w-0">
+          <span className={`block font-semibold ${opened ? 'opacity-60' : ''}`}>{opened ? tr('Opened') : m.mine ? tr('View-once photo') : tr('View photo')}</span>
+          {sub && <span className="block text-[13px] opacity-70">{sub}</span>}
+        </span>
+      </button>
+      <div className="flex justify-end px-1">{meta}</div>
+      {url && <OnceViewer url={url} onClose={() => setUrl(null)} />}
+    </div>
+  )
+}
+
+function OnceViewer({ url, onClose }: { url: string; onClose: () => void }) {
+  const close = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    close.current?.focus()
+    const key = (e: KeyboardEvent) => e.key === 'Escape' && (e.stopPropagation(), onClose())
+    window.addEventListener('keydown', key, true)
+    return () => {
+      window.removeEventListener('keydown', key, true)
+      URL.revokeObjectURL(url)
+    }
+  }, [])
+  // Outside the bubble: a press there opens the message's menu or starts a swipe to reply.
+  return createPortal(
+    <div className="fade-in fixed inset-0 z-50 bg-black text-white" role="dialog" aria-modal aria-label={tr('View-once photo')} onContextMenu={(e) => e.preventDefault()}>
+      <img src={url} alt={tr('View-once photo')} draggable={false} className="size-full object-contain select-none [-webkit-touch-callout:none]" />
+      <header className="absolute inset-x-0 top-0 flex items-center gap-3 bg-gradient-to-b from-black/70 to-transparent p-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-8">
+        <p className="min-w-0 flex-1 px-2 text-sm text-white/80">{tr("Once you close this photo, you can't open it again.")}</p>
+        <button ref={close} onClick={onClose} aria-label={tr('Close')} className="grid size-10 place-items-center rounded-full hover:bg-white/10">
+          <Icon name="close" />
+        </button>
+      </header>
+    </div>,
+    document.body,
   )
 }
 

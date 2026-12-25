@@ -911,6 +911,7 @@ function Main() {
   useEffect(() => {
     if (!lockPrompted) db.lockEnabled().then((on) => (on ? fog.updateSettings({ lockPrompted: true }) : setProtect('ask')))
   }, [])
+  const joining = useFog((s) => s.joining)
   const shared = useFog((s) => s.shared)
   useEffect(() => {
     const take = () => void fog.takeShared()
@@ -991,6 +992,7 @@ function Main() {
       )}
       {deleting && <DeleteChatDialog chat={deleting} onClose={() => setDeleteId(undefined)} />}
       {active && info && <ChatInfo key={active} id={active} onClose={() => setInfo(false)} />}
+      {joining && <JoinDialog key={joining.k} j={joining} />}
       {protect === 'ask' && (
         <Dialog
           title={tr('Protect Fog on this device')}
@@ -1043,7 +1045,10 @@ function Sidebar({
   const conn = useFog((s) => s.conn)
   const [filter, setFilter] = useState('')
   const q = filter.trim().toLowerCase()
-  const list = sortedChats(chats).filter((c) => !c.request && (q ? chatTitle(c, people[c.id]).toLowerCase().includes(q) || people[c.id]?.username?.includes(q) : !c.archived))
+  const [folderId, setFolder] = useState<string>()
+  const folder = useFog((s) => s.folders.find((f) => f.id === folderId))
+  const joins = useFog((s) => s.joins)
+  const list = sortedChats(chats).filter((c) => !c.request && (q || !folder || folder.chats.includes(c.id)) && (q ? chatTitle(c, people[c.id]).toLowerCase().includes(q) || people[c.id]?.username?.includes(q) : !c.archived))
   const archived = Object.values(chats).filter((c) => c.archived && !c.request)
   const requests = Object.values(chats).filter((c) => c.request)
   const [hits, more] = useMemo(() => {
@@ -1123,6 +1128,7 @@ function Sidebar({
       <InboxProgress />
       <DirectoryWarning />
       {!q && <ReleaseHint />}
+      {!q && <FolderTabs value={folder?.id} onPick={setFolder} />}
       <nav
         className="scroll-thin flex-1 overflow-y-auto px-2 pb-24 md:min-w-[280px]"
         aria-label={tr('Chats')}
@@ -1137,7 +1143,7 @@ function Sidebar({
         }}
       >
         {q && list.length > 0 && <p className="px-3 pt-2 pb-1 text-sm font-semibold text-muted">{tr('Chats')}</p>}
-        {!q && requests.length > 0 && (
+        {!q && !folder && requests.length > 0 && (
           <button onClick={onRequests} className="flex w-full items-center gap-3 rounded-2xl p-2.5 text-left transition hover:bg-hover">
             <span className="grid size-[54px] shrink-0 place-items-center rounded-full bg-lamp/20 text-lamp">
               <Icon name="inbox" />
@@ -1149,7 +1155,7 @@ function Sidebar({
             <span className="grid h-5 min-w-5 place-items-center rounded-full bg-lamp px-1.5 text-xs font-bold text-lamp-ink">{requests.length}</span>
           </button>
         )}
-        {!q && archived.length > 0 && (
+        {!q && !folder && archived.length > 0 && (
           <button onClick={onArchived} className="flex w-full items-center gap-3 rounded-2xl p-2.5 text-left transition hover:bg-hover">
             <span className="grid size-[54px] shrink-0 place-items-center rounded-full bg-raised text-muted">
               <Icon name="archive" />
@@ -1161,9 +1167,20 @@ function Sidebar({
             {archived.some((c) => c.unread) && <span className="grid h-5 min-w-5 place-items-center rounded-full bg-muted/40 px-1.5 text-xs font-bold text-ink">{archived.reduce((n, c) => n + c.unread, 0)}</span>}
           </button>
         )}
+        {!q && !folder && joins.map((j) => (
+          <div key={j.r} className="flex items-center gap-3 rounded-2xl p-2.5">
+            <span className="grid size-[54px] shrink-0 place-items-center rounded-full bg-raised text-muted"><Icon name="users" /></span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate font-semibold">{j.name || tr('Group')}</span>
+              <span className="block truncate text-[15px] text-muted">{j.wait ? tr('Waiting for an admin to let you in') : tr('Waiting for {name}', { name: personName(j.by, people[j.by]) })}</span>
+            </span>
+            <IconButton icon="close" label={tr('Stop waiting for {name}', { name: j.name || tr('Group') })} onClick={() => fog.cancelJoin(j.r)} />
+          </div>
+        ))}
         {list.map((c) => (
           <ChatRow key={c.id} chat={c} active={c.id === active} />
         ))}
+        {!q && folder && !list.length && <p className="px-6 pt-12 text-center text-muted">{tr('No chats in this folder. Hold or right-click a chat to add it.')}</p>}
         {hits.length > 0 && (
           <>
             <p className="px-3 pt-4 pb-1 text-sm font-semibold text-muted">{tr('Messages')}</p>
@@ -1194,7 +1211,7 @@ function Sidebar({
         )}
         {more > 0 && <p className="px-3 pt-2 pb-4 text-center text-sm text-muted">{trn(more, '1 older match. Add another word to narrow it down.', '{n} older matches. Add another word to narrow it down.')}</p>}
         {q && !list.length && !hits.length && <p className="px-6 pt-12 text-center text-muted">{tr('No chats or messages match “{filter}”.', { filter })}</p>}
-        {!q && !list.length && !archived.length && !requests.length && (
+        {!q && !folder && !list.length && !archived.length && !requests.length && !joins.length && (
           <div className="px-6 pt-16 text-center">
             <div className="mx-auto grid size-20 place-items-center rounded-full bg-raised text-muted">
               <Icon name="pencil" className="size-8" />
@@ -1216,6 +1233,131 @@ function Sidebar({
         <Icon name="pencil" />
       </button>
     </>
+  )
+}
+
+/** Folders above the chat list, once you have one. Hold or right-click one to change it. */
+function FolderTabs({ value, onPick }: { value?: string; onPick: (id?: string) => void }) {
+  const folders = useFog((s) => s.folders)
+  const chats = useFog((s) => s.chats)
+  const [menu, setMenu] = useState<{ at: MenuAt; id: string } | null>(null)
+  const [edit, setEdit] = useState<fog.Folder | 'new' | null>(null)
+  const over = useRef('')
+  const press = usePressMenu((at) => over.current && setMenu({ at, id: over.current }))
+  if (!folders.length) return null
+  const tabs = [{ id: '', name: tr('All'), n: 0 }, ...folders.map((f) => ({ ...f, n: f.chats.reduce((n, id) => n + (chats[id] ? fog.badgeCount(chats[id]) : 0), 0) }))]
+  const target = menu && folders.find((f) => f.id === menu.id)
+  return (
+    <div className="scroll-thin flex shrink-0 gap-1.5 overflow-x-auto px-3 pb-2 md:min-w-[280px]" role="group" aria-label={tr('Folders')}>
+      {tabs.map((f) => {
+        const on = (value ?? '') === f.id
+        return (
+          <button
+            key={f.id}
+            aria-pressed={on}
+            onClick={() => !menu && onPick(f.id || undefined)}
+            {...press}
+            onPointerDown={(e) => ((over.current = f.id), press.onPointerDown(e))}
+            onContextMenu={(e) => ((over.current = f.id), press.onContextMenu(e))}
+            className={`flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-sm font-semibold transition select-none ${on ? 'bg-lamp/20 text-ink' : 'text-muted hover:bg-hover hover:text-ink'}`}
+          >
+            <span className="max-w-40 truncate">{f.name}</span>
+            {f.n > 0 && <span className="grid h-5 min-w-5 place-items-center rounded-full bg-lamp px-1.5 text-xs font-bold text-lamp-ink" aria-label={tr('{n} unread', { n: f.n })}>{f.n}</span>}
+          </button>
+        )
+      })}
+      {folders.length < fog.MAX_FOLDERS && <IconButton icon="plus" label={tr('New folder')} onClick={() => setEdit('new')} className="!size-9" />}
+      {menu && target && (
+        <Menu at={menu.at} onClose={() => setMenu(null)}>
+          <MenuItem icon="pencil" label={tr('Edit folder')} onClick={() => (setEdit(target), setMenu(null))} />
+          <MenuItem icon="trash" label={tr('Delete folder')} danger onClick={() => (fog.setFolders(folders.filter((f) => f !== target)), setMenu(null), fog.toast(tr('Folder deleted. Its chats are still here.')))} />
+        </Menu>
+      )}
+      {edit && <FolderDialog folder={edit === 'new' ? undefined : edit} onClose={() => setEdit(null)} />}
+    </div>
+  )
+}
+
+const CheckMark = ({ on }: { on: boolean }) => (
+  <span className={`grid size-6 shrink-0 place-items-center rounded-full border-2 transition ${on ? 'border-lamp bg-lamp text-lamp-ink' : 'border-muted/50'}`}>{on && <Icon name="check" className="size-4" />}</span>
+)
+
+/** Make a folder (starting with one chat, maybe), or change its name and chats. */
+function FolderDialog({ folder, add, onClose }: { folder?: fog.Folder; add?: string; onClose: () => void }) {
+  const chats = useFog((s) => s.chats)
+  const people = useFog((s) => s.people)
+  const [name, setName] = useState(folder?.name ?? '')
+  const [picked, setPicked] = useState(folder?.chats ?? (add ? [add] : []))
+  const list = useMemo(() => sortedChats(chats).filter((c) => !c.request), [])
+  const ok = !!name.trim()
+  const save = () => {
+    const next = { id: folder?.id ?? crypto.randomUUID(), name: name.trim(), chats: picked }
+    const all = fog.getState().folders
+    fog.setFolders(folder ? all.map((f) => (f.id === folder.id ? next : f)) : [...all, next])
+    onClose()
+  }
+  return (
+    <Dialog
+      title={folder ? tr('Edit folder') : tr('New folder')}
+      onClose={onClose}
+      actions={
+        <>
+          <Button kind="ghost" onClick={onClose}>{tr('Cancel')}</Button>
+          <Button disabled={!ok} onClick={save}>{tr('Save')}</Button>
+        </>
+      }
+    >
+      <input
+        autoFocus
+        value={name}
+        maxLength={30}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => e.key === 'Enter' && ok && save()}
+        placeholder={tr('Folder name')}
+        aria-label={tr('Folder name')}
+        className="h-12 w-full rounded-xl border border-line bg-raised px-4 text-base text-ink outline-none focus:border-lamp"
+      />
+      <div className="scroll-thin -mx-2 mt-2 max-h-[45dvh] overflow-y-auto text-ink">
+        {list.map((c) => {
+          const on = picked.includes(c.id)
+          const title = chatTitle(c, people[c.id])
+          return (
+            <button key={c.id} role="checkbox" aria-checked={on} onClick={() => setPicked(on ? picked.filter((x) => x !== c.id) : [...picked, c.id])} className="flex w-full items-center gap-3 rounded-xl px-2 py-1.5 text-left transition hover:bg-hover">
+              <Avatar id={c.id} name={title} src={chatAvatar(c, people[c.id])} size={38} />
+              <span className="min-w-0 flex-1 truncate">{title}</span>
+              <CheckMark on={on} />
+            </button>
+          )
+        })}
+      </div>
+    </Dialog>
+  )
+}
+
+/** Which folders a chat is in. */
+function ChatFolders({ id, onClose }: { id: string; onClose: () => void }) {
+  const folders = useFog((s) => s.folders)
+  const [make, setMake] = useState(!folders.length)
+  if (make) return <FolderDialog add={id} onClose={onClose} />
+  return (
+    <Dialog title={tr('Folders')} onClose={onClose} actions={<Button onClick={onClose}>{tr('Done')}</Button>}>
+      <div className="-mx-2 text-ink">
+        {folders.map((f) => {
+          const on = f.chats.includes(id)
+          return (
+            <button key={f.id} role="checkbox" aria-checked={on} onClick={() => fog.setFolders(folders.map((x) => (x !== f ? x : { ...f, chats: on ? f.chats.filter((c) => c !== id) : [...f.chats, id] })))} className="flex w-full items-center gap-3 rounded-xl px-2 py-2.5 text-left transition hover:bg-hover">
+              <span className="min-w-0 flex-1 truncate">{f.name}</span>
+              <CheckMark on={on} />
+            </button>
+          )
+        })}
+        {folders.length < fog.MAX_FOLDERS && (
+          <button onClick={() => setMake(true)} className="flex w-full items-center gap-3 rounded-xl px-2 py-2.5 text-left font-semibold text-lamp transition hover:bg-hover">
+            <Icon name="plus" className="size-5" />{tr('New folder')}
+          </button>
+        )}
+      </div>
+    </Dialog>
   )
 }
 
@@ -1320,6 +1462,7 @@ function ChatRow({ chat, active, compact }: { chat: Chat; active: boolean; compa
   const muted = mode === 'mute'
   const quiet = muted || (mode === 'mentions' && !chat.mentions)
   const [muteDialog, setMuteDialog] = useState(false)
+  const [foldering, setFoldering] = useState(false)
   const who = last && !last.sys && chat.group ? (last.mine ? tr('You') : personName(last.from ?? '', people[last.from ?? ''])) : null
   if (compact)
     return (
@@ -1390,11 +1533,13 @@ function ChatRow({ chat, active, compact }: { chat: Chat; active: boolean; compa
           {!chat.archived && <MenuItem icon={chat.pinned ? 'unpin' : 'pin'} label={chat.pinned ? tr('Unpin') : tr('Pin to top')} onClick={() => (fog.pinChat(chat.id, !chat.pinned), setMenu(null))} />}
           <MenuItem icon={unread ? 'check' : 'unread'} label={unread ? tr('Mark as read') : tr('Mark as unread')} onClick={() => (fog.markUnread(chat.id, !unread), setMenu(null))} />
           {chat.group ? <MenuItem icon="bell" label={tr('Notifications')} onClick={() => (setMuteDialog(true), setMenu(null))} /> : chat.id !== SAVED && <MenuItem icon={muted ? 'bell' : 'bellOff'} label={muted ? tr('Unmute') : tr('Mute')} onClick={() => (muted ? fog.muteChat(chat.id, 0) : setMuteDialog(true), setMenu(null))} />}
+          {!chat.request && <MenuItem icon="folder" label={tr('Add to folder')} onClick={() => (setFoldering(true), setMenu(null))} />}
           <MenuItem icon="archive" label={chat.archived ? tr('Unarchive') : tr('Archive')} onClick={() => (fog.archiveChat(chat.id, !chat.archived), setMenu(null), fog.toast(chat.archived ? tr('Chat unarchived') : tr('Chat archived')))} />
           <MenuItem icon="trash" label={chat.group && !chat.group.left ? tr('Leave and delete') : tr('Delete chat')} danger onClick={() => (setDel(true), setMenu(null))} />
         </Menu>
       )}
       {del && <DeleteChatDialog chat={chat} onClose={() => setDel(false)} />}
+      {foldering && <ChatFolders id={chat.id} onClose={() => setFoldering(false)} />}
       {muteDialog && (chat.group ? <GroupNotifications chat={chat} onClose={() => setMuteDialog(false)} /> : <MuteDialog id={chat.id} onClose={() => setMuteDialog(false)} />)}
     </>
   )
@@ -1580,11 +1725,10 @@ function DeleteChatDialog({ chat, onClose }: { chat: Chat; onClose: () => void }
 // ---------- settings ----------
 function WhatsNew({ onClose }: { onClose: () => void }) {
   const updates = [
-    ['image', tr('Photo backup'), tr('Keep photos and voice messages in your backup, not just the last 45 days. On your main device, turn it on in Settings → Chat backup.')],
-    ['bell', tr('Notifications while Fog is closed'), tr("Using Fog in a browser? It can now tell you about new messages while it's closed. Turn it on in Settings → Notifications.")],
-    ['phone', tr('Calls that reconnect'), tr('If your connection drops or you switch networks, Fog tries to bring the call back instead of ending it.')],
-    ['text', tr('Fog in more languages'), tr('German, Spanish, French and Brazilian Portuguese. Choose yours in Settings → Appearance.')],
-    ['link', tr('Choose your server'), tr('In the desktop and phone apps, you can pick another Fog server before you create an account.')],
+    ['link', tr('Group invite links'), tr('Share a link or QR code to a group, with an end date, a limit or approval. Admins make them in Group info → Invite links.')],
+    ['folder', tr('Chat folders'), tr('Sort your chats into folders like Work or Family. Hold or right-click a chat to add it to one.')],
+    ['timer', tr('Scheduled and silent messages'), tr('Hold or right-click Send to pick a time, or to send without a sound. Scheduled messages wait on this device until Fog is open.')],
+    ['eye', tr('View-once photos'), tr("Send a photo that can be opened just once. Screenshots are still possible.")],
   ]
   return (
     <Dialog title={tr('What’s new in Fog {version}', { version: fog.RELEASE })} onClose={onClose} actions={<Button onClick={onClose}>{tr('Got it')}</Button>}>
@@ -1599,7 +1743,7 @@ function WhatsNew({ onClose }: { onClose: () => void }) {
           </div>
         ))}
       </div>
-      <p className="mt-4 rounded-2xl bg-raised px-3 py-2.5 text-sm">{tr('Update Fog on all your devices.')}{' '}{tr('Photo backup and browser notifications are off until you turn them on. Our updated Privacy Policy explains what the server stores for each.')}{' '}<PolicyLink path="/privacy/">{tr('Privacy Policy')}</PolicyLink></p>
+      <p className="mt-4 rounded-2xl bg-raised px-3 py-2.5 text-sm">{tr('Update Fog on all your devices.')}{' '}{tr('People on an older version see a note to update instead of a view-once photo.')}</p>
     </Dialog>
   )
 }
@@ -1672,7 +1816,7 @@ function ReleaseHint({ compact = false }: { compact?: boolean }) {
             <Icon name="sparkle" className="size-5 shrink-0 text-lamp" />
             <span className="min-w-0">
               <span className="block truncate text-sm font-semibold">{label}</span>
-              <span className="block truncate text-sm text-muted">{tr('Photo backup, more languages and more')}</span>
+              <span className="block truncate text-sm text-muted">{tr('Group invite links, chat folders and more')}</span>
             </span>
           </button>
           <IconButton icon="close" label={tr('Dismiss release notes')} onClick={dismiss} className="size-9 shrink-0" />
@@ -2384,7 +2528,11 @@ function NewChat({ onClose, onGroup }: { onClose: () => void; onGroup: () => voi
                 <Icon name="search" className="size-5 text-muted" />
                 <input
                   value={q}
-                  onChange={(e) => setQ(e.target.value)}
+                  onChange={(e) => {
+                    const join = fog.readJoinUrl(e.target.value)
+                    if (join) return void fog.openJoinLink(join), close()
+                    setQ(e.target.value)
+                  }}
                   autoFocus
                   spellCheck={false}
                   autoCapitalize="none"
@@ -2436,6 +2584,8 @@ function NewChat({ onClose, onGroup }: { onClose: () => void; onGroup: () => voi
               <ScanDialog
                 onClose={() => setDialog('none')}
                 onCode={async (raw) => {
+                  const join = fog.readJoinUrl(raw)
+                  if (join) return void fog.openJoinLink(join), close(), null
                   const id = /#add=([A-Za-z0-9_-]{43})/.exec(raw)?.[1]
                   if (!id) return tr("That isn't a Fog invite code.")
                   try {
@@ -2464,16 +2614,30 @@ const canScan = typeof navigator !== 'undefined' && !!navigator.mediaDevices?.ge
 function ShareDialog({ onClose }: { onClose: () => void }) {
   const me = useFog((s) => s.me)!
   const profile = useFog((s) => s.profile)
-  const link = fog.inviteLink()
-  const qr = useMemo(() => `data:image/svg+xml;utf8,${encodeURIComponent(renderSVG(link, { ecc: 'H', border: 2, blackColor: '#15202b', whiteColor: '#ffffff' }))}`, [link])
+  return (
+    <LinkDialog
+      title={tr('Add me on Fog')}
+      link={fog.inviteLink()}
+      name={profile.name || (me.username ? `@${me.username}` : shortId(me.id))}
+      sub={me.username && profile.name ? `@${me.username}` : undefined}
+      note={tr('Scanning this opens a chat with you. It only contains your public account ID.')}
+      onClose={onClose}
+    />
+  )
+}
+
+/** A link as a QR code, to scan, share or copy. */
+function LinkDialog({ title, link, name, sub, note, onClose }: { title: string; link: string; name: string; sub?: string; note: string; onClose: () => void }) {
+  // The logo covers some of the code, so it needs error correction; a long link needs bigger squares more.
+  const qr = useMemo(() => `data:image/svg+xml;utf8,${encodeURIComponent(renderSVG(link, { ecc: link.length > 120 ? 'M' : 'H', border: 2, blackColor: '#15202b', whiteColor: '#ffffff' }))}`, [link])
   return (
     <Dialog
-      title={tr('Add me on Fog')}
+      title={title}
       onClose={onClose}
       actions={
         <>
           {navigator.share && (
-            <Button kind="ghost" onClick={() => navigator.share({ title: tr('Add me on Fog'), url: link }).catch(() => {})}>
+            <Button kind="ghost" onClick={() => navigator.share({ title, url: link }).catch(() => {})}>
               {tr('Share')}
             </Button>
           )}
@@ -2484,12 +2648,119 @@ function ShareDialog({ onClose }: { onClose: () => void }) {
       <div className="mt-2 flex flex-col items-center">
         <div className="relative rounded-3xl bg-white p-3 shadow-inner">
           <img src={qr} alt={tr('QR code for your invite link')} className="size-56" />
-          <img src="/icon.svg" alt="" className="absolute top-1/2 left-1/2 size-12 -translate-x-1/2 -translate-y-1/2 rounded-xl ring-4 ring-white" />
+          <img src="/icon.svg" alt="" className="absolute top-1/2 left-1/2 size-10 -translate-x-1/2 -translate-y-1/2 rounded-xl ring-4 ring-white" />
         </div>
-        <p className="mt-3 font-semibold text-ink">{profile.name || (me.username ? `@${me.username}` : shortId(me.id))}</p>
-        {me.username && profile.name && <p className="text-sm">@{me.username}</p>}
-        <p className="mt-2 text-center text-sm">{tr('Scanning this opens a chat with you. It only contains your public account ID.')}</p>
+        <p className="mt-3 font-semibold text-ink">{name}</p>
+        {sub && <p className="text-sm">{sub}</p>}
+        <p className="mt-2 text-center text-sm">{note}</p>
       </div>
+    </Dialog>
+  )
+}
+
+// ---------- group invite links ----------
+/** Opened a group's invite link: who's behind it, and what joining means. */
+function JoinDialog({ j }: { j: NonNullable<fog.State['joining']> }) {
+  const person = useFog((s) => s.people[j.by])
+  const asked = useFog((s) => s.joins.some((x) => x.r === j.r))
+  const [busy, setBusy] = useState(false)
+  const join = async () => {
+    setBusy(true)
+    try {
+      await fog.joinGroup(j)
+      fog.closeJoinLink()
+    } catch {
+      setBusy(false)
+      fog.toast(tr("Couldn't ask to join. Check your connection."))
+    }
+  }
+  return (
+    <Dialog
+      title={j.name ? tr('Join “{name}”?', { name: j.name }) : tr('Join this group?')}
+      onClose={fog.closeJoinLink}
+      actions={
+        <>
+          <Button kind="ghost" onClick={fog.closeJoinLink}>{tr('Cancel')}</Button>
+          <Button disabled={busy} onClick={join}>{busy ? <Spinner /> : asked ? tr('Ask again') : tr('Join')}</Button>
+        </>
+      }
+    >
+      <div className="-mx-2 text-ink"><PersonRow id={j.by} sub={person?.username ? `@${person.username} · ${tr('Made this link')}` : tr('Made this link')} /></div>
+      <p className="mt-2">{tr("Their device lets you in, so it can take a while if they're offline. Members will see your name and photo.")}</p>
+    </Dialog>
+  )
+}
+
+const DAY = 86_400_000
+/** An admin's own links into a group: make, share and turn off. */
+function GroupLinks({ chat, onClose }: { chat: Chat; onClose: () => void }) {
+  const [making, setMaking] = useState(false)
+  const [days, setDays] = useState(7)
+  const [max, setMax] = useState(0)
+  const [ask, setAsk] = useState(false)
+  const [showing, setShowing] = useState<fog.GroupLink | null>(null)
+  const links = (chat.links ?? []).filter((l) => fog.linkWorks(l, Date.now())).reverse()
+  const about = (l: fog.GroupLink) =>
+    [l.exp ? tr('Until {date}', { date: new Date(l.exp).toLocaleDateString([], { day: 'numeric', month: 'short' }) }) : tr('No end date'), l.max ? tr('{n} of {max} used', { n: l.used.length, max: l.max }) : trn(l.used.length, '1 person joined', '{n} people joined'), l.ask && tr('needs approval')].filter(Boolean).join(' · ')
+  if (showing) return <LinkDialog title={tr('Invite to group')} link={fog.groupLink(chat.id, showing)} name={chatTitle(chat)} sub={about(showing)} note={tr('Anyone with this link can ask to join. One of your devices has to be online to let them in.')} onClose={() => setShowing(null)} />
+  if (making) {
+    const select = 'h-10 rounded-xl bg-raised px-3 text-sm font-medium text-ink outline-none focus-visible:ring-2 focus-visible:ring-lamp/50'
+    return (
+      <Dialog
+        title={tr('New invite link')}
+        onClose={() => setMaking(false)}
+        actions={
+          <>
+            <Button kind="ghost" onClick={() => setMaking(false)}>{tr('Cancel')}</Button>
+            <Button onClick={() => (setShowing(fog.addGroupLink(chat.id, { exp: days ? Date.now() + days * DAY : undefined, max: max || undefined, ask: ask || undefined })), setMaking(false))}>{tr('Create link')}</Button>
+          </>
+        }
+      >
+        <div className="mt-3 space-y-3 text-ink">
+          <label className="flex items-center justify-between gap-3">
+            {tr('Works for')}
+            <select value={days} onChange={(e) => setDays(+e.target.value)} className={select}>
+              {[1, 7, 30].map((d) => <option key={d} value={d}>{trn(d, '1 day', '{n} days')}</option>)}
+              <option value={0}>{tr('No end date')}</option>
+            </select>
+          </label>
+          <label className="flex items-center justify-between gap-3">
+            {tr('How many can join')}
+            <select value={max} onChange={(e) => setMax(+e.target.value)} className={select}>
+              <option value={0}>{tr('No limit')}</option>
+              {[1, 5, 10, 25, 50].map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+          </label>
+          <div className="flex items-center justify-between gap-3">
+            {tr('Approve each person')}
+            <Toggle label={tr('Approve each person')} on={ask} onChange={setAsk} />
+          </div>
+        </div>
+      </Dialog>
+    )
+  }
+  return (
+    <Dialog
+      title={tr('Invite links')}
+      onClose={onClose}
+      actions={
+        <>
+          <Button kind="ghost" onClick={onClose}>{tr('Done')}</Button>
+          {links.length < fog.MAX_LINKS && <Button onClick={() => setMaking(true)}>{tr('New link')}</Button>}
+        </>
+      }
+    >
+      <p>{tr('Links you made for this group. Your devices check them and let people in, so one of them has to be online.')}</p>
+      <ul className="scroll-thin -mx-2 mt-2 max-h-[45dvh] overflow-y-auto text-ink">
+        {links.map((l) => (
+          <li key={l.k} className="flex items-center gap-1 rounded-xl px-2 py-1.5">
+            <span className="min-w-0 flex-1 text-[15px]">{about(l)}</span>
+            <IconButton icon="qr" label={tr('Show link')} onClick={() => setShowing(l)} />
+            <IconButton icon="copy" label={tr('Copy link')} onClick={() => copy(fog.groupLink(chat.id, l), tr('Invite link copied'))} />
+            <IconButton icon="trash" label={tr('Turn off link')} onClick={() => (fog.stopGroupLink(chat.id, l.k), fog.toast(tr('Link turned off')))} />
+          </li>
+        ))}
+      </ul>
     </Dialog>
   )
 }
@@ -2787,6 +3058,7 @@ function GroupMembers({ chat, add, onClose }: { chat: Chat; add: () => void; onC
   const manage = !chat.request && fog.manages(g, me)
   const owner = manage && me === g.owner
   const [expanded, setExpanded] = useState(false)
+  const [links, setLinks] = useState(false)
   const { all, matches } = useMembers(chat, q)
   const choose = (action: MemberAction) => {
     setAction({ member: menu!.id, action })
@@ -2812,12 +3084,26 @@ function GroupMembers({ chat, add, onClose }: { chat: Chat; add: () => void; onC
       {pending > 0 && (
         <Row icon="timer" title={tr('Changes syncing')} sub={trn(pending, 'Waiting to reach 1 account. Tap to retry.', 'Waiting to reach {n} accounts. Tap to retry.')} onClick={() => void fog.retryGroupChanges(chat.id)} />
       )}
+      {manage && fog.waitingToJoin(chat).map((a) => (
+        <div key={a.id} className="flex items-center rounded-2xl bg-lamp/10 pr-2">
+          <div className="min-w-0 flex-1"><PersonRow id={a.id} sub={tr('Asks to join')} /></div>
+          <IconButton icon="check" label={tr('Let {name} in', { name: personName(a.id, people[a.id]) })} onClick={() => void fog.answerAsk(chat.id, a.id, true)} className="text-lamp" />
+          <IconButton icon="close" label={tr('Decline {name}', { name: personName(a.id, people[a.id]) })} onClick={() => void fog.answerAsk(chat.id, a.id, false)} />
+        </div>
+      ))}
       {manage && (g.members.length < fog.MAX_GROUP ? (
         <button onClick={add} className="flex w-full items-center gap-3 rounded-2xl p-2.5 text-left text-lamp transition hover:bg-hover">
           <span className="grid size-[46px] place-items-center rounded-full bg-lamp/15"><Icon name="plus" /></span>
           <span className="font-semibold">{tr('Add members')}</span>
         </button>
       ) : <p className="px-3 py-2 text-sm text-muted">{tr('This group is full.')}</p>)}
+      {manage && (
+        <button onClick={() => setLinks(true)} className="flex w-full items-center gap-3 rounded-2xl p-2.5 text-left text-lamp transition hover:bg-hover">
+          <span className="grid size-[46px] place-items-center rounded-full bg-lamp/15"><Icon name="link" /></span>
+          <span className="font-semibold">{tr('Invite links')}</span>
+        </button>
+      )}
+      {links && <GroupLinks chat={chat} onClose={() => setLinks(false)} />}
       {all.length <= 4 && !expanded ? rows : (
         <button onClick={() => setExpanded(true)} aria-haspopup="dialog" className="flex w-full items-center gap-3 rounded-2xl p-2.5 text-left transition hover:bg-hover">
           <span className="flex shrink-0 -space-x-3" aria-hidden>

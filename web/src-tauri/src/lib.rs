@@ -321,9 +321,9 @@ mod share {
     }
 }
 
-/// Phones: invite links (https://getfog.org/app/#add=<account id>) tapped in other apps open Fog
+/// Phones: invite links (https://getfog.org/app/#add=<account id>, or #join=... for a group) tapped in other apps open Fog
 /// (universal links on iOS, app links on Android). The invite goes to the page as its URL fragment,
-/// exactly as the link would in a browser; only a well-formed account id gets through.
+/// exactly as the link would in a browser; only its own few characters get through.
 #[cfg(mobile)]
 mod links {
     use std::sync::Mutex;
@@ -358,12 +358,17 @@ mod links {
     }
 
     fn invite(url: &Url) -> Option<String> {
-        let id = url.fragment()?.strip_prefix("add=")?;
-        (id.len() == 43 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then(|| id.to_owned())
+        let link = url.fragment()?;
+        let ok = match link.split_once('=')? {
+            ("add", id) => id.len() == 43 && !id.contains('.'),
+            ("join", l) => (89..=320).contains(&l.len()), // the page checks the rest (groupLinks.ts)
+            _ => false,
+        };
+        (ok && link.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.=".contains(&b))).then(|| link.to_owned())
     }
 
-    fn script(id: &str) -> String {
-        format!("location.hash = '#add={id}'")
+    fn script(link: &str) -> String {
+        format!("location.hash = '#{link}'")
     }
 }
 

@@ -36,3 +36,11 @@ const management = new Set<Sys['k']>(['create', 'add', 'remove', 'leave', 'renam
 export function groupActivity(c: Chat) {
   return c.messages.filter((m) => m.sys && management.has(m.sys.k)).reverse()
 }
+
+// ---------- chat folders ----------
+export type Folder = { id: string; name: string; chats: string[] }
+export const MAX_FOLDERS = 20
+export const readFolders = (v: unknown): Folder[] =>
+  (Array.isArray(v) ? v.slice(0, MAX_FOLDERS) : [])
+    .filter((f) => f && typeof f.id === 'string' && f.id && typeof f.name === 'string' && f.name.trim() && Array.isArray(f.chats))
+    .map((f) => ({ id: f.id.slice(0, 64), name: f.name.trim().slice(0, 30), chats: f.chats.filter((c: unknown) => typeof c === 'string' && c.length < 100).slice(0, 2000) }))

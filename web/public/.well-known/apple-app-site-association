@@ -5,6 +5,7 @@
         "appIDs": ["YP8HMR9NR6.org.getfog.app"],
         "components": [
           { "/": "/app/*", "#": "add=*", "comment": "Invite links open the iPhone app" },
+          { "/": "/app/*", "#": "join=*", "comment": "Group invite links" },
           { "/": "/", "#": "add=*", "comment": "Older invite links" }
         ]
       }

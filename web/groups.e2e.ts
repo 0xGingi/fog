@@ -1,4 +1,4 @@
-// bun groups.e2e.ts after building the release relay and WASM. The relay, accounts and
+// bun groups.e2e.ts (and: bun groups.e2e.ts links) after building the release relay and WASM. The relay, accounts and
 // SQLite stores are disposable. Every client runs the app engine in its own process.
 import assert from 'node:assert/strict'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
@@ -159,6 +159,28 @@ async function client(dir: string) {
     async deleteLast(id: string) { fog.deleteMessages(id, [fog.getState().chats[id].messages.findLast((m) => m.att)!.id], false) },
     async restore(phrase: string) { await fog.createAccount(phrase); await fog.waitOnline() },
     forward(chat: string, to: string) { fog.forward(chat, [fog.getState().chats[chat].messages.findLast((m) => m.att)!.id], [to]) },
+    addLink: (id: string, o = {}) => fog.groupLink(id, fog.addGroupLink(id, o)),
+    stopLink: (id: string, url: string) => fog.stopGroupLink(id, fog.readJoinUrl(url)!.k),
+    join: (url: string) => fog.joinGroup(fog.readJoinUrl(url)!),
+    joins: () => fog.getState().joins,
+    asks: (id: string) => fog.waitingToJoin(fog.getState().chats[id]).map((a) => a.id),
+    answer: fog.answerAsk,
+    folders(list?: fog.Folder[]) { if (list) fog.setFolders(list); return fog.getState().folders },
+    later: (id: string, text: string, inMs: number, opts = {}) => fog.sendLater(id, text, Date.now() + inMs, opts),
+    waiting: (id: string) => fog.getState().chats[id]?.later?.length ?? 0,
+    quiet: (id: string) => fog.getState().chats[id]?.messages.filter((m) => m.quiet).map((m) => m.text),
+    async sendOnce(id: string, text: string) {
+      await media.storeLocal('once-' + text, new Blob([text]))
+      await fog.sendMessage(id, '', { once: true, att: { lid: 'once-' + text, kind: 'photo', size: text.length, mime: 'image/webp', name: 'a.webp' } })
+    },
+    /** The last view-once photo: what the message holds, and what opening it shows. */
+    async once(id: string, open = false) {
+      const m = fog.getState().chats[id]?.messages.findLast((m) => m.once)
+      if (!m) return null
+      const file = m.once === true ? undefined : await media.localBlob(m.once!.lid)
+      const url = open ? await fog.openOnce(id, m.id) : null
+      return { opened: m.once === true, att: !!m.att, text: m.text, stored: !!file, shows: url && await (await fetch(url)).text() }
+    },
     linkCode: () => new Promise<string>((resolve, reject) => {
       linked = fog.linkThisDevice(resolve, () => {}, new AbortController().signal, async () => true)
       linked.catch(reject)
@@ -368,6 +390,133 @@ async function expiredFiles(dir: string, launch: (name: string) => Promise<any>,
   console.log('ok  files the server deleted come back from another device, and are uploaded again when reused')
 }
 
+// Links into a group are checked by the admin's own devices, whichever is on.
+async function inviteLinks(launch: (name: string) => Promise<any>) {
+  let phone = await launch('grace')
+  const [heidi, ivan] = await Promise.all(['heidi', 'ivan'].map(launch))
+  const [g, h, i] = await Promise.all([phone, heidi, ivan].map((p) => p.call('register')))
+  const laptop = await launch('graces-laptop')
+  const code = await laptop.call('linkCode')
+  await phone.call('link', code)
+  await laptop.call('linked')
+  const id = await phone.call('create', 'Climbing', [])
+  await laptop.wait(id, 'the group', (s: any) => s.group)
+
+  const one = await phone.call('addLink', id, { max: 1 })
+  await heidi.call('join', one)
+  await heidi.wait(id, 'joining', (s: any) => s.group?.members.includes(h))
+  assert.equal((await heidi.info(id)).request, undefined, 'a group you asked for is not a request')
+  assert.deepEqual(await heidi.call('joins'), [])
+  await heidi.call('say', id, 'Made it')
+  for (const p of [phone, laptop]) await p.wait(id, 'the newcomer', (s: any) => s.texts.includes('Made it'))
+  assert.equal((await laptop.info(id)).group.hash, (await phone.info(id)).group.hash)
+
+  // Used up. Then a link that nobody made: no answer at all.
+  await ivan.call('join', one)
+  await until(async () => !(await ivan.call('joins')).length, 'being turned away')
+  await ivan.call('join', one.replace(/\.[^.]+(\.[^.]*)$/, '.' + 'x'.repeat(22) + '$1'))
+  await Bun.sleep(400)
+  assert.equal((await ivan.call('joins')).length, 1)
+  assert.equal((await ivan.info(id)).group, undefined)
+
+  const ask = await phone.call('addLink', id, { ask: true })
+  await ivan.call('join', ask)
+  await until(async () => (await ivan.call('joins'))[0]?.wait, 'the approval notice')
+  for (const p of [phone, laptop]) await until(async () => (await p.call('asks', id)).includes(i), 'the request to join')
+  await laptop.call('answer', id, i, true)
+  await ivan.wait(id, 'approval', (s: any) => s.group?.members.includes(i) && !s.request)
+  await until(async () => !(await phone.call('asks', id)).length, 'the request settled on the other device')
+
+  // Leaving is a choice you can take back. Being removed isn't.
+  const open = await phone.call('addLink', id)
+  await ivan.call('leave', id)
+  await phone.wait(id, 'a member leaving', (s: any) => !s.group.members.includes(i))
+  await ivan.call('join', open)
+  await ivan.wait(id, 'coming back', (s: any) => !s.group.left && !s.request)
+  await phone.call('change', id, { remove: [h] })
+  await heidi.wait(id, 'removal', (s: any) => s.group.left)
+  await heidi.call('join', open)
+  await until(async () => (await phone.call('asks', id)).includes(h), 'a removed member having to ask')
+  assert.equal((await heidi.info(id)).group.left, true)
+  await phone.call('answer', id, h, false)
+  await until(async () => !(await heidi.call('joins')).length, 'the refusal')
+
+  // The phone that made the link is off: the laptop knows it too.
+  await laptop.wait(id, 'the same members', (s: any) => !s.group.members.includes(h) && s.group.members.includes(i))
+  await phone.stop()
+  const judy = await launch('judy')
+  const j = await judy.call('register')
+  await judy.call('join', open)
+  await judy.wait(id, 'joining through the other device', (s: any) => s.group?.members.includes(j))
+  await laptop.call('stopLink', id, open)
+  phone = await launch('grace')
+  await phone.call('register')
+  await phone.wait(id, 'the member its laptop let in', (s: any) => s.group.members.includes(j))
+  const ken = await launch('ken')
+  await ken.call('register')
+  await ken.call('join', open)
+  await until(async () => !(await ken.call('joins')).length, 'a link that was turned off')
+  await ken.stop()
+  assert.equal((await phone.info(id)).group.hash, (await judy.info(id)).group.hash)
+  console.log('ok  group invite links: limits, approval, removed members, and either device of the admin')
+
+  // View-once photos.
+  await ivan.call('chat', g)
+  await ivan.call('say', g, 'Hi')
+  await phone.wait(i, 'a request', (s: any) => s.texts?.includes('Hi'))
+  await phone.call('accept', i)
+  await laptop.wait(i, 'the accepted chat', (s: any) => s.texts?.includes('Hi') && !s.request)
+  await ivan.call('sendOnce', g, 'secret')
+  for (const p of [phone, laptop]) {
+    await until(() => p.call('once', i), 'the view-once photo')
+    assert.deepEqual(await p.call('once', i), { opened: false, att: false, text: '', stored: false, shows: null })
+  }
+  assert.equal((await ivan.call('once', g)).stored, false, 'the sender keeps no copy')
+  assert.equal((await ivan.call('once', g, true)).shows, null)
+  assert.equal((await phone.call('once', i, true)).shows, 'secret')
+  assert.deepEqual(await phone.call('once', i, true), { opened: true, att: false, text: '', stored: false, shows: null })
+  await until(async () => (await laptop.call('once', i)).opened, 'opened on the other device')
+  assert.equal((await laptop.call('once', i, true)).shows, null)
+  await until(async () => (await ivan.call('once', g)).opened, 'the sender hearing it was opened')
+  await phone.call('sendOnce', id, 'everyone')
+  for (const p of [ivan, judy]) {
+    await until(() => p.call('once', id), 'a view-once photo in a group')
+    assert.equal((await p.call('once', id, true)).shows, 'everyone')
+  }
+  console.log('ok  view-once photos open once, on one device, and leave nothing behind')
+
+  // Scheduled messages: sent when due, or on the next start; once, and only from the device they wait on.
+  await phone.call('later', i, 'soon', 1200, { quiet: true })
+  assert.equal(await phone.call('waiting', i), 1)
+  assert.ok(!(await phone.info(i)).texts.includes('soon'))
+  await ivan.wait(g, 'a scheduled message', (s: any) => s.texts.includes('soon'))
+  assert.deepEqual(await ivan.call('quiet', g), ['soon'])
+  await phone.call('later', i, 'while closed', 1500)
+  await Bun.sleep(600)
+  await phone.stop()
+  await Bun.sleep(1200)
+  assert.equal(await laptop.call('waiting', i), 0)
+  assert.ok(!(await ivan.info(g)).texts.includes('while closed'))
+  phone = await launch('grace')
+  await phone.call('register')
+  await ivan.wait(g, 'an overdue message', (s: any) => s.texts.includes('while closed'))
+  await Bun.sleep(1200)
+  assert.equal((await ivan.info(g)).texts.filter((t: string) => t === 'while closed').length, 1)
+  assert.equal(await phone.call('waiting', i), 0)
+  console.log('ok  scheduled messages go out once, also after a restart, and silently if asked')
+
+  const folders = [{ id: 'f1', name: 'Friends', chats: [i, id] }]
+  await phone.call('folders', folders)
+  await until(async () => (await laptop.call('folders')).length, 'folders on the other device')
+  const tablet = await launch('graces-tablet')
+  await phone.call('link', await tablet.call('linkCode'))
+  await tablet.call('linked')
+  assert.deepEqual(await tablet.call('folders'), folders)
+  assert.equal((await tablet.call('once', i)).opened, true)
+  console.log('ok  chat folders on every device')
+  await Promise.all([phone, laptop, tablet, heidi, ivan, judy].map((p) => p.stop()))
+}
+
 function freeHost() {
   const port = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } })
   const host = '127.0.0.1:' + port.port
@@ -482,6 +631,8 @@ async function suite() {
   }
   try {
     let server = await relay()
+    // A run of its own: the relay limits how many accounts one address may create at a time.
+    if (process.argv[2] === 'links') return await inviteLinks(launch)
     let a = await launch('alice')
     const b = await launch('bob')
     let c = await launch('carol')
