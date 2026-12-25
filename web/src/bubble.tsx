@@ -1,9 +1,10 @@
 // Message rendering: bubbles, attachments (photo, video, voice, audio, any file), viewers.
+import { tr, trn } from './i18n'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import * as fog from './fog'
 import { attLabel, chatTitle, msgStatus, personName, timerLabel, useFog, type Chat, type LinkPreview, type Msg } from './fog'
 import { fmtDur as dur } from './media'
-import { cycleRate, download, fmtDur, fmtSize, localBlob, posterNow, saveFile, seek, thumbIsBlank, togglePlay, useLocalUrl, usePlayer, useTransfer, type Att } from './media'
+import { cycleRate, download, fmtDur, fmtSize, goneText, localBlob, posterNow, saveFile, seek, thumbIsBlank, togglePlay, useLocalUrl, usePlayer, useTransfer, type Att } from './media'
 import { Avatar, Button, copy, Dialog, Icon, Menu, MenuItem, Spinner, usePressMenu, Zoomable, type MenuAt } from './ui'
 import { Md, mdPlain, openLink } from './markdown'
 
@@ -12,8 +13,8 @@ export const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString([], { hou
 export const fullDate = (ts: number) => new Date(ts).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' })
 export function dayLabel(ts: number) {
   const d = new Date(ts).toDateString()
-  if (d === new Date().toDateString()) return 'Today'
-  if (d === new Date(Date.now() - 864e5).toDateString()) return 'Yesterday'
+  if (d === new Date().toDateString()) return tr('Today')
+  if (d === new Date(Date.now() - 864e5).toDateString()) return tr('Yesterday')
   return new Date(ts).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long', year: new Date(ts).getFullYear() === new Date().getFullYear() ? undefined : 'numeric' })
 }
 const plain = (t: string) => t.replace(/```/g, '').replace(/(^|[^\p{L}\p{N}])([*_~`])(\S(?:.*?\S)?)\2(?![\p{L}\p{N}])/gu, '$1$3')
@@ -24,35 +25,44 @@ export const snippet = (m: Msg) => (m.sys ? sysText(m) : m.poll ? `📊 ${m.poll
 
 export function sysText(m: Msg) {
   const s = m.sys!
+  // "You" gets sentences of its own: most languages change the verb.
+  const you = s.by === fog.getState().me?.id
   const by = personName(s.by)
-  const who = (s.who ?? []).map((w) => (w === fog.getState().me?.id ? 'you' : personName(w))).join(', ')
+  const who = (s.who ?? []).map((w) => (w === fog.getState().me?.id ? tr('you') : personName(w))).join(', ')
+  const name = s.name ?? ''
   return {
-    create: `${by} created the group “${s.name}”`,
-    add: `${by} added ${who}`,
-    remove: `${by} removed ${who}`,
-    promote: `${by} made ${who} an admin`,
-    demote: `${by} removed admin privileges from ${who}`,
-    transfer: `${by} transferred ownership to ${who}`,
-    leave: `${by === 'You' ? 'You' : by} left the group`,
-    rename: `${by} renamed the group to “${s.name}”`,
-    photo: `${by} changed the group photo`,
-    upgrade: 'Group updated for Fog 0.7',
-    decrypt: "A message couldn't be decrypted. Ask them to send it again.",
-    timer: s.secs ? `${by} set messages to disappear after ${timerLabel(s.secs)}` : `${by} turned off disappearing messages`,
-    pin: `${by} pinned “${s.name}”`,
-    call: s.call ? callText(s.call) : "",
-    thread: `${by} started a thread “${s.name}”`,
-    fork: '⚠️ Members received conflicting group updates. Check the member list with an admin.',
+    create: you ? tr('You created the group “{name}”', { name }) : tr('{by} created the group “{name}”', { by, name }),
+    add: you ? tr('You added {who}', { who }) : tr('{by} added {who}', { by, who }),
+    remove: you ? tr('You removed {who}', { who }) : tr('{by} removed {who}', { by, who }),
+    promote: you ? tr('You made {who} an admin', { who }) : tr('{by} made {who} an admin', { by, who }),
+    demote: you ? tr('You removed admin privileges from {who}', { who }) : tr('{by} removed admin privileges from {who}', { by, who }),
+    transfer: you ? tr('You transferred ownership to {who}', { who }) : tr('{by} transferred ownership to {who}', { by, who }),
+    leave: you ? tr('You left the group') : tr('{by} left the group', { by }),
+    rename: you ? tr('You renamed the group to “{name}”', { name }) : tr('{by} renamed the group to “{name}”', { by, name }),
+    photo: you ? tr('You changed the group photo') : tr('{by} changed the group photo', { by }),
+    upgrade: tr('Group updated for Fog 0.7'),
+    decrypt: tr("A message couldn't be decrypted. Ask them to send it again."),
+    timer: s.secs
+      ? you ? tr('You set messages to disappear after {time}', { time: timerLabel(s.secs) }) : tr('{by} set messages to disappear after {time}', { by, time: timerLabel(s.secs) })
+      : you ? tr('You turned off disappearing messages') : tr('{by} turned off disappearing messages', { by }),
+    pin: you ? tr('You pinned “{name}”', { name }) : tr('{by} pinned “{name}”', { by, name }),
+    call: s.call ? callText(s.call) : '',
+    thread: you ? tr('You started a thread “{name}”', { name }) : tr('{by} started a thread “{name}”', { by, name }),
+    fork: tr('⚠️ Members received conflicting group updates. Check the member list with an admin.'),
   }[s.k]
 }
 
 function callText(c: NonNullable<Msg['sys']>['call'] & {}) {
-  const kind = c.video ? 'video call' : 'voice call'
-  if (c.group) return c.dur ? `Group ${kind} · ${dur(c.dur)}` : c.out ? `Group ${kind}, nobody joined` : `Missed group ${kind}`
-  if (c.dur) return `${c.out ? 'Outgoing' : 'Incoming'} ${kind} · ${dur(c.dur)}`
-  if (c.missed) return `Missed ${kind}`
-  if (c.declined) return `Declined ${kind}`
-  return c.out ? `Cancelled ${kind}` : `Missed ${kind}`
+  const v = c.video
+  const time = c.dur ? ` · ${dur(c.dur)}` : ''
+  if (c.group && time) return (v ? tr('Group video call') : tr('Group voice call')) + time
+  if (c.group && c.out) return v ? tr('Group video call, nobody joined') : tr('Group voice call, nobody joined')
+  if (c.group) return v ? tr('Missed group video call') : tr('Missed group voice call')
+  if (time && c.out) return (v ? tr('Outgoing video call') : tr('Outgoing voice call')) + time
+  if (time) return (v ? tr('Incoming video call') : tr('Incoming voice call')) + time
+  if (!c.missed && c.declined) return v ? tr('Declined video call') : tr('Declined voice call')
+  if (!c.missed && c.out) return v ? tr('Cancelled video call') : tr('Cancelled voice call')
+  return v ? tr('Missed video call') : tr('Missed voice call')
 }
 
 const EMOJI_ONLY = /^(?:\p{Extended_Pictographic}(?:️|‍\p{Extended_Pictographic}|\p{Emoji_Modifier})*\s*){1,3}$/u
@@ -104,12 +114,12 @@ export function Rich({ text }: { text: string }) {
 export function Ticks({ status, read = 'text-lamp' }: { status?: ReturnType<typeof msgStatus>; read?: string }) {
   if (status === 'sending' || status === 'waiting' || status === 'upgrade')
     return (
-      <svg viewBox="0 0 16 16" className="size-3.5" aria-label={status === 'upgrade' ? 'Waiting for update' : status === 'waiting' ? 'Waiting for connection' : 'Sending'}>
+      <svg viewBox="0 0 16 16" className="size-3.5" aria-label={status === 'upgrade' ? tr('Waiting for update') : status === 'waiting' ? tr('Waiting for connection') : tr('Sending')}>
         <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.5" />
         <path d="M8 5v3.2l2 1.3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
       </svg>
     )
-  if (status === 'failed') return <span className="font-bold text-danger" aria-label="Not sent">!</span>
+  if (status === 'failed') return <span className="font-bold text-danger" aria-label={tr('Not sent')}>!</span>
   const two = status === 'delivered' || status === 'read'
   // Read stands out by more than colour: sent/delivered ticks are dimmed, read ones full strength and bolder.
   const isRead = status === 'read'
@@ -173,7 +183,7 @@ function MediaBox({ a, onOpen, meta, rounded, auto = true }: { a: Att; onOpen: (
   return (
     <button onClick={onOpen} className={`relative block overflow-hidden bg-black/20 ${rounded}`} style={{ width, maxWidth: '100%', aspectRatio: `${Math.max(0.5, Math.min(2.4, ratio))}` }}>
       {a.thumb && <img src={a.thumb} alt="" className={`absolute inset-0 size-full object-cover ${video ? '' : 'scale-110 blur-xl'}`} draggable={false} />}
-      {url && !video && <img src={url} alt="Photo" className="fade-in absolute inset-0 size-full object-cover" draggable={false} />}
+      {url && !video && <img src={url} alt={tr('Photo')} className="fade-in absolute inset-0 size-full object-cover" draggable={false} />}
       {(t || video) && (
         <span className="absolute inset-0 grid place-items-center">
           <span className="grid size-14 place-items-center rounded-full bg-black/45 text-white backdrop-blur-sm">
@@ -213,7 +223,7 @@ function Wave({ a, mine }: { a: Att; mine: boolean }) {
         const r = e.currentTarget.getBoundingClientRect()
         active ? seek(a, (e.clientX - r.left) / r.width) : togglePlay(a)
       }}
-      aria-label="Seek"
+      aria-label={tr('Seek')}
     >
       {bars.map((v, i) => (
         <span
@@ -233,7 +243,7 @@ function PlayButton({ a, mine }: { a: Att; mine: boolean }) {
   return (
     <button
       onClick={(e) => (e.stopPropagation(), togglePlay(a))}
-      aria-label={active && pl.playing ? 'Pause' : 'Play'}
+      aria-label={active && pl.playing ? tr('Pause') : tr('Play')}
       className={`relative grid size-11 shrink-0 place-items-center rounded-full transition active:scale-95 ${mine ? 'bg-out-ink text-out' : 'bg-lamp text-lamp-ink'}`}
     >
       {t && !t.err ? (
@@ -253,6 +263,7 @@ function PlayButton({ a, mine }: { a: Att; mine: boolean }) {
 
 function Voice({ a, mine, meta }: { a: Att; mine: boolean; meta: ReactNode }) {
   const pl = usePlayer()
+  const gone = goneText(useTransfer(a.lid))
   const active = pl.lid === a.lid
   return (
     <div className="flex w-[min(300px,70vw)] items-center gap-3 px-2.5 pt-2 pb-1.5">
@@ -260,7 +271,7 @@ function Voice({ a, mine, meta }: { a: Att; mine: boolean; meta: ReactNode }) {
       <div className="min-w-0 flex-1">
         <Wave a={a} mine={mine} />
         <div className="mt-0.5 flex items-center gap-2 text-[11.5px]">
-          <span className={mine ? 'text-out-meta' : 'text-muted'}>{fmtDur(active && pl.t ? pl.t : a.dur)}</span>
+          <span className={mine ? 'text-out-meta' : 'text-muted'}>{gone ?? fmtDur(active && pl.t ? pl.t : a.dur)}</span>
           {active && (
             <button onClick={(e) => (e.stopPropagation(), cycleRate())} className={`rounded-full px-1.5 font-bold ${mine ? 'bg-out-ink/15 text-out-ink' : 'bg-lamp/20 text-lamp'}`}>
               {pl.rate}×
@@ -275,6 +286,7 @@ function Voice({ a, mine, meta }: { a: Att; mine: boolean; meta: ReactNode }) {
 
 function AudioCard({ a, mine }: { a: Att; mine: boolean }) {
   const pl = usePlayer()
+  const gone = goneText(useTransfer(a.lid))
   const active = pl.lid === a.lid
   const frac = active && pl.dur ? pl.t / pl.dur : 0
   return (
@@ -289,13 +301,12 @@ function AudioCard({ a, mine }: { a: Att; mine: boolean }) {
             seek(a, (e.clientX - r.left) / r.width)
           }}
           className="relative mt-1.5 block h-1 w-full rounded-full bg-current/15"
-          aria-label="Seek"
+          aria-label={tr('Seek')}
         >
           <span className={`absolute inset-y-0 left-0 rounded-full ${mine ? 'bg-out-ink' : 'bg-lamp'}`} style={{ width: `${frac * 100}%` }} />
         </button>
         <p className={`mt-1 text-xs ${mine ? 'text-out-meta' : 'text-muted'}`}>
-          {active ? `${fmtDur(pl.t)} / ` : ''}
-          {fmtDur(a.dur)} · {fmtSize(a.size)}
+          {gone ?? `${active ? `${fmtDur(pl.t)} / ` : ''}${fmtDur(a.dur)} · ${fmtSize(a.size)}`}
         </p>
       </div>
     </div>
@@ -320,7 +331,7 @@ function FileCard({ a, mine, onOpen }: { a: Att; mine: boolean; onOpen: () => vo
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[15px] font-medium">{a.name}</span>
         <span className={`block text-xs ${mine ? 'text-out-meta' : 'text-muted'}`}>
-          {t?.err ? 'Failed. Tap to retry' : t ? `${t.dir === 'up' ? 'Uploading' : 'Downloading'} ${Math.round(t.p * 100)}%` : `${fmtSize(a.size)}${isText(a) ? ' · Tap to view' : url || mine ? ' · Tap to save' : ' · Tap to download'}`}
+          {t?.err ? (goneText(t) ?? tr('Failed. Tap to retry')) : t ? `${t.dir === 'up' ? tr('Uploading') : tr('Downloading')} ${Math.round(t.p * 100)}%` : `${fmtSize(a.size)} · ${isText(a) ? tr('Tap to view') : url || mine ? tr('Tap to save') : tr('Tap to download')}`}
         </span>
       </span>
     </button>
@@ -406,23 +417,23 @@ export function Bubble(props: BubbleProps) {
   const meta = (
     <span className={`flex flex-wrap items-center justify-end gap-1 text-[11.5px] whitespace-nowrap ${m.mine ? 'text-out-meta' : 'text-muted'}`} title={fullDate(m.ts)}>
       {m.ttl && <Icon name="timer" className="size-3.5" />}
-      {m.only && <span title="The sender says they sent this to you alone. Fog can't check what they sent anyone else.">{m.mine ? 'private' : 'to you'}</span>}
-      {m.edited && <span>edited</span>}
+      {m.only && <span title={tr("The sender says they sent this to you alone. Fog can't check what they sent anyone else.")}>{m.mine ? tr('private') : tr('to you')}</span>}
+      {m.edited && <span>{tr('edited')}</span>}
       {fmtTime(m.ts)}
-      {count && count.total > 1 && <span aria-label={`Delivered to ${count.delivered} of ${count.total}`}>{count.delivered}/{count.total}</span>}
-      {m.mine && (status === 'upgrade' ? <span>Waiting for update</span> : status !== 'failed' ? (
+      {count && count.total > 1 && <span aria-label={tr('Delivered to {delivered} of {total}', { delivered: count.delivered, total: count.total })}>{count.delivered}/{count.total}</span>}
+      {m.mine && (status === 'upgrade' ? <span>{tr('Waiting for update')}</span> : status !== 'failed' ? (
         <Ticks status={status} read="text-tick" />
       ) : online && fog.canRetry(chat, m) ? (
-        <button onClick={(e) => (e.stopPropagation(), m.sealFail ? setAskOpen(true) : void fog.retry(chat.id, m))} className="font-semibold text-danger underline" aria-label="Retry sending">
-          Retry
+        <button onClick={(e) => (e.stopPropagation(), m.sealFail ? setAskOpen(true) : void fog.retry(chat.id, m))} className="font-semibold text-danger underline" aria-label={tr('Retry sending')}>
+          {tr('Retry')}
         </button>
-      ) : <span>{count && count.total > 1 ? `${fog.outstanding(m).length} unsent` : 'Not sent'}</span>)}
+      ) : <span>{count && count.total > 1 ? tr('{n} unsent', { n: fog.outstanding(m).length }) : tr('Not sent')}</span>)}
     </span>
   )
   const openFile = () => {
     if (!a) return
     if (isText(a)) onOpenText()
-    else saveFile(a).then((ok) => !ok && fog.toast("Couldn't download that file"))
+    else saveFile(a).then((ok) => !ok && fog.toast(tr("Couldn't download that file")))
   }
 
   return (
@@ -448,7 +459,7 @@ export function Bubble(props: BubbleProps) {
         {groupIn && !joinPrev && !media && !big && (
           <p className={`truncate px-3 pt-1.5 text-[13.5px] font-semibold ${nameColor(m.from!)}`}>{personName(m.from!, people[m.from!])}</p>
         )}
-        {m.fwd && <p className={`px-3 pt-1.5 text-[13px] italic ${m.mine ? 'text-out-meta' : 'text-muted'}`}>Forwarded</p>}
+        {m.fwd && <p className={`px-3 pt-1.5 text-[13px] italic ${m.mine ? 'text-out-meta' : 'text-muted'}`}>{tr('Forwarded')}</p>}
         {m.reply && <Quote m={replied} chat={chat} mine={m.mine} />}
         {a && media && (
           <div className={m.reply || m.fwd || (groupIn && !joinPrev) ? 'px-1 pt-1' : ''}>
@@ -491,7 +502,7 @@ export function Bubble(props: BubbleProps) {
             ) : (
               <Rich text={m.text} />
             )}
-            {m.live && <span className="caret ml-0.5 inline-block h-[1.05em] w-[0.5em] translate-y-[0.15em] rounded-[2px] bg-current/60" aria-label="Writing" />}
+            {m.live && <span className="caret ml-0.5 inline-block h-[1.05em] w-[0.5em] translate-y-[0.15em] rounded-[2px] bg-current/60" aria-label={tr('Writing')} />}
             {/* Let the real timestamp and controls wrap as a unit. Their width
                 varies with the locale, timer, edit status and delivery count. */}
             <span className="float-right mt-[0.25em] ml-2 max-w-full">{meta}</span>
@@ -508,7 +519,7 @@ export function Bubble(props: BubbleProps) {
                 <button
                   key={e}
                   onClick={(ev) => (ev.stopPropagation(), fog.react(chat.id, m.id, mineR ? null : e))}
-                  title={mineR ? 'Remove your reaction' : 'React'}
+                  title={mineR ? tr('Remove your reaction') : tr('React')}
                   className={`pop flex h-7 items-center gap-1 rounded-full px-2 text-[15px] transition ${
                     mineR ? (m.mine ? 'bg-out-ink/15 ring-1 ring-out-ink/30' : 'bg-lamp/25 ring-1 ring-lamp/50') : m.mine ? 'bg-black/[0.08]' : 'bg-black/[0.06] dark:bg-white/10'
                   } ${big ? 'bg-panel shadow' : ''}`}
@@ -527,7 +538,7 @@ export function Bubble(props: BubbleProps) {
             const r = e.currentTarget.getBoundingClientRect()
             onMenu({ x: r.left, y: r.bottom + 4 }, false)
           }}
-          aria-label="Message actions"
+          aria-label={tr('Message actions')}
           className="mx-1 mb-1 grid size-8 shrink-0 place-items-center rounded-full text-muted opacity-0 transition group-hover:opacity-100 hover:bg-black/10 focus-visible:opacity-100 max-md:hidden"
         >
           <Icon name="smile" className="size-5" />
@@ -535,22 +546,22 @@ export function Bubble(props: BubbleProps) {
       )}
       {askOpen && (
         <Dialog
-          title="Send without hiding that it's from you?"
+          title={tr("Send without hiding that it's from you?")}
           onClose={() => setAskOpen(false)}
           actions={
             <>
               <Button kind="ghost" onClick={() => setAskOpen(false)}>
-                Don't send
+                {tr("Don't send")}
               </Button>
-              <Button onClick={() => (setAskOpen(false), void fog.retry(chat.id, m, true))}>Send anyway</Button>
+              <Button onClick={() => (setAskOpen(false), void fog.retry(chat.id, m, true))}>{tr('Send anyway')}</Button>
             </>
           }
         >
           <p className="text-[15px] text-muted">
-            Fog normally sends messages so the server can't see who they're from. The server refused to deliver this one that way. That happens when the other person changed their privacy key or blocked you, but a server could also do it on purpose to find out who's writing to whom.
+            {tr("Fog normally sends messages so the server can't see who they're from. The server refused to deliver this one that way. That happens when the other person changed their privacy key or blocked you, but a server could also do it on purpose to find out who's writing to whom.")}
           </p>
-          {!!m.sealed?.length && <p className="mt-2 text-[15px] font-medium text-ink">Applies to {m.sealed.map((p) => personName(p)).join(', ')}.</p>}
-          <p className="mt-2 text-[15px] text-muted">Sending anyway lets the server see this message is from you. Its contents stay end-to-end encrypted.</p>
+          {!!m.sealed?.length && <p className="mt-2 text-[15px] font-medium text-ink">{tr('Applies to {names}.', { names: m.sealed.map((p) => personName(p)).join(', ') })}</p>}
+          <p className="mt-2 text-[15px] text-muted">{tr('Sending anyway lets the server see this message is from you. Its contents stay end-to-end encrypted.')}</p>
         </Dialog>
       )}
       {dx < 0 && (
@@ -605,7 +616,7 @@ function Keys({ m, chat }: { m: Msg; chat: Chat }) {
             }}
             className={`flex min-h-9 items-center justify-between gap-2 rounded-[10px] px-3 py-1.5 text-left text-[14px] transition hover:brightness-95 ${style()}`}
           >
-            <span className="truncate opacity-80">{busy === `s${r}` ? <Spinner className="size-4" /> : (row.o.filter((o) => o.on).map((o) => o.l).join(', ') || row.ph || 'Choose…')}</span>
+            <span className="truncate opacity-80">{busy === `s${r}` ? <Spinner className="size-4" /> : (row.o.filter((o) => o.on).map((o) => o.l).join(', ') || row.ph || tr('Choose…'))}</span>
             <Icon name="down" className="size-4 shrink-0 opacity-70" />
           </button>
         ),
@@ -630,9 +641,9 @@ function Keys({ m, chat }: { m: Msg; chat: Chat }) {
           {(open.sel.max ?? 1) > 1 && (
             <MenuItem
               icon="send"
-              label={`Done (${open.picked.length})`}
+              label={tr('Done ({n})', { n: open.picked.length })}
               onClick={() => {
-                if (open.picked.length < (open.sel.min ?? 1)) return fog.toast(`Choose at least ${open.sel.min ?? 1}`)
+                if (open.picked.length < (open.sel.min ?? 1)) return fog.toast(tr('Choose at least {min}', { min: open.sel.min ?? 1 }))
                 setOpen(null)
                 send(`s${m.kb!.indexOf(open.sel)}`, open.sel.sel, open.picked)
               }}
@@ -673,7 +684,7 @@ export function Sticker({ a, size = 180, auto = true }: { a: Att; size?: number;
   const ratio = (a.w ?? 1) / (a.h ?? 1)
   return (
     <div className="grid place-items-center" style={{ width: ratio >= 1 ? size : size * ratio, height: ratio >= 1 ? size / ratio : size }}>
-      {url ? <img src={url} alt="Sticker" className="pop size-full rounded-2xl object-contain drop-shadow-sm" draggable={false} /> : <span className="size-1/2 animate-pulse rounded-full bg-black/10" />}
+      {url ? <img src={url} alt={tr('Sticker')} className="pop size-full rounded-2xl object-contain drop-shadow-sm" draggable={false} /> : <span className="size-1/2 animate-pulse rounded-full bg-black/10" />}
     </div>
   )
 }
@@ -697,7 +708,7 @@ function VideoNote({ a, meta, rounded, auto }: { a: Att; meta?: ReactNode; round
   const toggle = (e: React.MouseEvent) => {
     e.stopPropagation()
     const el = v.current
-    if (!el) return void (!url && !t && download(a))
+    if (!el) return void (!url && (!t || t.err) && download(a))
     if (playing) return reset(el)
     el.currentTime = 0
     el.muted = false
@@ -706,7 +717,7 @@ function VideoNote({ a, meta, rounded, auto }: { a: Att; meta?: ReactNode; round
     setPlaying(true)
   }
   return (
-    <button onClick={toggle} aria-label={playing ? 'Mute video message' : 'Play video message with sound'} className={`relative block aspect-square w-64 max-w-full overflow-hidden bg-black/20 ${rounded}`}>
+    <button onClick={toggle} aria-label={playing ? tr('Mute video message') : tr('Play video message with sound')} className={`relative block aspect-square w-64 max-w-full overflow-hidden bg-black/20 ${rounded}`}>
       {a.thumb && <img src={a.thumb} alt="" className="absolute inset-0 size-full object-cover" />}
       {url && (
         <video
@@ -763,7 +774,7 @@ function PollView({ m, chat, meta }: { m: Msg; chat: Chat; meta: ReactNode }) {
   return (
     <div className="w-[min(340px,72vw)] px-3 pt-2.5 pb-1.5">
       <p className="text-[15.5px] leading-snug font-semibold">{poll.q}</p>
-      <p className={`mt-0.5 text-xs ${m.mine ? 'text-out-meta' : 'text-muted'}`}>{poll.multi ? 'Poll · choose one or more' : 'Poll'}</p>
+      <p className={`mt-0.5 text-xs ${m.mine ? 'text-out-meta' : 'text-muted'}`}>{poll.multi ? tr('Poll · choose one or more') : tr('Poll')}</p>
       <div className="mt-2 space-y-1.5">
         {poll.o.map((o, i) => {
           const pct = voters ? Math.round((counts[i] / voters) * 100) : 0
@@ -792,14 +803,14 @@ function PollView({ m, chat, meta }: { m: Msg; chat: Chat; meta: ReactNode }) {
       <div className="mt-2 flex items-center gap-2">
         {poll.multi && !voted && pick.length > 0 ? (
           <button onClick={(e) => (e.stopPropagation(), fog.vote(chat.id, m.id, pick), setPick([]))} className="rounded-full bg-lamp px-3 py-1 text-sm font-semibold text-lamp-ink">
-            Vote
+            {tr('Vote')}
           </button>
         ) : (
-          <span className={`text-xs ${m.mine ? 'text-out-meta' : 'text-muted'}`}>{voters ? `${voters} vote${voters === 1 ? '' : 's'}` : 'No votes yet'}</span>
+          <span className={`text-xs ${m.mine ? 'text-out-meta' : 'text-muted'}`}>{voters ? trn(voters, '1 vote', '{n} votes') : tr('No votes yet')}</span>
         )}
         {voted && !left && (
           <button onClick={(e) => (e.stopPropagation(), fog.vote(chat.id, m.id, []))} className={`text-xs underline ${m.mine ? 'text-out-meta' : 'text-muted'}`}>
-            Retract vote
+            {tr('Retract vote')}
           </button>
         )}
         {!m.text && <span className="ml-auto">{meta}</span>}
@@ -809,7 +820,7 @@ function PollView({ m, chat, meta }: { m: Msg; chat: Chat; meta: ReactNode }) {
 }
 
 export function Quote({ m, chat, mine }: { m?: Msg; chat: Chat; mine: boolean }) {
-  const who = m ? (m.mine ? 'You' : chat.group ? personName(m.from ?? '') : chatTitle(chat)) : 'Message'
+  const who = m ? (m.mine ? tr('You') : chat.group ? personName(m.from ?? '') : chatTitle(chat)) : tr('Message')
   return (
     <button
       onClick={(e) => (e.stopPropagation(), m && fog.jumpTo(m.id))}
@@ -819,7 +830,7 @@ export function Quote({ m, chat, mine }: { m?: Msg; chat: Chat; mine: boolean })
       {m?.att?.thumb && <img src={m.att.thumb} alt="" className="my-1 ml-1.5 size-9 rounded object-cover" />}
       <span className="min-w-0 px-2 py-1">
         <span className={`block truncate font-semibold ${mine ? 'text-out-accent' : 'text-lamp'}`}>{who}</span>
-        <span className="block truncate opacity-80">{m ? snippet(m) : 'Deleted message'}</span>
+        <span className="block truncate opacity-80">{m ? snippet(m) : tr('Deleted message')}</span>
       </span>
     </button>
   )
@@ -832,7 +843,7 @@ export function MediaViewer({ chat, start, onClose }: { chat: Chat; start: strin
   const [i, setI] = useState(() => Math.max(0, items.findIndex((m) => m.id === start)))
   const m = items[i]
   const a = m?.att
-  const [url, setUrl] = useState<string | null>(null)
+  const url = useLocalUrl(a?.lid ?? '')
   // The bars over the media: tap to hide them and see it on its own.
   const [chrome, setChrome] = useState(true)
   // Moving the mouse brings the bars back (and keeps a playing video's controls up while it moves).
@@ -846,8 +857,7 @@ export function MediaViewer({ chat, start, onClose }: { chat: Chat; start: strin
   }
   const t = useTransfer(a?.lid ?? '')
   useEffect(() => {
-    setUrl(null)
-    if (a) download(a).then(setUrl)
+    if (a) void download(a)
   }, [a?.lid])
   const go = (d: number) => setI((x) => Math.max(0, Math.min(items.length - 1, x + d)))
   useEffect(() => {
@@ -868,33 +878,33 @@ export function MediaViewer({ chat, start, onClose }: { chat: Chat; start: strin
       </button>
     )
   return (
-    <div className="fade-in fixed inset-0 z-50 overflow-hidden bg-black text-white" role="dialog" aria-label="Media viewer" onPointerMove={nudge}>
+    <div className="fade-in fixed inset-0 z-50 overflow-hidden bg-black text-white" role="dialog" aria-label={tr('Media viewer')} onPointerMove={nudge}>
       <Zoomable className="absolute inset-0" reset={a.lid} onTap={() => setChrome((c) => !c)} onSwipe={(dir) => (dir === 'down' ? onClose() : go(dir === 'left' ? 1 : -1))}>
         {!url ? (
           <div className="grid size-full place-items-center">
             {a.thumb && <img src={a.thumb} alt="" className="absolute inset-0 size-full object-contain opacity-60 blur-md" />}
-            <span className="relative">{t && !t.err ? <Ring p={t.p} className="size-16" /> : t?.err ? 'Download failed' : null}</span>
+            <span className="relative">{t && !t.err ? <Ring p={t.p} className="size-16" /> : t?.err ? (goneText(t) ?? tr('Download failed')) : null}</span>
           </div>
         ) : a.kind === 'video' ? (
           <VideoPlayer key={url} src={url} chrome={chrome} setChrome={setChrome} caption={m.text} poke={poke} onFrame={(v) => fixThumb(v, chat.id, m.id, a.thumb)} />
         ) : (
-          <img key={url} src={url} alt="Photo" draggable={false} className="pop size-full object-contain" />
+          <img key={url} src={url} alt={tr('Photo')} draggable={false} className="pop size-full object-contain" />
         )}
       </Zoomable>
-      {nav(-1, 'Previous', 'back', 'left-4')}
-      {nav(1, 'Next', 'next', 'right-4')}
+      {nav(-1, tr('Previous'), 'back', 'left-4')}
+      {nav(1, tr('Next'), 'next', 'right-4')}
       <header className={`absolute inset-x-0 top-0 z-10 flex items-center gap-3 bg-gradient-to-b from-black/70 to-transparent p-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-8 ${fade}`}>
         <div className="min-w-0 flex-1 px-2">
-          <p className="truncate font-semibold">{m.mine ? 'You' : chat.group ? personName(m.from ?? '') : chatTitle(chat)}</p>
+          <p className="truncate font-semibold">{m.mine ? tr('You') : chat.group ? personName(m.from ?? '') : chatTitle(chat)}</p>
           <p className="text-sm text-white/70">
             {fullDate(m.ts)}
-            {items.length > 1 && ` · ${i + 1} of ${items.length}`}
+            {items.length > 1 && ` · ${tr('{i} of {n}', { i: i + 1, n: items.length })}`}
           </p>
         </div>
-        <button onClick={() => saveFile(a)} aria-label="Save" className="grid size-10 place-items-center rounded-full hover:bg-white/10">
+        <button onClick={() => saveFile(a)} aria-label={tr('Save')} className="grid size-10 place-items-center rounded-full hover:bg-white/10">
           <Icon name="download" />
         </button>
-        <button onClick={onClose} aria-label="Close" className="grid size-10 place-items-center rounded-full hover:bg-white/10">
+        <button onClick={onClose} aria-label={tr('Close')} className="grid size-10 place-items-center rounded-full hover:bg-white/10">
           <Icon name="close" />
         </button>
       </header>
@@ -979,7 +989,7 @@ function VideoPlayer({ src, chrome, setChrome, caption, poke, onFrame }: { src: 
         </span>
       )}
       {!playing && !waiting && (
-        <button {...own} onClick={toggle} aria-label="Play" className={`absolute top-1/2 left-1/2 grid size-20 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-black/45 backdrop-blur-md transition hover:bg-black/60 active:scale-95 ${chrome ? '' : 'opacity-0'}`}>
+        <button {...own} onClick={toggle} aria-label={tr('Play')} className={`absolute top-1/2 left-1/2 grid size-20 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-black/45 backdrop-blur-md transition hover:bg-black/60 active:scale-95 ${chrome ? '' : 'opacity-0'}`}>
           <Icon name="play" className="size-9 translate-x-0.5 fill-current" />
         </button>
       )}
@@ -995,7 +1005,7 @@ function VideoPlayer({ src, chrome, setChrome, caption, poke, onFrame }: { src: 
           max={len || 0}
           step={0.01}
           value={Math.min(time, len || 0)}
-          aria-label="Position"
+          aria-label={tr('Position')}
           onPointerDown={() => setSeeking(true)}
           onPointerUp={() => setSeeking(false)}
           onChange={(e) => {
@@ -1006,21 +1016,21 @@ function VideoPlayer({ src, chrome, setChrome, caption, poke, onFrame }: { src: 
           className="h-6 w-full cursor-pointer accent-[var(--lamp)]"
         />
         <div className="flex items-center gap-1">
-          <button onClick={toggle} aria-label={playing ? 'Pause' : 'Play'} className="grid size-11 place-items-center rounded-full hover:bg-white/10">
+          <button onClick={toggle} aria-label={playing ? tr('Pause') : tr('Play')} className="grid size-11 place-items-center rounded-full hover:bg-white/10">
             <Icon name={playing ? 'pause' : 'play'} className={`size-6 ${playing ? '' : 'fill-current'}`} />
           </button>
           <span className="px-1 text-sm text-white/85 tabular-nums">
             {fmtDur(time)} / {fmtDur(len)}
           </span>
           <span className="flex-1" />
-          <button onClick={() => setRate((r) => (r === 1 ? 1.5 : r === 1.5 ? 2 : 1))} aria-label="Playback speed" className="h-11 min-w-11 rounded-full px-2 text-sm font-semibold hover:bg-white/10">
+          <button onClick={() => setRate((r) => (r === 1 ? 1.5 : r === 1.5 ? 2 : 1))} aria-label={tr('Playback speed')} className="h-11 min-w-11 rounded-full px-2 text-sm font-semibold hover:bg-white/10">
             {rate}×
           </button>
-          <button onClick={() => setMuted((x) => !x)} aria-label={muted ? 'Unmute' : 'Mute'} className="grid size-11 place-items-center rounded-full hover:bg-white/10">
+          <button onClick={() => setMuted((x) => !x)} aria-label={muted ? tr('Unmute') : tr('Mute')} className="grid size-11 place-items-center rounded-full hover:bg-white/10">
             <Icon name={muted ? 'muted' : 'volume'} />
           </button>
           {document.fullscreenEnabled && (
-            <button onClick={() => (document.fullscreenElement ? document.exitFullscreen() : v.current?.closest('[role=dialog]')?.requestFullscreen())} aria-label="Fullscreen" className="grid size-11 place-items-center rounded-full hover:bg-white/10">
+            <button onClick={() => (document.fullscreenElement ? document.exitFullscreen() : v.current?.closest('[role=dialog]')?.requestFullscreen())} aria-label={tr('Fullscreen')} className="grid size-11 place-items-center rounded-full hover:bg-white/10">
               <Icon name="expand" />
             </button>
           )}
@@ -1036,13 +1046,14 @@ const VIEW_LINES = 5000
 export function TextViewer({ a, onClose }: { a: Att; onClose: () => void }) {
   const [text, setText] = useState<string | null>(null)
   const t = useTransfer(a.lid)
+  const url = useLocalUrl(a.lid)
   useEffect(() => {
     download(a).then(async (u) => {
       const blob = u && (await localBlob(a.lid))
       // The size in the message is the sender's word; read no more than a text file may be.
-      setText(blob ? await blob.slice(0, 2_000_000).text() : '')
+      if (blob) setText(await blob.slice(0, 2_000_000).text())
     })
-  }, [a.lid])
+  }, [a.lid, url])
   useEffect(() => {
     const key = (e: KeyboardEvent) => e.key === 'Escape' && (e.stopPropagation(), onClose())
     window.addEventListener('keydown', key, true)
@@ -1059,22 +1070,22 @@ export function TextViewer({ a, onClose }: { a: Att; onClose: () => void }) {
             <p className="truncate font-semibold">{a.name}</p>
             <p className="text-xs text-muted">
               {fmtSize(a.size)}
-              {text !== null && ` · ${all.length} lines`}
+              {text !== null && ` · ${trn(all.length, '1 line', '{n} lines')}`}
             </p>
           </div>
-          <button onClick={() => text !== null && copy(text, 'File contents copied')} aria-label="Copy contents" title="Copy" className="grid size-10 place-items-center rounded-full text-muted hover:bg-hover hover:text-ink">
+          <button onClick={() => text !== null && copy(text, tr('File contents copied'))} aria-label={tr('Copy contents')} title={tr('Copy')} className="grid size-10 place-items-center rounded-full text-muted hover:bg-hover hover:text-ink">
             <Icon name="copy" />
           </button>
-          <button onClick={() => saveFile(a)} aria-label="Save file" title="Save" className="grid size-10 place-items-center rounded-full text-muted hover:bg-hover hover:text-ink">
+          <button onClick={() => saveFile(a)} aria-label={tr('Save file')} title={tr('Save')} className="grid size-10 place-items-center rounded-full text-muted hover:bg-hover hover:text-ink">
             <Icon name="download" />
           </button>
-          <button onClick={onClose} aria-label="Close" className="grid size-10 place-items-center rounded-full text-muted hover:bg-hover hover:text-ink">
+          <button onClick={onClose} aria-label={tr('Close')} className="grid size-10 place-items-center rounded-full text-muted hover:bg-hover hover:text-ink">
             <Icon name="close" />
           </button>
         </header>
         <div className="scroll-thin min-h-0 flex-1 overflow-auto bg-raised/60">
           {text === null ? (
-            <div className="grid h-full place-items-center text-muted">{t ? <Ring p={t.p} /> : 'Loading…'}</div>
+            <div className="grid h-full place-items-center text-muted">{t?.err ? (goneText(t) ?? tr('Download failed')) : t ? <Ring p={t.p} /> : tr('Loading…')}</div>
           ) : (
             <pre className="min-w-max py-3 font-mono text-[13px] leading-[1.6]">
               {lines.map((l, i) => (
@@ -1083,7 +1094,7 @@ export function TextViewer({ a, onClose }: { a: Att; onClose: () => void }) {
                   <span className="pr-6 pl-3 whitespace-pre">{l || ' '}</span>
                 </div>
               ))}
-              {lines.length < all.length && <div className="sticky left-0 px-4 pt-3 font-sans text-sm text-muted">Showing the first {VIEW_LINES.toLocaleString()} lines. Save the file to see the rest.</div>}
+              {lines.length < all.length && <div className="sticky left-0 px-4 pt-3 font-sans text-sm text-muted">{tr('Showing the first {n} lines. Save the file to see the rest.', { n: VIEW_LINES.toLocaleString() })}</div>}
             </pre>
           )}
         </div>

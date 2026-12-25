@@ -1,4 +1,5 @@
 // What a bot can ask for after you tap one of its buttons: a form to fill in, or a note to read.
+import { tr } from './i18n'
 import { useState } from 'react'
 import * as fog from './fog'
 import { useFog } from './fog'
@@ -11,7 +12,7 @@ export function BotDialogs() {
     <>
       {form && <FormDialog key={`${form.msg}/${form.form.id}`} {...form} />}
       {alert && !form && (
-        <Dialog title={fog.personName(alert.from)} onClose={fog.closeAlert} actions={<Button onClick={fog.closeAlert}>OK</Button>}>
+        <Dialog title={fog.personName(alert.from)} onClose={fog.closeAlert} actions={<Button onClick={fog.closeAlert}>{tr('OK')}</Button>}>
           <p className="text-[15px] whitespace-pre-wrap">{alert.text}</p>
         </Dialog>
       )}
@@ -37,10 +38,10 @@ function FormDialog({ chat, msg, bot, form }: NonNullable<fog.State['form']>) {
       actions={
         <>
           <Button kind="ghost" onClick={fog.closeForm}>
-            Cancel
+            {tr('Cancel')}
           </Button>
           <Button disabled={!!missing} onClick={submit}>
-            Send
+            {tr('Send')}
           </Button>
         </>
       }
@@ -52,7 +53,7 @@ function FormDialog({ chat, msg, bot, form }: NonNullable<fog.State['form']>) {
           submit()
         }}
       >
-        <p className="text-[13px] text-muted">Goes only to {fog.personName(bot)}, end-to-end encrypted.</p>
+        <p className="text-[13px] text-muted">{tr('Goes only to {name}, end-to-end encrypted.', { name: fog.personName(bot) })}</p>
         {form.f.map((f, i) => {
           const common = {
             id: `bf-${f.id}`,
@@ -69,7 +70,7 @@ function FormDialog({ chat, msg, bot, form }: NonNullable<fog.State['form']>) {
             <label key={f.id} htmlFor={common.id} className="block">
               <span className="mb-1 block text-sm font-semibold">
                 {f.l}
-                {f.req && <span className="text-muted"> (required)</span>}
+                {f.req && <span className="text-muted">{' '}{tr('(required)')}</span>}
               </span>
               {f.long ? <textarea {...common} rows={4} className={`${common.className} resize-y`} /> : <input {...common} type={f.secret ? 'password' : 'text'} />}
             </label>

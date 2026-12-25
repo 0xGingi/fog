@@ -1,4 +1,5 @@
 // Shared UI primitives: icons, avatar, buttons, menus, dialogs, drawers, toasts.
+import { tr } from './i18n'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { retrySync, toast, useFog } from './fog'
 
@@ -120,8 +121,8 @@ export function Avatar({ id, name, src, size = 48 }: { id: string; name?: string
 
 /** Marks a bot account (it says so in its own encrypted profile). */
 export const BotBadge = () => (
-  <span className="shrink-0 rounded-md bg-lamp/15 px-1.5 py-px text-[11px] leading-4 font-semibold text-lamp" title="Bot">
-    bot
+  <span className="shrink-0 rounded-md bg-lamp/15 px-1.5 py-px text-[11px] leading-4 font-semibold text-lamp" title={tr('Bot')}>
+    {tr('bot')}
   </span>
 )
 
@@ -165,19 +166,19 @@ export function InboxProgress({ compact, mobile }: { compact?: boolean; mobile?:
   if (!sync || (!shown && !sync.paused)) return null
   const percent = sync.total ? Math.min(99, Math.floor(100 * sync.saved / sync.total)) : undefined
   if (compact) return sync.paused
-    ? <IconButton className="mx-auto text-danger" icon="sync" label="Retry saving messages" onClick={retrySync} />
-    : <span role="progressbar" aria-label="Syncing messages" aria-valuenow={percent} className="mx-auto py-2 text-lamp"><Spinner /></span>
+    ? <IconButton className="mx-auto text-danger" icon="sync" label={tr('Retry saving messages')} onClick={retrySync} />
+    : <span role="progressbar" aria-label={tr('Syncing messages')} aria-valuenow={percent} className="mx-auto py-2 text-lamp"><Spinner /></span>
   return (
     <div className={`shrink-0 px-4 py-2 text-[13px] ${mobile ? 'border-b border-line bg-panel md:hidden' : 'mb-1'}`}>
       {sync.paused ? (
         <div className="flex items-center gap-3">
-          <button className="min-h-10 rounded-xl bg-lamp/15 px-3 font-semibold text-ink hover:bg-lamp/25" onClick={retrySync}>Retry</button>
-          <p role="alert" className="flex-1">Sync paused. Free up space to save messages.</p>
+          <button className="min-h-10 rounded-xl bg-lamp/15 px-3 font-semibold text-ink hover:bg-lamp/25" onClick={retrySync}>{tr('Retry')}</button>
+          <p role="alert" className="flex-1">{tr('Sync paused. Free up space to save messages.')}</p>
         </div>
       ) : (
-        <div role="progressbar" aria-label="Syncing messages" aria-valuenow={percent} className="flex items-center gap-2 text-muted">
+        <div role="progressbar" aria-label={tr('Syncing messages')} aria-valuenow={percent} className="flex items-center gap-2 text-muted">
           <Spinner className="size-3.5 shrink-0 text-lamp motion-reduce:animate-none" />
-          <span>Syncing messages…</span>
+          <span>{tr('Syncing messages…')}</span>
           {percent !== undefined && <>
             <span className="tabular-nums">{percent}%</span>
             <span className="h-1 flex-1 overflow-hidden rounded-full bg-line"><span className="block h-full rounded-full bg-lamp transition-[width] motion-reduce:transition-none" style={{ width: percent + '%' }} /></span>
@@ -196,7 +197,7 @@ export function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boo
   )
 }
 
-export const copy = (t: string, what = 'Copied') =>
+export const copy = (t: string, what = tr('Copied')) =>
   navigator.clipboard.writeText(t).then(
     () => toast(what),
     () => toast("Couldn't copy. Your browser blocked clipboard access."),
@@ -398,7 +399,7 @@ export function Drawer({ title, onClose, children, side = 'left', actions }: { t
       aria-label={title}
     >
       <header className="flex h-16 shrink-0 items-center gap-2 px-3">
-        <IconButton icon={side === 'left' ? 'back' : 'close'} label="Close" onClick={close} />
+        <IconButton icon={side === 'left' ? 'back' : 'close'} label={tr('Close')} onClick={close} />
         <h2 className="flex-1 text-lg font-semibold">{title}</h2>
         {actions}
       </header>
@@ -413,7 +414,7 @@ export function Row({ icon, title, sub, onClick, right }: { icon: string; title:
     <Tag onClick={onClick} className={`flex w-full items-center gap-4 rounded-xl px-3 py-3 text-left ${onClick ? 'transition hover:bg-hover' : ''}`}>
       <Icon name={icon} className="size-6 shrink-0 text-muted" />
       <div className="min-w-0 flex-1">
-        <div className="truncate">{title}</div>
+        <div className="line-clamp-2 break-words">{title}</div>
         {sub && <div className="text-sm text-muted">{sub}</div>}
       </div>
       {right}

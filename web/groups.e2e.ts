@@ -1,7 +1,7 @@
 // bun groups.e2e.ts after building the release relay and WASM. The relay, accounts and
 // SQLite stores are disposable. Every client runs the app engine in its own process.
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Database } from 'bun:sqlite'
@@ -18,6 +18,7 @@ async function client(dir: string) {
   const { useStore, kv } = await import('./src/db')
   const { hasKey } = await import('./src/senderKeys')
   const fog = await import('./src/fog')
+  const media = await import('./src/media')
   useStore(openStore(dir))
   fog.setBotHooks({})
   await fog.boot()
@@ -127,6 +128,37 @@ async function client(dir: string) {
       const mid = await fog.sendMessage(id, text, opts)
       return fog.getState().chats[id].messages.find((m) => m.id === mid)?.status
     },
+    /** A file made here, sent to a chat; or one of a chat's files, by its place in the chat. */
+    async sendFile(id: string, text: string) {
+      await media.storeLocal('file-' + text, new Blob([text]))
+      await fog.sendAtt(id, { lid: 'file-' + text, kind: 'file', size: text.length, mime: 'text/plain', name: 'a.txt' })
+    },
+    async file(id: string, n = -1, open = false) {
+      const att = fog.getState().chats[id]?.messages.filter((m) => m.att).at(n)?.att
+      if (att && open) await media.download(att)
+      return att && { id: att.id, text: await (await media.localBlob(att.lid))?.text() }
+    },
+    files: (id: string) => fog.getState().chats[id]?.messages.filter((m) => m.att).length,
+    async loseFiles(id: string) {
+      for (const m of fog.getState().chats[id].messages) if (m.att) media.dropLocal(m.att.lid)
+    },
+    async addSticker(id: string) { fog.saveSticker(fog.getState().chats[id].messages.findLast((m) => m.att)!.att!) },
+    async sendSticker(id: string) { await fog.sendAtt(id, fog.getState().stickers[0]) },
+    /** A "photo" is any bytes here: nothing in the media backup looks inside. */
+    async sendPhoto(id: string, text: string, size = text.length) {
+      await media.storeLocal('photo-' + text, new Blob([text.padEnd(size)]))
+      await fog.sendAtt(id, { lid: 'photo-' + text, kind: 'photo', size, mime: 'image/webp', name: 'a.webp' })
+    },
+    async backupMedia(on: boolean) {
+      fog.updateSettings({ backupMedia: on })
+      await fog.backupMedia()
+      return fog.getState().backup
+    },
+    async backUp() { await fog.backupNow(); await fog.backupMedia(); return fog.getState().backup },
+    settings: () => fog.getState().settings,
+    async deleteLast(id: string) { fog.deleteMessages(id, [fog.getState().chats[id].messages.findLast((m) => m.att)!.id], false) },
+    async restore(phrase: string) { await fog.createAccount(phrase); await fog.waitOnline() },
+    forward(chat: string, to: string) { fog.forward(chat, [fog.getState().chats[chat].messages.findLast((m) => m.att)!.id], [to]) },
     linkCode: () => new Promise<string>((resolve, reject) => {
       linked = fog.linkThisDevice(resolve, () => {}, new AbortController().signal, async () => true)
       linked.catch(reject)
@@ -282,11 +314,119 @@ async function mainDevice(launch: (name: string) => Promise<any>, a: any) {
   console.log('ok  main device moved with the recovery phrase, offline and online')
 }
 
+// The server deletes uploads after 45 days. A linked device gets old files from another one, and
+// sending an old file again uploads it again.
+async function expiredFiles(dir: string, launch: (name: string) => Promise<any>, a: any) {
+  const blobs = join(dir, 'blobs')
+  const expire = () => readdirSync(blobs).forEach((f) => rmSync(join(blobs, f)))
+  const main = await launch('erin')
+  const erin = await main.call('register')
+  const alice = await a.call('register')
+  await main.call('chat', alice)
+  await main.call('say', alice, 'Hi')
+  await a.wait(erin, 'first message', (s: any) => s.texts?.includes('Hi'))
+  await a.call('accept', erin)
+  await main.call('sendFile', alice, 'holiday')
+  await main.call('addSticker', alice)
+  const old = (await main.call('file', alice)).id
+  assert.equal((await a.call('file', erin, -1, true)).text, 'holiday')
+  const laptop = await launch('erins-laptop')
+  await main.call('link', await laptop.call('linkCode'))
+  await laptop.call('linked')
+  expire()
+  // The phone is off: the request waits for it.
+  await main.stop()
+  assert.equal((await laptop.call('file', alice, -1, true)).text, undefined)
+  const phone = await launch('erin')
+  await phone.call('register')
+  await until(async () => (await laptop.call('file', alice)).text === 'holiday', 'expired file from another device')
+  const fresh = (await laptop.call('file', alice)).id
+  assert.notEqual(fresh, old)
+  assert.equal((await phone.call('file', alice)).id, fresh)
+  // The upload is still there, so using it again doesn't repeat it.
+  await phone.call('sendSticker', alice)
+  assert.equal(readdirSync(blobs).length, 1)
+  for (const again of ['sendSticker', 'forward']) {
+    const n = await a.call('files', erin)
+    expire()
+    await phone.call(again, alice, alice)
+    await until(async () => (await a.call('files', erin)) > n, again + ' of an expired file')
+    assert.equal((await a.call('file', erin, -1, true)).text, 'holiday', again)
+  }
+  // Nobody has it any more: no answer, and no upload.
+  expire()
+  await phone.call('loseFiles', alice)
+  await laptop.call('loseFiles', alice)
+  assert.equal((await laptop.call('file', alice, -1, true)).text, undefined)
+  await Bun.sleep(300)
+  assert.equal(readdirSync(blobs).length, 0)
+  await a.call('remove', erin)
+  await Promise.all([phone, laptop].map((p) => p.stop()))
+  console.log('ok  files the server deleted come back from another device, and are uploaded again when reused')
+}
+
 function freeHost() {
   const port = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } })
   const host = '127.0.0.1:' + port.port
   port.stop(true)
   return host
+}
+
+// With the media backup on, photos outlive the 45 days: on this device, on a linked one, and on a new
+// phone with only the recovery phrase.
+async function mediaBackup(dir: string, launch: (name: string) => Promise<any>, a: any) {
+  const blobs = join(dir, 'blobs')
+  const rows = () => {
+    const db = new Database(join(dir, 'relay.db'), { readonly: true })
+    try {
+      return db.query<{ blob: string }, []>('SELECT blob FROM media_backup UNION SELECT backup FROM accounts WHERE backup IS NOT NULL').all().map((r) => r.blob)
+    } finally { db.close() }
+  }
+  // What the hourly sweep would leave after 45 days.
+  const expire = () => { const keep = rows(); readdirSync(blobs).filter((f) => !keep.includes(f)).forEach((f) => rmSync(join(blobs, f))) }
+  const phone = await launch('frank')
+  const frank = await phone.call('register')
+  const alice = await a.call('register')
+  await phone.call('chat', alice)
+  await phone.call('sendPhoto', alice, 'beach')
+  await phone.call('sendFile', alice, 'taxes')
+  await a.wait(frank, 'photo and file', (s: any) => s.texts?.length === 2)
+  await a.call('accept', frank)
+  assert.equal((await phone.call('backUp')).used, undefined, 'off unless turned on')
+  assert.equal(rows().length, 1)
+  assert.equal((await phone.call('backupMedia', true)).used, 65_536)
+  assert.equal(rows().length, 2, 'the photo, not the file')
+  assert.ok(!rows().includes((await phone.call('file', alice, 0)).id), 'under another id')
+  const laptop = await launch('franks-laptop')
+  await phone.call('link', await laptop.call('linkCode'))
+  await laptop.call('linked')
+  expire()
+  await phone.call('loseFiles', alice)
+  for (const p of [phone, laptop]) assert.equal((await p.call('file', alice, 0, true)).text, 'beach')
+  // Room for one megabyte in this test: a photo that doesn't fit is left out, and it says so.
+  await phone.call('sendPhoto', alice, 'huge', 1_100_000)
+  assert.equal((await phone.call('backUp')).full, true)
+  await phone.call('deleteLast', alice)
+  assert.equal((await phone.call('backUp')).full, false)
+  const phrase = await phone.call('phrase')
+  await Promise.all([phone, laptop].map((p) => p.stop()))
+  const fresh = await launch('franks-new-phone')
+  await fresh.call('restore', phrase)
+  await until(async () => (await fresh.call('files', alice)) === 2, 'chats from the backup')
+  assert.equal((await fresh.call('file', alice, 0, true)).text, 'beach')
+  assert.equal((await fresh.call('file', alice, 1, true)).text, undefined)
+  await until(async () => (await fresh.call('settings')).backupMedia, 'media backup to stay on')
+  assert.equal((await fresh.call('backUp')).used, 65_536)
+  // Deleted from the chat: out of the backup too. Off: all of it goes.
+  await fresh.call('sendPhoto', alice, 'city')
+  assert.equal((await fresh.call('backUp')).used, 131_072)
+  await fresh.call('deleteLast', alice)
+  assert.equal((await fresh.call('backUp')).used, 65_536)
+  await fresh.call('backupMedia', false)
+  assert.equal(rows().length, 1)
+  await a.call('remove', frank)
+  await fresh.stop()
+  console.log('ok  media backup brings photos back after they expire, and on a new phone')
 }
 
 async function suite() {
@@ -297,7 +437,7 @@ async function suite() {
   const relay = async () => {
     const target = process.env.CARGO_TARGET_DIR || join(import.meta.dir, '../target')
     const p = Bun.spawn([join(target, 'release/fog-server')], {
-      env: { FOG_ADDR: host, FOG_DB: join(dir, 'relay.db'), FOG_BLOBS: join(dir, 'blobs'), FOG_POW_BITS: '3', FOG_STUN: 'off' },
+      env: { FOG_ADDR: host, FOG_DB: join(dir, 'relay.db'), FOG_BLOBS: join(dir, 'blobs'), FOG_POW_BITS: '3', FOG_STUN: 'off', FOG_MEDIA_BACKUP_MB: '1' },
       stdout: 'ignore', stderr: 'inherit',
     })
     procs.add(p)
@@ -364,6 +504,8 @@ async function suite() {
     for (const [p, id] of [[b, bob], [c, carol]] as const) await Promise.all([p.call('remove', alice), a.call('remove', id)])
     console.log('ok  usernames checked against the log, and a contact on another log noticed')
     await mainDevice(launch, a)
+    await expiredFiles(dir, launch, a)
+    await mediaBackup(dir, launch, a)
     const g = await a.call('create', 'Team', [bob, carol])
     for (const p of [b, c]) {
       await p.wait(g, 'invitation', (s) => s.group?.v === 1)

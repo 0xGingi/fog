@@ -1,3 +1,4 @@
+import { tr } from './i18n'
 import { Component, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
@@ -98,10 +99,10 @@ class Crashed extends Component<{ children: ReactNode }, { error: Error | null }
     return (
       <div className="grid h-full place-items-center bg-panel p-6 text-center text-ink">
         <div className="max-w-sm">
-          <p className="text-lg font-semibold">Something went wrong</p>
-          <p className="mt-2 text-sm text-muted">Fog hit an unexpected problem. Your messages and keys are safe on this device.</p>
+          <p className="text-lg font-semibold">{tr('Something went wrong')}</p>
+          <p className="mt-2 text-sm text-muted">{tr('Fog hit an unexpected problem. Your messages and keys are safe on this device.')}</p>
           <button onClick={() => location.reload()} className="mt-5 rounded-full bg-lamp px-5 py-2.5 font-semibold text-lamp-ink">
-            Reload Fog
+            {tr('Reload Fog')}
           </button>
           <p className="mt-4 font-mono text-xs break-words text-muted/70">{String(this.state.error.message).slice(0, 200)}</p>
         </div>

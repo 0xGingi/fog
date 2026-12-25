@@ -4,6 +4,7 @@
 // the Signal session (callseal.ts), so a recorded call stays shut to a future quantum computer.
 // Group calls are a mesh (everyone connects to everyone, up to 8 people),
 // always through our TURN relay, so nobody in the call learns anyone else's IP address.
+import { tr } from './i18n'
 import { useSyncExternalStore } from 'react'
 import * as fog from './fog'
 import { answerKey, offerKey, prepare, seal, sealableVideo, sealConfig, sealing } from './callseal'
@@ -37,11 +38,13 @@ export type Call = {
   facing?: 'user' | 'environment'
   /** How many cameras this device has (counted once the camera is in use). */
   cams?: number
+  /** The connection dropped (a network change, say) and is being repaired. */
+  reconnecting?: boolean
   /** Shrunk to a floating card so the rest of Fog can be used; the call carries on. */
   minimized?: boolean
 }
 /** Someone in a group call: one of their devices, keyed "<account>.<device>". */
-export type GroupPeer = { who: string; stream?: MediaStream; connected: boolean; sharing?: boolean }
+export type GroupPeer = { who: string; stream?: MediaStream; connected: boolean; reconnecting?: boolean; sharing?: boolean }
 export const MAX_GROUP_CALL = 8
 
 let call: Call | null = null
@@ -137,7 +140,7 @@ export async function flipCamera() {
       want = { ...VIDEO, facingMode: { exact: facing } }
     } else {
       const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput' && d.deviceId)
-      if (cams.length < 2) return void fog.toast('There is no other camera')
+      if (cams.length < 2) return void fog.toast(tr('There is no other camera'))
       const i = cams.findIndex((d) => d.deviceId === was.deviceId)
       want = { ...VIDEO, deviceId: { exact: cams[(i + 1) % cams.length].deviceId } }
     }
@@ -147,7 +150,7 @@ export async function flipCamera() {
     try {
       next = await navigator.mediaDevices.getUserMedia({ video: want })
     } catch {
-      fog.toast("Couldn't switch the camera")
+      fog.toast(tr("Couldn't switch the camera"))
       facing = c.facing
       next = await navigator.mediaDevices.getUserMedia({ video: { ...VIDEO, ...(was.deviceId ? { deviceId: was.deviceId } : { facingMode: c.facing ?? 'user' }) } })
     }
@@ -201,10 +204,71 @@ export const minimize = (minimized: boolean) => call && call.phase !== 'ended' &
 /** Wait for ICE gathering so one encrypted message carries the full SDP (no trickle round trips). */
 function gathered(p: RTCPeerConnection) {
   return new Promise<void>((res) => {
-    if (p.iceGatheringState === 'complete') return res()
+    // On a restart the state still says 'complete' from last time: the new description has no addresses yet.
+    const done = () => p.iceGatheringState === 'complete' && /a=candidate/.test(p.localDescription?.sdp ?? '')
+    if (done()) return res()
     const t = setTimeout(res, 2500)
-    p.addEventListener('icegatheringstatechange', () => p.iceGatheringState === 'complete' && (clearTimeout(t), res()))
+    p.addEventListener('icegatheringstatechange', () => done() && (clearTimeout(t), res()))
   })
+}
+
+/**
+ * Keep a call going when its connection drops: Wi-Fi to mobile data, a tunnel, a router restart.
+ * Whoever made the original offer sends a new one with fresh network addresses (an ICE restart) every
+ * few seconds until it's back; the other side answers. The media keys and the DTLS session stay as
+ * they are, so nothing about the encryption is renegotiated. An older Fog doesn't answer, and the call
+ * ends as before.
+ */
+const REPAIR_FOR = 30_000
+type Repair = { offerer: boolean; send: (k: 'restart' | 'restarted', sdp: string, n: number) => Promise<unknown>; show: (on: boolean) => void; lost: () => void; was?: boolean; since?: number; timer?: number; n: number }
+const repairs = new WeakMap<RTCPeerConnection, Repair>()
+const keepUp = (p: RTCPeerConnection, r: Omit<Repair, 'n'>) => void repairs.set(p, { ...r, n: 0 })
+/** The connection's state changed. True if this took care of it: it was up before and is worth repairing. */
+function repair(p: RTCPeerConnection) {
+  const r = repairs.get(p)
+  if (!r) return false
+  if (p.connectionState === 'connected') {
+    r.was = true
+    clearTimeout(r.timer)
+    if (r.since) (r.since = undefined), r.show(false)
+    return false
+  }
+  if (!r.was || !['disconnected', 'failed'].includes(p.connectionState)) return false
+  if (r.since) return true
+  r.since = Date.now()
+  r.show(true)
+  const attempt = async () => {
+    if (!r.since || p.connectionState === 'closed') return
+    if (Date.now() - r.since > REPAIR_FOR) return r.lost()
+    r.timer = window.setTimeout(attempt, 5000)
+    if (!r.offerer) return
+    try {
+      const n = ++r.n
+      await p.setLocalDescription(await p.createOffer({ iceRestart: true }))
+      await gathered(p)
+      if (r.since && n === r.n) await r.send('restart', p.localDescription!.sdp, n)
+    } catch {
+      // Still offline: the next try has a new offer.
+    }
+  }
+  // Short drops mend themselves.
+  r.timer = window.setTimeout(attempt, 1500)
+  return true
+}
+/** Their half of a repair. */
+async function repairSignal(p: RTCPeerConnection, m: { k: string; sdp?: string; n?: number }) {
+  const r = repairs.get(p)
+  if (!r?.was || typeof m.sdp !== 'string' || m.sdp.length > 30_000 || !Number.isSafeInteger(m.n)) return
+  try {
+    if (m.k === 'restart' && !r.offerer) {
+      await p.setRemoteDescription({ type: 'offer', sdp: m.sdp })
+      await p.setLocalDescription(await p.createAnswer())
+      await gathered(p)
+      await r.send('restarted', p.localDescription!.sdp, m.n!)
+    } else if (m.k === 'restarted' && r.offerer && m.n === r.n) await p.setRemoteDescription({ type: 'answer', sdp: m.sdp })
+  } catch (e) {
+    console.warn('call repair', e)
+  }
 }
 
 /** A few seconds into a connection: if its media turns out not to be sealed after all (callseal.ts), `fail`. */
@@ -225,28 +289,34 @@ async function connect(stream: MediaStream) {
     remote.addTrack(e.track)
     patch({ remote })
   }
+  const c = call!
+  keepUp(p, {
+    offerer: c.out,
+    send: (k, sdp, n) => fog.sendSignal(c.peer, { id: c.id, k, sdp, n, to: current()?.dev }),
+    show: (reconnecting) => p === pc && patch({ reconnecting }),
+    lost: () => p === pc && (signal('end'), finish(tr('Connection lost'))),
+  })
   p.onconnectionstatechange = () => {
-    if (p !== pc) return
+    if (p !== pc || repair(p)) return
     if (p.connectionState === 'connected' && call?.phase !== 'active') {
       tone(null)
       patch({ phase: 'active', started: Date.now() })
-      checkSeal(p, () => p === pc && (signal('end'), finish("Couldn't secure this call")))
+      checkSeal(p, () => p === pc && (signal('end'), finish(tr("Couldn't secure this call"))))
     }
-    if (p.connectionState === 'failed') finish("Couldn't connect")
-    if (p.connectionState === 'disconnected') setTimeout(() => p === pc && p.connectionState === 'disconnected' && finish('Connection lost'), 6000)
+    if (p.connectionState === 'failed') finish(tr("Couldn't connect"))
   }
   return p
 }
 
 export async function startCall(peer: string, video: boolean) {
-  if (call) return fog.toast("You're already in a call")
+  if (call) return fog.toast(tr("You're already in a call"))
   let stream: MediaStream
   try {
     stream = await media(video)
   } catch {
-    return fog.toast(`Fog needs ${video ? 'camera and microphone' : 'microphone'} access to call`)
+    return fog.toast(video ? tr('Fog needs camera and microphone access to call') : tr('Fog needs microphone access to call'))
   }
-  if (current()) return (stopAll(stream), fog.toast("You're already in a call"))
+  if (current()) return (stopAll(stream), fog.toast(tr("You're already in a call")))
   const id = crypto.randomUUID()
   set({ id, peer, out: true, video, phase: 'ringing', muted: false, camOff: false, local: stream })
   const p = await connect(stream)
@@ -255,8 +325,8 @@ export async function startCall(peer: string, video: boolean) {
   await gathered(p)
   if (current()?.id !== id) return
   tone('ringback')
-  timer = window.setTimeout(() => current()?.id === id && current()?.phase === 'ringing' && (signal('end'), finish('No answer')), 45_000)
-  fog.sendSignal(peer, { id, k: 'offer', sdp: p.localDescription!.sdp, video, ek: offerKey(p) }).catch(() => finish("Couldn't reach them"))
+  timer = window.setTimeout(() => current()?.id === id && current()?.phase === 'ringing' && (signal('end'), finish(tr('No answer'))), 45_000)
+  fog.sendSignal(peer, { id, k: 'offer', sdp: p.localDescription!.sdp, video, ek: offerKey(p) }).catch(() => finish(tr("Couldn't reach them")))
 }
 
 export async function accept(video = call?.video ?? false) {
@@ -269,7 +339,7 @@ export async function accept(video = call?.video ?? false) {
   try {
     stream = await media(video)
   } catch {
-    fog.toast(`Fog needs ${video ? 'camera and microphone' : 'microphone'} access to answer`)
+    fog.toast(video ? tr('Fog needs camera and microphone access to answer') : tr('Fog needs microphone access to answer'))
     return decline()
   }
   // They hung up while we were asking for the mic/camera: finish() couldn't stop what we didn't have yet.
@@ -285,7 +355,7 @@ export async function accept(video = call?.video ?? false) {
   await p.setLocalDescription(await p.createAnswer())
   await gathered(p)
   if (!live(c.id)) return (p.close(), pc === p && (pc = null))
-  fog.sendSignal(c.peer, { id: c.id, k: 'answer', sdp: p.localDescription!.sdp, to: c.dev, ek }).catch(() => finish("Couldn't reach them"))
+  fog.sendSignal(c.peer, { id: c.id, k: 'answer', sdp: p.localDescription!.sdp, to: c.dev, ek }).catch(() => finish(tr("Couldn't reach them")))
   fog.callHandled(c.id)
 }
 
@@ -295,15 +365,15 @@ export const decline = () => {
   // A group call just stops ringing here; the others carry on.
   if (!call?.group) signal('decline')
   fog.callHandled(call?.id ?? '')
-  finish('Declined', true)
+  finish(tr('Declined'), true)
 }
 export const hangup = () => {
   if (call?.group) {
     if (call.joined) fog.sendGroupSignal(call.group, { id: call.id, k: 'leave' }).catch(() => {})
-    return finish(call.started ? 'Left the call' : 'Cancelled')
+    return finish(call.started ? tr('Left the call') : tr('Cancelled'))
   }
   signal('end')
-  finish(call?.started ? 'Call ended' : 'Cancelled')
+  finish(call?.started ? tr('Call ended') : tr('Cancelled'))
 }
 
 export function toggleMute() {
@@ -371,7 +441,7 @@ function finish(reason: string, declinedByMe = false, record = true) {
   c.local?.getTracks().forEach((t) => t.stop())
   const dur = c.started ? (Date.now() - c.started) / 1000 : undefined
   if (record && c.group) fog.addCallRecord(c.peer, { out: c.out, video: c.video, dur, group: true, missed: !c.started }, c.out ? undefined : c.from)
-  else if (record) fog.addCallRecord(c.peer, { out: c.out, video: c.video, dur, missed: !c.out && !c.started && !declinedByMe, declined: declinedByMe || reason === 'Declined' })
+  else if (record) fog.addCallRecord(c.peer, { out: c.out, video: c.video, dur, missed: !c.out && !c.started && !declinedByMe, declined: declinedByMe || reason === tr('Declined') })
   set({ ...c, phase: 'ended', ended: reason, local: undefined, remote: undefined })
   setTimeout(() => call?.id === c.id && set(null), 1400)
 }
@@ -381,7 +451,7 @@ fog.setCallHandler((from, dev, p) => {
   if (p.gc) return groupSignal(from, dev, p)
   // Another of our devices picked this call up (or declined it): stop ringing here.
   if (p.k === 'elsewhere') {
-    if (from === fog.getState().me?.id && call?.id === p.id && !call.out && call.phase === 'ringing') finish('Answered on another device', false, false)
+    if (from === fog.getState().me?.id && call?.id === p.id && !call.out && call.phase === 'ringing') finish(tr('Answered on another device'), false, false)
     return
   }
   if (p.k === 'offer') {
@@ -394,10 +464,10 @@ fog.setCallHandler((from, dev, p) => {
     set({ id: p.id, peer: from, out: false, video: !!p.video, phase: 'ringing', muted: false, camOff: false, dev })
     tone('ring')
     const id = p.id
-    timer = window.setTimeout(() => call?.id === id && call.phase === 'ringing' && finish('Missed'), 45_000)
+    timer = window.setTimeout(() => call?.id === id && call.phase === 'ringing' && finish(tr('Missed')), 45_000)
     if (document.visibilityState !== 'visible' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
       const c = fog.getState().chats[from]
-      const n = new Notification(c ? fog.chatTitle(c) : 'Incoming call', { body: `Incoming ${p.video ? 'video' : 'voice'} call`, tag: `call-${p.id}`, requireInteraction: true })
+      const n = new Notification(c ? fog.chatTitle(c) : tr('Incoming call'), { body: p.video ? tr('Incoming video call') : tr('Incoming voice call'), tag: `call-${p.id}`, requireInteraction: true })
       n.onclick = () => (window.focus(), n.close())
     }
     return
@@ -415,12 +485,13 @@ fog.setCallHandler((from, dev, p) => {
     const conn = pc
     const sdp = p.sdp
     // Sealing goes on before the answer is applied, so not one frame leaves unsealed.
-    if (conn) Promise.resolve().then(() => (seal(conn, p.ek), conn.setRemoteDescription({ type: 'answer', sdp }))).catch(() => finish("Couldn't connect"))
+    if (conn) Promise.resolve().then(() => (seal(conn, p.ek), conn.setRemoteDescription({ type: 'answer', sdp }))).catch(() => finish(tr("Couldn't connect")))
   }
   if (p.k === 'screen') patch({ peerSharing: p.on === true })
-  if (p.k === 'end') finish(call.started ? 'Call ended' : call.out ? 'Call ended' : 'Missed')
-  if (p.k === 'decline') finish('Declined')
-  if (p.k === 'busy') finish('Busy on another call')
+  if ((p.k === 'restart' || p.k === 'restarted') && pc) void repairSignal(pc, p)
+  if (p.k === 'end') finish(call.started ? tr('Call ended') : call.out ? tr('Call ended') : tr('Missed'))
+  if (p.k === 'decline') finish(tr('Declined'))
+  if (p.k === 'busy') finish(tr('Busy on another call'))
 })
 
 // ---------- group calls ----------
@@ -449,13 +520,13 @@ fog.onState(() => {
   queueMicrotask(() => {
     const c = current()
     if (!c?.group || c.phase === 'ended') return
-    if (!fog.isGroupMember(c.group, fog.getState().me?.id ?? '')) return finish('You left the group')
+    if (!fog.isGroupMember(c.group, fog.getState().me?.id ?? '')) return finish(tr('You left the group'))
     for (const key of [...present]) if (!fog.isGroupMember(c.group, key.split('.')[0])) present.delete(key)
     for (const [key, p] of [...gpeers]) if (!fog.isGroupMember(c.group, p.who)) dropPeer(key)
   })
 })
 
-async function groupPc(key: string, who: string, dev: number) {
+async function groupPc(key: string, who: string, dev: number, offerer: boolean) {
   const old = gpeers.get(key)
   if (old) return old.pc
   const iceServers = await fog.iceServers()
@@ -475,8 +546,15 @@ async function groupPc(key: string, who: string, dev: number) {
     stream.addTrack(e.track)
     setPeer(key, { stream })
   }
+  const { id, group } = call
+  keepUp(p, {
+    offerer,
+    send: (k, sdp, n) => fog.sendSignal(who, { id, k, sdp, n, gc: group, to: dev }),
+    show: (reconnecting) => gpeers.get(key)?.pc === p && setPeer(key, { reconnecting }),
+    lost: () => gpeers.get(key)?.pc === p && dropPeer(key),
+  })
   p.onconnectionstatechange = () => {
-    if (gpeers.get(key)?.pc !== p) return
+    if (gpeers.get(key)?.pc !== p || repair(p)) return
     if (p.connectionState === 'connected') {
       setPeer(key, { connected: true })
       checkSeal(p, () => gpeers.get(key)?.pc === p && dropPeer(key))
@@ -495,25 +573,25 @@ function dropPeer(key: string) {
   // Everyone else left: the call is over for us too.
   if (call?.joined && call.started && !gpeers.size) {
     fog.sendGroupSignal(call.group!, { id: call.id, k: 'leave' }).catch(() => {})
-    finish('Call ended')
+    finish(tr('Call ended'))
   }
 }
 
 export async function startGroupCall(group: string, video: boolean) {
-  if (call) return fog.toast("You're already in a call")
+  if (call) return fog.toast(tr("You're already in a call"))
   let stream: MediaStream
   try {
     stream = await media(video)
   } catch {
-    return fog.toast(`Fog needs ${video ? 'camera and microphone' : 'microphone'} access to call`)
+    return fog.toast(video ? tr('Fog needs camera and microphone access to call') : tr('Fog needs microphone access to call'))
   }
-  if (current()) return (stopAll(stream), fog.toast("You're already in a call"))
+  if (current()) return (stopAll(stream), fog.toast(tr("You're already in a call")))
   const id = crypto.randomUUID()
   present.clear()
   set({ id, peer: group, group, out: true, video, phase: 'ringing', muted: false, camOff: false, local: stream, joined: true, peers: {} })
   tone('ringback')
   timer = window.setTimeout(() => current()?.id === id && !current()?.started && hangup(), 45_000)
-  fog.sendGroupSignal(group, { id, k: 'ring', video }).catch(() => finish("Couldn't reach the group"))
+  fog.sendGroupSignal(group, { id, k: 'ring', video }).catch(() => finish(tr("Couldn't reach the group")))
 }
 
 async function acceptGroup(video: boolean) {
@@ -525,23 +603,23 @@ async function acceptGroup(video: boolean) {
   try {
     stream = await media(video)
   } catch {
-    fog.toast(`Fog needs ${video ? 'camera and microphone' : 'microphone'} access to join`)
+    fog.toast(video ? tr('Fog needs camera and microphone access to join') : tr('Fog needs microphone access to join'))
     return decline()
   }
   if (!live(c.id)) return stopAll(stream)
   if (present.size >= MAX_GROUP_CALL) {
     stream.getTracks().forEach((t) => t.stop())
-    fog.toast(`Group calls are limited to ${MAX_GROUP_CALL} people`)
-    return finish('Call full', false, false)
+    fog.toast(tr('Group calls are limited to {max} people', { max: MAX_GROUP_CALL }))
+    return finish(tr('Call full'), false, false)
   }
   patch({ phase: 'connecting', local: stream, video, joined: true })
   fog.callHandled(c.id)
-  fog.sendGroupSignal(c.group, { id: c.id, k: 'hello' }).catch(() => finish("Couldn't reach the group"))
+  fog.sendGroupSignal(c.group, { id: c.id, k: 'hello' }).catch(() => finish(tr("Couldn't reach the group")))
   // Nobody connects within a while (they all left meanwhile): give up.
-  timer = window.setTimeout(() => current()?.id === c.id && !current()?.started && finish("Couldn't connect"), 30_000)
+  timer = window.setTimeout(() => current()?.id === c.id && !current()?.started && finish(tr("Couldn't connect")), 30_000)
 }
 
-async function groupSignal(from: string, dev: number, p: { id: string; k: string; gc?: string; sdp?: string; video?: boolean; on?: boolean; ek?: string }) {
+async function groupSignal(from: string, dev: number, p: { id: string; k: string; gc?: string; sdp?: string; n?: number; video?: boolean; on?: boolean; ek?: string }) {
   const gid = p.gc!
   // Only members of the group (and only while we're in it ourselves).
   if (!fog.isGroupMember(gid, from) || fog.isBlocked(from)) return
@@ -553,14 +631,14 @@ async function groupSignal(from: string, dev: number, p: { id: string; k: string
     set({ id: p.id, peer: gid, group: gid, from, out: false, video: !!p.video, phase: 'ringing', muted: false, camOff: false, joined: false, peers: {} })
     tone('ring')
     const id = p.id
-    timer = window.setTimeout(() => call?.id === id && !call.joined && finish('Missed'), 45_000)
+    timer = window.setTimeout(() => call?.id === id && !call.joined && finish(tr('Missed')), 45_000)
     return
   }
   if (call?.id !== p.id || call.group !== gid) return
   if (p.k === 'hello') {
     present.add(key)
     if (!call.joined || gpeers.has(key) || gpeers.size + 1 >= MAX_GROUP_CALL) return
-    const pcx = await groupPc(key, from, dev)
+    const pcx = await groupPc(key, from, dev, true)
     if (!pcx) return
     sealableVideo(pcx)
     await pcx.setLocalDescription(await pcx.createOffer())
@@ -572,7 +650,7 @@ async function groupSignal(from: string, dev: number, p: { id: string; k: string
   }
   if (p.k === 'offer' && call.joined && typeof p.sdp === 'string' && p.sdp.length <= 30_000) {
     present.add(key)
-    const pcx = await groupPc(key, from, dev)
+    const pcx = await groupPc(key, from, dev, false)
     if (!pcx) return
     await pcx.setRemoteDescription({ type: 'offer', sdp: p.sdp })
     sealableVideo(pcx)
@@ -592,11 +670,15 @@ async function groupSignal(from: string, dev: number, p: { id: string; k: string
     return
   }
   if (p.k === 'screen') return setPeer(key, { sharing: p.on === true })
+  if (p.k === 'restart' || p.k === 'restarted') {
+    const conn = gpeers.get(key)?.pc
+    return conn && repairSignal(conn, p)
+  }
   if (p.k === 'leave') {
     present.delete(key)
     if (gpeers.has(key)) return dropPeer(key)
     // Still ringing here and everyone has gone: stop ringing.
-    if (!call.joined && !present.size) finish('Missed')
+    if (!call.joined && !present.size) finish(tr('Missed'))
   }
 }
 

@@ -1,10 +1,11 @@
 // Client engine: keys, server connection, Signal sessions, chats, groups.
 // Everything that touches crypto goes through `serial` so ratchet state is saved in order.
+import { tr, trn } from './i18n'
 import { useSyncExternalStore } from 'react'
 import init, { Account, link_agree, link_kem_decap, link_kem_encap, link_kem_keypair, link_keypair, new_mnemonic, solve_pow, valid_mnemonic } from './core/fog_core.js'
 import { InboxBuffer, PAGE_SIZE, queuedBeforeResume, Receipts, type Arrival, type Envelope, type Receipt, type SyncProgress } from './inbox'
 import { isUnlocked, kv, kvBatch, kvClear, lockEnabled, lockPrivacy, StorageError } from './db'
-import { chime, dropLocal, MAX_FILE, SERVER, prepare, prepareSticker, upload, download, type Att, type Kind } from './media'
+import { chime, DEFAULT_SERVER, dropLocal, MAX_FILE, SERVER, prepare, prepareSticker, upload, download, clearTransfer, expired, localBlob, MAX_COPY, onExpired, uploadCopy, type Att, type Kind } from './media'
 
 import { badgeCount, messageAlert, type GroupAlerts } from './chatPreferences'
 export { alertMode, groupActivity, isMuted, type GroupAlerts } from './chatPreferences'
@@ -126,8 +127,8 @@ export type Chat = {
 }
 export type Person = { username?: string | null; name?: string; avatar?: string; sent?: number; /** Their sealed-sender access key. */ ak?: string; /** Their sealed-sender wrap key (never sent to the server), and which of their devices open wrapped messages. */ wk?: string; wd?: number[]; /** Devices that understand upgraded groups. */ gd?: number[]; /** Safety number confirmed in person. */ verified?: boolean; /** A bot, and what it offers. */ bot?: BotInfo; /** Their devices the server says were unlinked (ids aren't reused): sealed messages from one are refused. */ gone?: number[] }
 export type Profile = { name: string; avatar?: string; v: number; bot?: BotInfo }
-export const RELEASE = '0.8.1'
-export type Settings = { seenRelease?: string; readReceipts: boolean; typing: boolean; sounds: boolean; theme: 'system' | 'light' | 'dark'; textSize: number; linkPreviews: boolean; relayCalls: boolean; autoLock: number; lockPrompted?: boolean; /** Encrypted chat backup to the server (main device; on unless turned off). */ backup?: boolean; /** Desktop app: native notifications. */ notifications?: boolean; /** Show the sender and text in notifications (off: just "New message"). */ previews?: boolean; /** Desktop layout: chat list width, or folded to an avatar rail. */ sidebar?: number; sidebarCollapsed?: boolean }
+export const RELEASE = '0.9.0'
+export type Settings = { seenRelease?: string; readReceipts: boolean; typing: boolean; sounds: boolean; theme: 'system' | 'light' | 'dark'; textSize: number; linkPreviews: boolean; relayCalls: boolean; autoLock: number; lockPrompted?: boolean; /** Encrypted chat backup to the server (main device; on unless turned off). */ backup?: boolean; /** With it, a copy of photos, voice messages, stickers and GIFs (off unless turned on). */ backupMedia?: boolean; /** Web: notifications through the browser's push service while Fog is closed (off unless turned on). */ webPush?: boolean; /** Desktop app: native notifications. */ notifications?: boolean; /** Show the sender and text in notifications (off: just "New message"). */ previews?: boolean; /** Desktop layout: chat list width, or folded to an avatar rail. */ sidebar?: number; sidebarCollapsed?: boolean }
 export type State = {
   localDeletionFailed?: boolean
   phase: 'loading' | 'locked' | 'unlock' | 'terms' | 'delete' | 'deleted' | 'welcome' | 'username' | 'app'
@@ -151,7 +152,7 @@ export type State = {
   /** Our devices, from the server. */
   devices: DeviceInfo[]
   /** Chat backup (main device): when the last one was made, and whether one is being made now. */
-  backup: { at: number | null; busy: boolean; /** Restoring from the backup failed: no new backup until it works or you choose to start over. */ restoreFailed?: boolean }
+  backup: { at: number | null; busy: boolean; /** Restoring from the backup failed: no new backup until it works or you choose to start over. */ restoreFailed?: boolean; /** Media backup, in bytes. `limit` is what the server allows (missing: an older server without it). */ limit?: number; used?: number; mediaBusy?: boolean; full?: boolean }
   /** The public log of who has which username (directory.ts), and what's wrong with it, if anything. */
   directory: { size: number; alerts: readonly DirectoryAlert[] }
   /** A bot answered a tap with something to read, or a form to fill in. */
@@ -175,7 +176,7 @@ type Payload = (
   /** 'screen': the sender started (`on`) or stopped sharing their screen, so the other side shows it whole.
    *  Group calls: 'ring', 'hello' (joined) and 'leave' go to the whole group; offers and answers go
    *  device to device with `gc`, the group the call is in. */
-  | { t: 'call'; id: string; k: 'offer' | 'answer' | 'end' | 'decline' | 'busy' | 'elsewhere' | 'screen' | 'ring' | 'hello' | 'leave'; sdp?: string; video?: boolean; to?: number; on?: boolean; gc?: string; /** Offers and answers: the sender's key for sealing call media (callseal.ts). */ ek?: string }
+  | { t: 'call'; id: string; k: 'offer' | 'answer' | 'end' | 'decline' | 'busy' | 'elsewhere' | 'screen' | 'ring' | 'hello' | 'leave' | 'restart' | 'restarted'; sdp?: string; video?: boolean; to?: number; on?: boolean; gc?: string; /** 'restart' and 'restarted' (a dropped call finding a new network path): which try. */ n?: number; /** Offers and answers: the sender's key for sealing call media (callseal.ts). */ ek?: string }
   | Receipt
   | { t: 'typing' }
   | { t: 'reset' }
@@ -208,6 +209,11 @@ type Payload = (
   /** Something we did in a chat on another device (a message we sent, a reaction, an edit...). */
   | { t: 'sent'; chat: string; p: Payload; audience?: string[]; groupVersion?: number }
   | { t: 'progress'; chat: string; id: string; pending: string[] }
+  /** The server has deleted this file (45 days): does another of our devices still have it? `chat` and
+   *  `id` say which message it's in; `lid` finds a saved sticker or GIF, the same on every device. */
+  | { t: 'need'; lid: string; chat?: string; id?: string }
+  /** Yes, and here it is, uploaded again. */
+  | { t: 'media'; lid: string; chat?: string; id?: string; att: WireAtt }
   /** We read a chat up to `at` on another device. */
   | { t: 'read'; chat: string; at: number }
   | { t: 'acct'; profile?: Profile; blocked?: string[]; ak?: string; /** When that key was made (older apps leave it out). */ akAt?: number; /** The account's sealed-sender wrap key, for linked devices from before it existed. */ wk?: string }
@@ -293,12 +299,12 @@ export const GUIDE = 'guide'
 export const isLocalChat = (id: string) => id === SAVED || id === GUIDE
 const GUIDE_AVATAR = `data:image/svg+xml;base64,${btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f3bd52"/><stop offset="1" stop-color="#df9418"/></linearGradient></defs><rect width="512" height="512" fill="url(#g)"/><g fill="none" stroke="#2a1d04" stroke-linecap="round" stroke-width="34"><path d="M132 200c40-22 82-22 124 0s84 22 124 0"/><path d="M100 270c50-26 104-26 156 0s106 26 156 0"/><path d="M148 340c36-18 72-18 108 0s72 18 108 0"/></g></svg>')}`
 export const TIMERS = [0, 30, 300, 3600, 86400, 604800]
-export const timerLabel = (s = 0) => (!s ? 'Off' : s < 60 ? `${s} seconds` : s < 3600 ? `${s / 60} minutes` : s < 86400 ? `${s / 3600} hour${s === 3600 ? '' : 's'}` : s < 604800 ? `${s / 86400} day${s === 86400 ? '' : 's'}` : '1 week')
+export const timerLabel = (s = 0) => (!s ? tr('Off') : s < 60 ? tr('{n} seconds', { n: s }) : s < 3600 ? trn(s / 60, '1 minute', '{n} minutes') : s < 86400 ? trn(s / 3600, '1 hour', '{n} hours') : s < 604800 ? trn(s / 86400, '1 day', '{n} days') : tr('1 week'))
 
 export const shortId = (id: string) => `${id.slice(0, 6)}…${id.slice(-4)}`
 /** Display name for a person: their shared name, else @username, else a short id. */
-export const personName = (id: string, p = state.people[id]) => (id === state.me?.id ? 'You' : p?.name || (p?.username ? `@${p.username}` : shortId(id)))
-export const chatTitle = (c: Chat, p?: Person) => (c.id === SAVED ? 'Saved Messages' : c.id === GUIDE ? 'Fog Guide' : c.recovering ? 'Updating group' : c.group ? c.name || 'Group' : personName(c.id, p ?? state.people[c.id]))
+export const personName = (id: string, p = state.people[id]) => (id === state.me?.id ? tr('You') : p?.name || (p?.username ? `@${p.username}` : shortId(id)))
+export const chatTitle = (c: Chat, p?: Person) => (c.id === SAVED ? tr('Saved Messages') : c.id === GUIDE ? tr('Fog Guide') : c.recovering ? tr('Updating group') : c.group ? c.name || tr('Group') : personName(c.id, p ?? state.people[c.id]))
 export const chatAvatar = (c: Chat, p?: Person) => (c.id === GUIDE ? GUIDE_AVATAR : c.group ? c.avatar : (p ?? state.people[c.id])?.avatar)
 export const others = (c: Chat) => (isLocalChat(c.id) ? [] : c.group ? activeMembers(c.group).filter((m) => m !== state.me?.id) : [c.id])
 
@@ -447,14 +453,63 @@ let pushOn = false
 let pushGen = 0
 async function registerPush() {
   const gen = ++pushGen
-  const r = (await desktop?.invoke('push_token', { on: state.settings.notifications !== false }).catch(() => null)) as { kind: string; token: string } | null | undefined
-  if (!r) return // desktop and the web: no push (no token on this phone either)
+  const r = (await (desktop ? desktop.invoke('push_token', { on: state.settings.notifications !== false }) : webPush()).catch(() => null)) as { kind: string; token: string } | null
+  if (!r) return // desktop and the web unless turned on: no push (no token on this phone either)
   // Superseded while we waited. The newer call sends its own answer, after this point in the socket's order.
   if (gen !== pushGen) return
   await rpc({ t: 'push', kind: r.kind, token: r.token }).catch(() => {})
-  pushOn = !!r.token
+  // A computer's browser keeps Fog running in the background, where it shows its own notifications.
+  pushOn = !!r.token && (!!desktop || touchOnly)
   if (pushOn) rpc({ t: 'away', away: document.hidden }).catch(() => {})
 }
+const touchOnly = navigator.maxTouchPoints > 1 && matchMedia('(pointer: coarse)').matches
+/** The server's Web Push key (older servers have none). */
+let vapid = ''
+/** Whether notifications can reach this browser while Fog is closed. (iPhones: only from the Home Screen.) */
+export const canWebPush = () => !desktop && !!vapid && 'serviceWorker' in navigator && 'PushManager' in window
+/** The browser's push address, or an empty token once it's off. Null if it was never on. */
+async function webPush() {
+  if (state.settings.webPush === undefined || !canWebPush()) return null
+  if (!state.settings.webPush) return await dropWebPush(), { kind: 'web', token: '' }
+  await navigator.serviceWorker.register(`/app/sw.js?text=${encodeURIComponent(tr('New message or call'))}`, { scope: '/app/' })
+  const { pushManager } = await navigator.serviceWorker.ready
+  const key = unb64url(vapid)
+  let sub = await pushManager.getSubscription()
+  // From before the server's key changed: it can't be used any more.
+  if (sub && b64url(new Uint8Array(sub.options.applicationServerKey ?? new ArrayBuffer(0))) !== vapid) await sub.unsubscribe(), (sub = null)
+  // Browsers cut off from their push service (or built without one) can leave this hanging.
+  const late = new Promise<never>((_, rej) => setTimeout(() => rej(new Error('timeout')), 20_000))
+  sub ??= await Promise.race([pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes(key) }), late])
+  return { kind: 'web', token: sub.endpoint }
+}
+/** From Settings (a tap: browsers only ask for permission then). */
+export async function setWebPush(on: boolean) {
+  if (on) {
+    if ((await Notification.requestPermission()) !== 'granted') return toast('Notifications for Fog are blocked in your browser settings')
+    const old = state.settings
+    set({ settings: { ...old, webPush: true } })
+    try {
+      await webPush()
+    } catch {
+      set({ settings: { ...state.settings, webPush: old.webPush } })
+      return toast(tr("This browser couldn't turn on notifications"))
+    }
+  }
+  updateSettings({ webPush: on })
+}
+/** Give up the browser's push address. */
+async function dropWebPush() {
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration('/app/')
+    await (await reg?.pushManager?.getSubscription())?.unsubscribe()
+    await reg?.unregister()
+  } catch {} // not supported here
+}
+/** Opening Fog clears the "New message" it was opened for. */
+const clearPushed = () => {
+  if (!desktop && !document.hidden && state.settings.webPush) navigator.serviceWorker?.getRegistration('/app/').then((r) => r?.getNotifications()).then((ns) => ns?.forEach((n) => n.close()), () => {})
+}
+document.addEventListener('visibilitychange', clearPushed)
 // In the background the socket may live on for a while, but nobody's looking: ask for pushes.
 document.addEventListener('visibilitychange', () => pushOn && state.conn === 'online' && rpc({ t: 'away', away: document.hidden }).catch(() => {}))
 
@@ -479,6 +534,39 @@ export async function acceptTerms() {
   await kv('hostedTerms', TERMS_VERSION)
   acceptedThisBoot = true
   if (state.phase === 'terms') set({ phase: 'loading' })
+}
+
+/**
+ * Native apps, before there's an account: use another Fog server. It has to answer like one, both on
+ * its socket and to requests from the app (its FOG_CORS_ORIGINS), before we switch.
+ */
+export async function useServer(address: string) {
+  if (await kv('account')) throw new Error(tr('Log out first to use another server.'))
+  let url: URL
+  try {
+    if (/\s/.test(address)) throw 0 // URL would escape it
+    url = new URL(/^[a-z]+:\/\//i.test(address) ? address : `https://${address}`)
+  } catch {
+    throw new Error(tr("That isn't a server address. It looks like fog.example.com."))
+  }
+  if (url.protocol !== 'https:') throw new Error(tr('The server needs an address that starts with https://'))
+  const sock = new WebSocket(`wss://${url.host}/ws`)
+  try {
+    await new Promise<void>((res, rej) => {
+      setTimeout(rej, 10_000)
+      sock.onerror = sock.onclose = rej
+      sock.onmessage = (e) => (JSON.parse(e.data).t === 'challenge' ? res() : rej())
+    })
+    await fetch(`${url.origin}/blob/${'0'.repeat(32)}`, { signal: AbortSignal.timeout(10_000) })
+  } catch {
+    throw new Error(tr('No Fog server answered at {host}. Check the address and your connection.', { host: url.host }))
+  } finally {
+    sock.onclose = null
+    sock.close()
+  }
+  if (DEFAULT_SERVER && url.origin === new URL(DEFAULT_SERVER).origin) localStorage.removeItem('fog-server')
+  else localStorage.setItem('fog-server', url.origin)
+  location.reload()
 }
 
 export function openAccountDeletion() {
@@ -546,6 +634,7 @@ export async function boot() {
     // database, and whatever the server sends waits for `loaded` (see onPush).
     connect()
   }
+  kept = (await kv<Kept>('kept')) ?? {}
   set({ chats: await loadChats(), people: (await kv<Record<string, Person>>('people')) ?? {}, stickers: (await kv<Att[]>('stickers')) ?? [], gifs: (await kv<Att[]>('gifs')) ?? [], blocked: meta?.blocked ?? [] })
   // The outbox is written before the local chat. Repair a crash between those
   // commits before replaying incoming messages or publishing the queued snapshots.
@@ -674,10 +763,11 @@ export function updateSettings(patch: Partial<Settings>) {
   set({ settings: { ...state.settings, ...patch } })
   applyTheme()
   saveMeta()
-  if ('notifications' in patch) registerPush()
+  if ('notifications' in patch || 'webPush' in patch) registerPush()
   // Backups off: delete the copy on the server too (see dropBackup). Back on: make one now.
   if (patch.backup === false && acct?.is_main) void kv('backupDrop', true).then(dropBackup)
   if (patch.backup === true) void kv('backupDrop', null).then(() => backupNow(true))
+  if (patch.backup === false || 'backupMedia' in patch) (mediaAtLast = 0), void backupMedia()
 }
 
 /** Update our display name / photo and push it (encrypted) to everyone we've written to. */
@@ -715,6 +805,7 @@ export async function logout() {
   else if (acct) await rpc({ t: 'push', kind: '', token: '' }).catch(() => {})
   unlinkedNow = true
   ws?.close()
+  await dropWebPush()
   await kvClear()
   location.reload()
 }
@@ -723,7 +814,7 @@ export async function deleteFromBrowser(phrase: string) {
   const localAccount = acct
   const owner = localAccount?.is_main ? localAccount : Account.create(phrase, Date.now())
   try {
-    if (localAccount && owner.id !== localAccount.id) throw new Error("These words belong to a different account.")
+    if (localAccount && owner.id !== localAccount.id) throw new Error(tr('These words belong to a different account.'))
     await new Promise<void>((resolve, reject) => {
       const socket = new WebSocket(`${wsBase()}/ws`)
       const finish = (error?: string) => {
@@ -733,7 +824,7 @@ export async function deleteFromBrowser(phrase: string) {
         if (error) reject(new Error(error))
         else resolve()
       }
-      const interrupted = () => finish("Couldn't confirm deletion. Check your connection and try again.")
+      const interrupted = () => finish(tr("Couldn't confirm deletion. Check your connection and try again."))
       const timeout = window.setTimeout(interrupted, 60_000)
       socket.onerror = socket.onclose = interrupted
       socket.onmessage = ({ data }) => {
@@ -741,9 +832,9 @@ export async function deleteFromBrowser(phrase: string) {
           const m = JSON.parse(data)
           if (m.t === 'challenge') socket.send(JSON.stringify(loginProof(owner, m.nonce)))
           else if (m.t === 'ready') {
-            if (!m.registered) return finish("There is no active account for this key on this server.")
+            if (!m.registered) return finish(tr('There is no active account for this key on this server.'))
             socket.send(JSON.stringify({ t: 'delete_account', rid: 1 }))
-          } else if (m.error) finish("The server could not authorize or complete deletion.")
+          } else if (m.error) finish(tr('The server could not authorize or complete deletion.'))
           else if (m.rid === 1) finish()
         } catch { interrupted() }
       }
@@ -759,6 +850,7 @@ async function finishDeletion() {
   const hadLocalAccount = !!acct
   acct?.free()
   acct = null
+  await dropWebPush()
   let localDeletionFailed = false
   if (hadLocalAccount) {
     try { await kvClear() }
@@ -786,7 +878,7 @@ let lastActive = Date.now()
 for (const e of ['pointerdown', 'keydown', 'wheel', 'touchstart']) addEventListener(e, () => (lastActive = Date.now()), { passive: true })
 const autoLock = async () => {
   const mins = state.settings.autoLock
-  const inCall = !!document.querySelector('[role=dialog][aria-label^="Call with"]')
+  const inCall = !!document.querySelector('[data-call]')
   if (acct && ['app', 'terms', 'delete'].includes(state.phase) && mins > 0 && !inCall && Date.now() - lastActive > mins * 60_000 && (await lockEnabled())) lockNow()
 }
 setInterval(autoLock, 15_000)
@@ -1080,7 +1172,7 @@ async function onPush(m: any, sock: WebSocket) {
           })
         } catch (e) {
           signupError =
-            (e as Error).message === 'signup_limit' ? 'Too many new accounts from your network. Try again in a few minutes.' : "Couldn't create your account. Check your connection and try again."
+            (e as Error).message === 'signup_limit' ? tr('Too many new accounts from your network. Try again in a few minutes.') : tr("Couldn't create your account. Check your connection and try again.")
           listeners.forEach((l) => l())
           return
         }
@@ -1088,10 +1180,12 @@ async function onPush(m: any, sock: WebSocket) {
       if (ws !== sock || unlinkedNow) return
       if (m.username && m.username !== state.me?.username) {
         // Only this device can change it, so if we didn't, that's worth seeing.
-        if (acct!.is_main && state.me?.username) toast(`Your username is now @${m.username}`)
+        if (acct!.is_main && state.me?.username) toast(tr('Your username is now @{username}', { username: m.username }))
         set({ me: { ...state.me!, username: m.username } })
         saveMeta()
       }
+      vapid = typeof m.vapid === 'string' ? m.vapid : ''
+      set({ backup: { ...state.backup, limit: typeof m.media === 'number' ? m.media : undefined } })
       // Sealed sender setup: pin the server's trust root on first sight, register our access key.
       if (typeof m.trust === 'string') {
         if (!pinnedTrust) pinnedTrust = m.trust
@@ -1140,6 +1234,7 @@ async function afterLogin(sock: WebSocket, newAk: boolean, replenish?: { prekeys
   if (acct!.is_main || newAk) await rpc({ t: 'access', key: myAk }).catch(() => {})
   if (ws !== sock || unlinkedNow) return
   void registerPush()
+  clearPushed()
   void watchUsername()
   void keepStorage()
   await waitFor(() => !state.sync || ws !== sock || unlinkedNow)
@@ -1184,13 +1279,13 @@ async function refreshDevices() {
     if (pendingReads.size) void flushReceipts()
     // Tell every device when one is added, so a device you didn't link can't hide.
     for (const d of r.devices as DeviceInfo[])
-      if (before.length && d.ready && !before.some((b) => b.id === d.id && b.ready) && d.id !== acct?.device) toast(`New device linked to your account: ${d.name ?? `device ${d.id}`}`)
+      if (before.length && d.ready && !before.some((b) => b.id === d.id && b.ready) && d.id !== acct?.device) toast(tr('New device linked to your account: {device}', { device: d.name ?? tr('Device {id}', { id: d.id }) }))
     // Another device took over as the main one. (Not while restoring: the server hears about that first.)
     const main = devices.find((d) => d.main)
     if (r.main && r.main !== acct?.device && acct?.is_main && !takingOver && (await kv('uploaded'))) {
       if (!devices.some((d) => d.id === acct?.device)) return void unlinkedHere() // and unlinked this one since
-      if (await stepDown()) toast(`${main?.name ?? 'Another device'} is your main device now. This one stays linked.`)
-    } else if (main && main.id !== acct?.device && before.length && !before.some((d) => d.main && d.id === main.id)) toast(`${main.name ?? 'Another device'} is your main device now.`)
+      if (await stepDown()) toast(tr('{name} is your main device now. This one stays linked.', { name: main?.name ?? tr('Another device') }))
+    } else if (main && main.id !== acct?.device && before.length && !before.some((d) => d.main && d.id === main.id)) toast(tr('{name} is your main device now.', { name: main.name ?? tr('Another device') }))
     if (acct && !takingOver && state.me?.main !== acct.is_main) set({ me: { ...state.me!, main: acct.is_main } })
   } catch {}
 }
@@ -1204,8 +1299,10 @@ export async function becomeMain(phrase: string) {
   if ((await rpc({ t: 'devices' })).main === undefined) throw new Error('old_server')
   // The next backup comes from here. Off on the old main device (so none on the server) means off here too.
   const { id } = await rpc({ t: 'backup' })
+  const media = state.backup.limit !== undefined ? (await rpc({ t: 'media' })).used > 0 : false
   await kv('backup', null)
-  set({ settings: { ...state.settings, backup: !!id } })
+  await kv('kept', null) // the backup has the latest list of what's in the media backup
+  set({ settings: { ...state.settings, backup: !!id, backupMedia: media } })
   takingOver = true
   try {
     await serial(async () => {
@@ -1270,6 +1367,7 @@ async function unlinkedHere() {
   try {
     sessionStorage.setItem('fog-unlinked', '1')
   } catch {}
+  await dropWebPush()
   await kvClear()
   location.reload()
 }
@@ -1367,7 +1465,7 @@ export function parseLinkCode(code: string) {
 
 type LinkPayload = { v: 1; identity: string; device: number; token: string; ak: string; wk?: string; username: string | null; skipped: boolean; profile: Profile; archive?: ArchiveRef }
 type ArchiveRef = { id: string; key: string; gz: boolean }
-type Archive = { v: 1; chats: Record<string, Chat>; people: Record<string, Person>; stickers: Att[]; gifs?: Att[]; blocked: string[]; profile?: Profile }
+type Archive = { v: 1; chats: Record<string, Chat>; people: Record<string, Person>; stickers: Att[]; gifs?: Att[]; blocked: string[]; profile?: Profile; /** What's in the media backup, and the keys to it. */ kept?: Kept }
 
 const pipe = async (data: Uint8Array, t: CompressionStream | DecompressionStream) => new Uint8Array(await new Response(new Blob([bytes(data)]).stream().pipeThrough(t)).arrayBuffer())
 
@@ -1378,7 +1476,7 @@ async function packArchive(withProfile = false) {
   const chats = Object.fromEntries(
     Object.entries(state.chats).map(([id, c]) => [id, { ...c, typing: undefined, draft: undefined, messages: c.messages.filter((m) => !(m.mine && (m.status === 'sending' || m.status === 'failed'))) }]),
   )
-  const archive: Archive = { v: 1, chats, people: state.people, stickers: state.stickers, gifs: state.gifs, blocked: state.blocked, profile: withProfile ? state.profile : undefined }
+  const archive: Archive = { v: 1, chats, people: state.people, stickers: state.stickers, gifs: state.gifs, blocked: state.blocked, profile: withProfile ? state.profile : undefined, kept: Object.keys(kept).length ? kept : undefined }
   const json = te.encode(JSON.stringify(archive))
   const gz = typeof CompressionStream !== 'undefined'
   return { data: gz ? await pipe(json, new CompressionStream('gzip')) : json, gz, json }
@@ -1397,7 +1495,7 @@ async function sealUpload(data: Uint8Array, key: Uint8Array, backup = false) {
 
 async function openDownload(id: string, key: Uint8Array, gz: boolean): Promise<Archive> {
   const r = await fetch(`${SERVER.origin}/blob/${id}`)
-  if (!r.ok) throw new Error('download failed')
+  if (!r.ok) throw new Error(r.status === 404 ? 'gone' : 'download failed')
   const raw = new Uint8Array(await r.arrayBuffer())
   const k = await crypto.subtle.importKey('raw', bytes(key), 'AES-GCM', false, ['decrypt'])
   let data = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(raw.subarray(0, 12)) }, k, bytes(raw.subarray(12))))
@@ -1422,32 +1520,35 @@ async function importArchive(ref: ArchiveRef) {
  * Encrypted chat backup. The main device uploads its history once a day (when it changed),
  * encrypted with a key derived from the recovery phrase, so it opens with the phrase alone, on a new
  * phone after losing the old one. The server keeps the latest one and only ever sees ciphertext and
- * its size. Attachments come back while the server still has them (45 days); text is kept for good.
+ * its size. Attachments come back while the server still has them (45 days), or for good with the media
+ * backup (below); text is kept for good.
  */
 const BACKUP_EVERY = 24 * 3_600_000
 export async function backupNow(force = false) {
   if (!acct?.is_main || state.backup.busy || state.conn !== 'online' || typeof CompressionStream === 'undefined') return
   if (state.settings.backup === false) return
   // Never replace a backup we haven't restored yet: it may hold the only copy of the old chats.
-  if (await kv('restore')) return void (force && toast("Your old chats haven't been restored yet, so Fog won't replace their backup. Try restoring again in Settings."))
+  if (await kv('restore')) return void (force && toast(tr("Your old chats haven't been restored yet, so Fog won't replace their backup. Try restoring again in Settings.")))
   set({ backup: { ...state.backup, busy: true } })
   try {
+    await loadKept()
     const { data, json } = await packArchive(true)
     const hash = b64(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes(json))))
     const last = await kv<{ at: number; hash: string }>('backup')
     // Nothing changed since the last one: no need to upload the same thing again.
-    if (!force && last?.hash === hash) return void (await kv('backup', { ...last, at: Date.now() }), set({ backup: { at: Date.now(), busy: false } }))
+    if (!force && last?.hash === hash) return void (await kv('backup', { ...last, at: Date.now() }), set({ backup: { ...state.backup, at: Date.now(), busy: false } }))
     const id = await sealUpload(data, acct.backup_key(), true)
     // Backups were turned off while this was on its way up: it doesn't become the backup after all.
     // (Read afresh: TypeScript would assume it can't have changed since the check above.)
     if ((state.settings.backup as boolean | undefined) === false) return void set({ backup: { ...state.backup, busy: false } })
     await rpc({ t: 'backup', id })
     await kv('backup', { at: Date.now(), hash })
-    set({ backup: { at: Date.now(), busy: false } })
-    if (force) toast('Chats backed up')
+    set({ backup: { ...state.backup, at: Date.now(), busy: false } })
+    if (force) toast(tr('Chats backed up'))
+    if (force) void backupMedia()
   } catch {
     set({ backup: { ...state.backup, busy: false } })
-    if (force) toast("Couldn't back up your chats. Try again in a bit.")
+    if (force) toast(tr("Couldn't back up your chats. Try again in a bit."))
   }
 }
 /**
@@ -1463,7 +1564,109 @@ async function backupSoon() {
   void dropBackup()
   const last = await kv<{ at: number }>('backup')
   if (last) set({ backup: { ...state.backup, at: last.at } })
-  if (!last || Date.now() - last.at > BACKUP_EVERY) setTimeout(() => void backupNow(), 30_000)
+  const due = !last || Date.now() - last.at > BACKUP_EVERY
+  const mediaDue = state.backup.limit !== undefined && Date.now() - mediaAtLast > BACKUP_EVERY
+  if (due || mediaDue) setTimeout(() => void (due ? backupNow() : Promise.resolve()).then(backupMedia), 30_000)
+}
+
+// ---------- media backup ----------
+/**
+ * Opt-in, up to what the server allows (1 GB unless its owner changed it): the main device uploads a
+ * second copy of each photo, voice message, sticker and saved GIF, which the server keeps until we
+ * drop it. Each has its own id and key, so the server can't match it to a file that was sent. `kept`,
+ * listing them by the original's id, goes into the encrypted chat backup and to newly linked devices.
+ */
+type Kept = Record<string, { id: string; key: string }>
+let kept: Kept = {}
+const mediaOn = () => state.settings.backup !== false && !!state.settings.backupMedia
+/** The list, from this device or (the first time on a new main device) the chat backup. */
+async function loadKept() {
+  const here = await kv<Kept>('kept')
+  if (here) return void (kept = here)
+  if (!acct?.is_main || state.backup.limit === undefined || !(await rpc({ t: 'media' })).used) return
+  const { id } = await rpc({ t: 'backup' })
+  const a = id && (await openDownload(id, acct.backup_key(), true).catch((e) => {
+    if (e instanceof TypeError || (e as Error).message === 'download failed') throw e // no connection: later
+  }))
+  kept = { ...(a || undefined)?.kept, ...kept }
+  await kv('kept', kept)
+}
+/** The files the media backup should hold, newest first, by their id. Disappearing ones never. */
+function toKeep() {
+  const want = new Map<string, Att>()
+  const add = (a?: Att) => a?.id && a.key && a.size <= MAX_COPY && want.set(a.id, a)
+  ;[...state.stickers, ...state.gifs].forEach(add)
+  Object.values(state.chats)
+    .filter((c) => !c.request)
+    .flatMap((c) => c.messages.filter((m) => m.att && !m.ttl && ['photo', 'voice', 'sticker'].includes(m.att.kind)))
+    .sort((a, b) => b.ts - a.ts)
+    .forEach((m) => add(m.att))
+  return want
+}
+let mediaAtLast = 0
+let mediaRun: Promise<void> = Promise.resolve()
+/** Bring the media backup up to date (or, once it's off, delete it), one run at a time. */
+export const backupMedia = () => (mediaRun = mediaRun.then(runMediaBackup).catch((e) => console.warn('media backup', e)).finally(() => set({ backup: { ...state.backup, mediaBusy: false } })))
+async function runMediaBackup() {
+  // Like the chats: nothing changes until an old backup has been restored.
+  if (!acct?.is_main || state.backup.limit === undefined || state.conn !== 'online' || (await kv('restore'))) return
+  if (!mediaOn()) {
+    if ((await patiently({ t: 'media' })).used) await patiently({ t: 'media', clear: true })
+    kept = {}
+    await kv('kept', null)
+    mediaAtLast = Date.now()
+    return set({ backup: { ...state.backup, used: undefined, full: false } })
+  }
+  await loadKept()
+  const want = toKeep()
+  const now: { ids: string[]; used: number } = await patiently({ t: 'media', list: true })
+  const before = JSON.stringify(kept)
+  // Gone from the server (its owner restored an old copy of it), or from our chats.
+  const there = new Set(now.ids)
+  kept = Object.fromEntries(Object.entries(kept).filter(([of, c]) => there.has(c.id) && want.has(of)))
+  const ours = new Set(Object.values(kept).map((c) => c.id))
+  // The rest includes uploads we were interrupted before writing down.
+  const drop = now.ids.filter((id) => !ours.has(id))
+  // In pieces: a request has a size limit.
+  for (let i = 0; i < drop.length; i += 500) now.used = (await patiently({ t: 'media', drop: drop.slice(i, i + 500) })).used
+  set({ backup: { ...state.backup, used: now.used, mediaBusy: true, full: false } })
+  let unsaved = 0
+  let stopped = false
+  for (const [of, att] of want) {
+    if (kept[of]) continue
+    try {
+      const copy = await uploadCopy(att, async (size) => {
+        const { id } = await patiently({ t: 'upload', size, keep: true })
+        now.used += size
+        return id
+      })
+      if (!copy) continue // not on this device
+      kept[of] = { id: copy.id!, key: copy.key! }
+    } catch (e) {
+      stopped = true
+      if ((e as Error).message === 'backup_full') set({ backup: { ...state.backup, full: true } })
+      break // offline, today's upload allowance is used up, or the server has no room: carry on next time
+    }
+    if (!mediaOn()) return // the run queued by turning it off deletes it all
+    set({ backup: { ...state.backup, used: now.used } })
+    if (++unsaved % 20 === 0) await kv('kept', kept)
+  }
+  await kv('kept', kept)
+  if (!stopped || state.backup.full) mediaAtLast = Date.now()
+  set({ backup: { ...state.backup, used: (await patiently({ t: 'media' })).used } })
+  // The keys are only in the chat backup.
+  if (JSON.stringify(kept) !== before) await backupNow()
+}
+/** An rpc for background work: when the server says to slow down, it waits its turn. */
+async function patiently(req: Record<string, unknown>) {
+  for (;;) {
+    try {
+      return await rpc(req)
+    } catch (e) {
+      if ((e as Error).message !== 'slow_down') throw e
+      await new Promise((r) => setTimeout(r, 5000))
+    }
+  }
 }
 
 /** Restore from the backup, once at a time. True when done (or there was nothing to restore). */
@@ -1477,7 +1680,7 @@ function tryRestore() {
       return true
     } catch {
       set({ backup: { ...state.backup, restoreFailed: true } })
-      toast("Your account is back, but its chat backup couldn't be restored yet. Fog keeps the old backup until it is.")
+      toast(tr("Your account is back, but its chat backup couldn't be restored yet. Fog keeps the old backup until it is."))
       return false
     } finally {
       restoring = null
@@ -1503,9 +1706,10 @@ async function restoreBackup() {
   if (!id) return
   const a = await openDownload(id, acct.backup_key(), true)
   await mergeArchive(a)
+  if (a.kept) updateSettings({ backupMedia: true })
   if (a.profile && !state.profile.name) setProfile({ name: a.profile.name, avatar: a.profile.avatar })
   const n = Object.keys(a.chats).length
-  toast(`Restored ${n} ${n === 1 ? 'chat' : 'chats'} from your backup`)
+  toast(trn(n, 'Restored 1 chat from your backup', 'Restored {n} chats from your backup'))
 }
 
 async function mergeArchive(a: Archive) {
@@ -1516,6 +1720,7 @@ async function mergeArchive(a: Archive) {
     chats[id] = old ? { ...old, messages: [...old.messages, ...c.messages.filter((m) => !old.messages.some((x) => x.id === m.id))], unread: old.unread + c.unread } : c
   }
   Object.keys(chats).forEach((id) => dirty.add(id))
+  if (a.kept) await kv('kept', (kept = { ...a.kept, ...kept }))
   set({ chats, people: { ...a.people, ...state.people }, stickers: a.stickers ?? [], gifs: a.gifs ?? [], blocked: a.blocked ?? [] })
   await findRetiredGroups()
   recoverGroups()
@@ -1570,10 +1775,10 @@ export async function linkThisDevice(onCode: (code: string) => void, onStep: (s:
     ws?.close()
     ws = null
     await kvClear()
-    throw new Error("Couldn't finish linking. Try again.")
+    throw new Error(tr("Couldn't finish linking. Try again."))
   }
   onStep('history')
-  if (p.archive) await importArchive(p.archive).catch(() => toast("Your chat history couldn't be copied. New messages will arrive here."))
+  if (p.archive) await importArchive(p.archive).catch(() => toast(tr("Your chat history couldn't be copied. New messages will arrive here.")))
   set({ phase: 'app' })
 }
 
@@ -1629,7 +1834,7 @@ export async function linkDevice(code: string, onStep: (s: 'sending' | 'waiting'
   await rpc({ t: 'provision', channel: c.second, body: b64(await linkSealWith(hello.key, te.encode(JSON.stringify(payload)))) })
   onStep('waiting')
   await Promise.race([waitFor(() => state.devices.some((d) => d.id === device && d.ready)), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 120_000))])
-  if (!archive) toast("Linked, but your chat history couldn't be copied")
+  if (!archive) toast(tr("Linked, but your chat history couldn't be copied"))
 }
 
 // ---------- sending ----------
@@ -1787,7 +1992,7 @@ function deliver(peer: string, p: Payload, opts: { openOk?: boolean } = {}) {
       }
       return
     }
-    throw new Error("Couldn't reach every device")
+    throw new Error(tr("Couldn't reach every device"))
   })
 }
 
@@ -1983,6 +2188,76 @@ async function shareProfile(peer: string, openOk = false) {
 
 const wire = ({ lid: _, ...a }: Att): WireAtt => a
 
+// ---------- files the server has deleted (45 days after upload) ----------
+/** Point everything here that uses this file at a newer upload of it. */
+function repoint(lid: string, { id, key, ch }: Pick<Att, 'id' | 'key' | 'ch'>) {
+  const fix = (a: Att) => {
+    if (a.lid !== lid) return a
+    // Its copy in the media backup is listed under the file's id.
+    if (id && a.id && a.id !== id && kept[a.id]) (kept[id] = kept[a.id]), delete kept[a.id], void kv('kept', kept)
+    return { ...a, id, key, ch }
+  }
+  const has = (as: Att[]) => as.some((a) => a.lid === lid)
+  for (const c of Object.values(state.chats))
+    if (c.messages.some((m) => m.att?.lid === lid)) setMsgs(c.id, (ms) => ms.map((m) => (m.att?.lid === lid ? { ...m, att: fix(m.att) } : m)))
+  if (has(state.stickers)) set({ stickers: state.stickers.map(fix) }), saveStickers()
+  if (has(state.gifs)) set({ gifs: state.gifs.map(fix) }), saveGifs()
+}
+/** The file is on this device, or was just fetched from our media backup. */
+const haveFile = async (att: Att) => !!(await localBlob(att.lid)) || (!!kept[att.id!] && !!(await download(att)))
+const renewing = new Map<string, Promise<Att>>()
+/**
+ * Before an earlier upload is used again (a forward, a sticker, a saved GIF, another of our devices
+ * asking): if the server has deleted it and we still have the file, upload it again.
+ * ponytail: one deleted soon after isn't renewed, so someone offline until then misses it.
+ */
+function renew(att: Att): Promise<Att> {
+  const running = renewing.get(att.lid)
+  if (running) return running
+  const p = (async () => {
+    if (!att.id || !(await expired(att)) || !(await haveFile(att))) return att
+    try {
+      const up = await upload({ ...att, ch: undefined }, (size) => rpc({ t: 'upload', size }).then((r) => r.id))
+      repoint(att.lid, up)
+      return up
+    } finally {
+      clearTransfer(att.lid) // it's still here, whether or not the upload worked
+    }
+  })().finally(() => renewing.delete(att.lid))
+  renewing.set(att.lid, p)
+  return p
+}
+type MediaRef = { lid: string; chat?: string; id?: string }
+/** The file one of our other devices means, as this device has it. */
+const mediaAt = (r: MediaRef) => (r.chat && r.id ? findMessage(r.chat, r.id)?.att : [...state.stickers, ...state.gifs].find((a) => a.lid === r.lid))
+const asked = new Map<string, number>()
+onExpired((att) => kept[att.id!], (att) => {
+  if (!otherDevices().length) return false
+  // The request waits on the server for devices that are offline, so asking once in a while is plenty.
+  if (Date.now() - (asked.get(att.lid) ?? 0) < 600_000) return true
+  asked.set(att.lid, Date.now())
+  for (const c of Object.values(state.chats)) {
+    const m = c.messages.find((m) => m.att?.lid === att.lid)
+    if (m) return mirror({ t: 'need', lid: att.lid, chat: c.id, id: m.id }), true
+  }
+  mirror({ t: 'need', lid: att.lid })
+  return true
+})
+let answering: Promise<unknown> = Promise.resolve()
+/** Another of our devices needs a file. One at a time, once we've caught up on messages. */
+function answerNeed(r: MediaRef) {
+  const before = mediaAt(r)?.id
+  answering = answering.then(async () => {
+    await waitFor(() => !state.sync)
+    // ponytail: our devices take turns by a fixed delay, so a slow upload may be repeated by the next one.
+    await new Promise((done) => setTimeout(done, otherDevices().filter((d) => d < acct!.device).length * 5000))
+    const att = mediaAt(r)
+    if (!att || att.id !== before || !(await haveFile(att))) return // gone, answered by another device, or not here
+    const up = await renew(att)
+    mirror({ t: 'media', lid: r.lid, chat: r.chat, id: r.id, att: wire(up) })
+  }).catch((e) => console.warn("couldn't send a file to our other device", e))
+}
+
 export type SendOpts = { reply?: string; att?: Att; fwd?: boolean; men?: string[]; poll?: Poll; link?: LinkPreview; md?: boolean; kb?: Row[]; card?: Card; live?: boolean; quiet?: boolean; only?: string; th?: string }
 /** Send a message. Resolves (with its id) once it's sent, or has failed: see its status. */
 export async function sendMessage(chat: string, text: string, opts: SendOpts = {}) {
@@ -2008,7 +2283,7 @@ const botWire = (m: Msg) => ({ md: m.md ? 1 : undefined, kb: m.kb, card: m.card,
 export async function sendFiles(chat: string, files: File[], opts: { caption?: string; reply?: string; asFile?: boolean; th?: string } = {}) {
   for (const [i, f] of files.entries()) {
     if (f.size > MAX_FILE) {
-      toast(`${f.name} is over 2 GB`)
+      toast(tr('{name} is over 2 GB', { name: f.name }))
       continue
     }
     try {
@@ -2016,7 +2291,7 @@ export async function sendFiles(chat: string, files: File[], opts: { caption?: s
       // Don't wait for the upload: every file shows up immediately with its own progress.
       void sendMessage(chat, i === 0 ? opts.caption ?? '' : '', { att, reply: i === 0 ? opts.reply : undefined, th: opts.th })
     } catch {
-      toast(`Couldn't send ${f.name}`)
+      toast(tr("Couldn't send {name}", { name: f.name }))
     }
   }
 }
@@ -2071,7 +2346,7 @@ async function sendAttempt(chat: string, m: Msg, openOk: boolean) {
     if (att && !att.id) {
       att = await upload(att, (size) => rpc({ t: 'upload', size }).then((r) => r.id))
       patchMsg(chat, m.id, { att })
-    }
+    } else if (att) att = await renew(att)
     const c = state.chats[chat]
     const current = findMessage(chat, m.id)
     if (!current || (current.exp && current.exp <= Date.now())) return
@@ -2136,7 +2411,7 @@ export function typing(chat: string) {
 
 export function react(chat: string, id: string, emoji: string | null) {
   setMsgs(chat, (ms) => ms.map((m) => (m.id === id ? { ...m, re: withReaction(m.re, 'me', emoji) } : m)))
-  deliverChat(chat, { t: 'react', id, emoji }).catch(() => toast("Reaction wasn't sent. Check your connection."))
+  deliverChat(chat, { t: 'react', id, emoji }).catch(() => toast(tr("Reaction wasn't sent. Check your connection.")))
   mirror({ t: 'sent', chat, p: { t: 'react', id, emoji } })
 }
 function withReaction(re: Msg['re'], who: string, emoji: string | null | undefined) {
@@ -2162,38 +2437,38 @@ export async function addSticker(file: File) {
     const att = await upload(await prepareSticker(file), (size) => rpc({ t: 'upload', size }).then((r) => r.id))
     set({ stickers: [att, ...state.stickers] })
     saveStickers()
-    toast('Sticker added')
+    toast(tr('Sticker added'))
   } catch (e) {
-    toast((e as Error).message === 'animated_too_large' ? 'Animated stickers can be up to 2 MB' : "Couldn't add that sticker")
+    toast((e as Error).message === 'animated_too_large' ? tr('Animated stickers can be up to 2 MB') : tr("Couldn't add that sticker"))
   }
 }
 /** Save a received sticker or photo to your stickers (reuses the uploaded blob). */
 export function saveSticker(att: Att) {
-  if (state.stickers.some((s) => s.id === att.id)) return toast('Already in your stickers')
+  if (state.stickers.some((s) => s.id === att.id)) return toast(tr('Already in your stickers'))
   set({ stickers: [{ ...att, kind: 'sticker' }, ...state.stickers] })
   saveStickers()
-  toast('Saved to your stickers')
+  toast(tr('Saved to your stickers'))
 }
 // Saved GIFs: sending one reuses its upload, like a sticker. Nothing goes to a GIF service.
 const saveGifs = () => kv('gifs', state.gifs)
 export const isGif = (a?: Att) => a?.mime === 'image/gif'
 export async function addGif(file: File) {
-  if (file.type !== 'image/gif') return toast('Choose a GIF')
+  if (file.type !== 'image/gif') return toast(tr('Choose a GIF'))
   try {
     const att = await upload(await prepare(file), (size) => rpc({ t: 'upload', size }).then((r) => r.id))
     set({ gifs: [att, ...state.gifs] })
     saveGifs()
-    toast('GIF saved')
+    toast(tr('GIF saved'))
   } catch {
-    toast("Couldn't add that GIF")
+    toast(tr("Couldn't add that GIF"))
   }
 }
 /** Save a GIF someone sent to your GIFs. */
 export function saveGif(att: Att) {
-  if (state.gifs.some((g) => g.id === att.id)) return toast('Already in your GIFs')
+  if (state.gifs.some((g) => g.id === att.id)) return toast(tr('Already in your GIFs'))
   set({ gifs: [{ ...att, kind: 'photo' }, ...state.gifs] })
   saveGifs()
-  toast('Saved to your GIFs')
+  toast(tr('Saved to your GIFs'))
 }
 export function removeGif(lid: string) {
   set({ gifs: state.gifs.filter((g) => g.lid !== lid) })
@@ -2221,7 +2496,7 @@ export async function iceServers(): Promise<RTCIceServer[]> {
 export function vote(chat: string, id: string, c: number[]) {
   setMsgs(chat, (ms) => ms.map((m) => (m.id === id ? { ...m, votes: withVote(m.votes, 'me', c) } : m)))
   if (chat === GUIDE) return void guide?.voted(id, c)
-  deliverChat(chat, { t: 'vote', id, c }).catch(() => toast("Vote wasn't sent. Check your connection."))
+  deliverChat(chat, { t: 'vote', id, c }).catch(() => toast(tr("Vote wasn't sent. Check your connection.")))
   mirror({ t: 'sent', chat, p: { t: 'vote', id, c } })
 }
 function withVote(v: Msg['votes'], who: string, c: number[]) {
@@ -2287,7 +2562,7 @@ export function addCallRecord(peer: string, call: CallRecord, by?: string, histo
   if (req && !call.out && requestFull(peer)) return
   setChat(peer, (c) => ({ ...c, request: req && !call.out ? true : c.request, unread: missed && state.active !== peer ? c.unread + 1 : c.unread, messages: [...c.messages, sysMsg({ k: 'call', by: by ?? (call.out ? me : peer), call }, historicalAt)] }))
   saveChats()
-  if (missed && !req && historicalAt === undefined) notify(peer, `Missed ${call.video ? 'video' : 'voice'} call`)
+  if (missed && !req && historicalAt === undefined) notify(peer, call.video ? tr('Missed video call') : tr('Missed voice call'))
 }
 
 /**
@@ -2305,7 +2580,7 @@ async function handleInvite() {
     await findPeer(m[1])
     startChat(m[1])
   } catch {
-    toast("That invite link doesn't match any account")
+    toast(tr("That invite link doesn't match any account"))
   }
 }
 window.addEventListener('hashchange', () => state.conn === 'online' && handleInvite())
@@ -2320,7 +2595,7 @@ export function editMessage(chat: string, id: string, text: string, opts: EditOp
   mirror({ t: 'sent', chat, p })
   const targets = audience(m)?.filter((peer) => eligible(state.chats[chat], m, peer) && !outstanding(m).includes(peer))
   const sent = deliverChat(chat, p, { audience: targets })
-  sent.catch(() => toast("Edit wasn't sent. Check your connection."))
+  sent.catch(() => toast(tr("Edit wasn't sent. Check your connection.")))
   return sent
 }
 /** What an edit changes. A message being streamed (or just finished) isn't marked "edited". */
@@ -2348,16 +2623,16 @@ export function deleteMessages(chat: string, ids: string[], everyone: boolean) {
     for (const m of gone)
       if (m.mine && (m.status !== 'failed' || audience(m)?.length)) {
         const targets = audience(m)?.filter((peer) => eligible(state.chats[chat], m, peer))
-        deliverChat(chat, { t: 'delete', id: m.id }, { audience: targets }).catch(() => toast("Couldn't delete for everyone. Check your connection."))
+        deliverChat(chat, { t: 'delete', id: m.id }, { audience: targets }).catch(() => toast(tr("Couldn't delete for everyone. Check your connection.")))
         mirror({ t: 'sent', chat, p: { t: 'delete', id: m.id } })
       }
 }
 
-/** Forward copies (attachments reuse the uploaded blob; nothing is re-uploaded). */
+/** Forward copies (attachments reuse the uploaded blob, unless the server has deleted it: see renew). */
 export function forward(chat: string, ids: string[], targets: string[]) {
   const msgs = (state.chats[chat]?.messages ?? []).filter((m) => ids.includes(m.id) && !m.sys)
   for (const t of targets) for (const m of msgs) sendMessage(t, m.text, { att: m.att, fwd: true })
-  toast(targets.length === 1 ? `Forwarded to ${chatTitle(state.chats[targets[0]])}` : `Forwarded to ${targets.length} chats`)
+  toast(trn(targets.length, 'Forwarded to {chat}', 'Forwarded to {n} chats', { chat: chatTitle(state.chats[targets[0]]) }))
 }
 
 // ---------- shared from other apps ----------
@@ -2365,7 +2640,7 @@ export function forward(chat: string, ids: string[], targets: string[]) {
 export async function takeShared() {
   const s = (await desktop?.invoke('shared').catch(() => null)) as Shared | null | undefined
   if (!s) return
-  if (s.failed) toast(s.failed === 1 ? "One file couldn't be read" : `${s.failed} files couldn't be read`)
+  if (s.failed) toast(trn(s.failed, "One file couldn't be read", "{n} files couldn't be read"))
   if (s.text || s.files.length) set({ shared: s })
   else dropShared(s)
 }
@@ -2382,7 +2657,7 @@ export async function sendShared(targets: string[]) {
     const files: File[] = []
     for (const [file, f] of s.files.entries()) {
       if (f.size > MAX_FILE) {
-        toast(`${f.name} is over 2 GB`)
+        toast(tr('{name} is over 2 GB', { name: f.name }))
         continue
       }
       const parts: BlobPart[] = []
@@ -2403,7 +2678,7 @@ export async function sendShared(targets: string[]) {
     }
     if (targets.length === 1) openChat(targets[0])
   } catch {
-    toast("Couldn't read what was shared. Try sharing it again.")
+    toast(tr("Couldn't read what was shared. Try sharing it again."))
   } finally {
     dropShared(s)
   }
@@ -2454,7 +2729,7 @@ export function openSaved() {
 export function setTimer(chat: string, secs: number) {
   setChat(chat, (c) => ({ ...c, timer: secs || undefined, messages: [...c.messages, sysMsg({ k: 'timer', by: state.me!.id, secs })] }))
   saveChats()
-  deliverChat(chat, { t: 'timer', s: secs }).catch(() => toast("Timer change wasn't sent. Check your connection."))
+  deliverChat(chat, { t: 'timer', s: secs }).catch(() => toast(tr("Timer change wasn't sent. Check your connection.")))
   mirror({ t: 'sent', chat, p: { t: 'timer', s: secs } })
 }
 
@@ -2501,13 +2776,13 @@ export function block(id: string) {
   saveMeta()
   mirror({ t: 'acct', blocked: state.blocked, ak: myAk, akAt, wk: myWk || undefined })
   if (state.chats[id]?.request) deleteChat(id)
-  toast('Blocked')
+  toast(tr('Blocked'))
 }
 export function unblock(id: string) {
   set({ blocked: state.blocked.filter((b) => b !== id) })
   saveMeta()
   mirror({ t: 'acct', blocked: state.blocked })
-  toast('Unblocked')
+  toast(tr('Unblocked'))
 }
 export async function report(id: string) {
   rpc({ t: 'report', id }).catch(() => {})
@@ -2738,8 +3013,8 @@ async function applyGroupChange(id: string, patch: GroupPatch, departed?: string
     // A bot goes quiet if someone outside its allowlist joins. It can still remove
     // them, without accepting the chat or sharing its profile with them.
     const removal = bot?.reach && patch.remove?.length && !patch.add?.length && !patch.name && !patch.avatar && !patch.promote && !patch.demote && !patch.transfer
-    if (c?.recovering) throw new GroupError('Wait for this group to finish updating')
-    if (!c?.group || (c.request && !removal)) throw new GroupError('Join this group before changing it')
+    if (c?.recovering) throw new GroupError(tr('Wait for this group to finish updating'))
+    if (!c?.group || (c.request && !removal)) throw new GroupError(tr('Join this group before changing it'))
     const { group, name, avatar, notice } = await signGroup(acct!, id, c, patch)
     await queueNotice(notice, [...group.members, ...c.group.members])
     const sys = groupEvents(c, group, name, state.me!.id, Date.now(), avatar)
@@ -2761,7 +3036,7 @@ export async function leaveGroup(id: string) {
     const me = state.me!.id
     if (!c?.group || c.group.left) return true
     if (needsTransfer(c.group, me)) {
-      toast('Transfer ownership to another member before leaving')
+      toast(tr('Transfer ownership to another member before leaving'))
       return false
     }
     await queueNotice({ t: 'leave', g: id, gv: c.group.v }, others(c))
@@ -3161,7 +3436,7 @@ export function tap(chat: string, msg: string, botId: string, d: string, extra: 
     const done = () => (tapWaits.delete(key), res())
     tapWaits.set(key, { chat, msg, done })
     setTimeout(done, 15_000)
-    deliverTo(chat, botId, { t: 'btn', id: msg, d, q, ...extra }).catch(() => (toast("Couldn't reach the bot. Check your connection."), done()))
+    deliverTo(chat, botId, { t: 'btn', id: msg, d, q, ...extra }).catch(() => (toast(tr("Couldn't reach the bot. Check your connection.")), done()))
   })
 }
 export const closeForm = () => set({ form: null })
@@ -3187,13 +3462,13 @@ export function answerTap(chat: string, to: string, q: string, a: { text?: strin
 /** Bots: answer an autocomplete request. */
 export const answerSuggest = (chat: string, to: string, q: string, o: { l: string; v: string }[]) => deliverTo(chat, to, { t: 'autoans', q, o: o.slice(0, 25) })
 
-export const attLabel = (a: Att) => ({ photo: '📷 Photo', video: '🎬 Video', voice: '🎤 Voice message', audio: `🎵 ${a.name}`, file: `📎 ${a.name}`, sticker: '✨ Sticker', videonote: '📹 Video message' })[a.kind]
+export const attLabel = (a: Att) => ({ photo: tr('📷 Photo'), video: tr('🎬 Video'), voice: tr('🎤 Voice message'), audio: `🎵 ${a.name}`, file: `📎 ${a.name}`, sticker: tr('✨ Sticker'), videonote: tr('📹 Video message') })[a.kind]
 
 let warnedFull = 0
 function storageFull() {
   if (Date.now() - warnedFull < 600_000) return
   warnedFull = Date.now()
-  toast("This device is out of storage. New messages are waiting on the server until you free up space.")
+  toast(tr('This device is out of storage. New messages are waiting on the server until you free up space.'))
 }
 const lastReset = new Map<string, number>()
 // A failed checkpoint must hold the crypto queue. Subsequent sends cannot
@@ -3406,6 +3681,14 @@ async function handleSync(m: Arrival, dev: number, p: Payload) {
       const pending = outstanding(m).filter((x) => p.pending.includes(x))
       return { ...m, pending: pending.length ? pending : undefined, status: pending.length ? 'failed' : 'sent' }
     })
+  } else if ((p.t === 'need' || p.t === 'media') && typeof p.lid === 'string') {
+    const ref: MediaRef = okChat(p.chat) && typeof p.id === 'string' ? { lid: p.lid, chat: p.chat, id: p.id } : { lid: p.lid }
+    if (p.t === 'need') return answerNeed(ref) // not awaited: we're in the receive queue
+    const att = mediaAt(ref)
+    const up = readAtt(p.att)
+    if (!att || !up) return
+    repoint(att.lid, up)
+    if (asked.has(att.lid)) prefetchMedia({ ...att, id: up.id, key: up.key, ch: up.ch }, ref.chat, ref.id)
   } else if (p.t === 'read' && okChat(p.chat) && state.chats[p.chat]) {
     const at = Number(p.at) || m.ts
     const now = Date.now()
@@ -3760,7 +4043,7 @@ function notify(chat: string, text: string) {
   const c = state.chats[chat]
   const previews = state.settings.previews !== false
   const title = previews && c ? chatTitle(c) : 'Fog'
-  const body = previews ? text : 'New message'
+  const body = previews ? text : tr('New message')
   if (desktop) {
     // Native notification whenever the window isn't in front (including hidden in the menu bar).
     // Phones with push in the background: the push already says "New message".
@@ -3769,7 +4052,13 @@ function notify(chat: string, text: string) {
     return
   }
   if (document.visibilityState === 'visible' || typeof Notification === 'undefined' || Notification.permission !== 'granted') return
-  const n = new Notification(title, { body, tag: chat, icon: previews && c ? chatAvatar(c) : undefined })
+  if (pushOn) return // a phone's browser: the push says it
+  let n: Notification
+  try {
+    n = new Notification(title, { body, tag: chat, icon: previews && c ? chatAvatar(c) : undefined })
+  } catch {
+    return // Android browsers only have them through a push
+  }
   n.onclick = () => (window.focus(), openChat(chat), n.close())
 }
 
@@ -3822,7 +4111,7 @@ setInterval(() => {
 /** The server's word on who has a username didn't match the public log, so we don't take it. */
 export class UnprovenError extends Error {
   constructor(name: string) {
-    super(`Fog couldn't confirm who @${name} is`)
+    super(tr("Fog couldn't confirm who @{name} is", { name }))
   }
 }
 /** Ask the server who has a username, or which username an account has. Its answer must match the log. */
@@ -3858,7 +4147,7 @@ export async function findPeer(query: string): Promise<{ id: string; username: s
 }
 
 export function startChat(id: string) {
-  if (id === state.me?.id) throw new Error("That's you")
+  if (id === state.me?.id) throw new Error(tr("That's you"))
   if (!state.chats[id]) setChat(id, (c) => c)
   saveChatsSoon()
   openChat(id)

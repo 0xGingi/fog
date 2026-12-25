@@ -1,5 +1,6 @@
 // Call UI: incoming ring, outgoing ringback, in-call controls (full screen), and a small floating
 // card while the call is minimized, so the rest of Fog (chats, sending) can be used meanwhile.
+import { tr } from './i18n'
 import { useEffect, useRef, useState } from 'react'
 import { accept, decline, flipCamera, hangup, minimize, toggleCam, toggleMute, toggleScreen, useCall, type Call } from './call'
 import { chatAvatar, chatTitle, personName, useFog, type Person } from './fog'
@@ -43,13 +44,14 @@ function statusOf(c: Call, people: Record<string, Person>) {
   if (c.phase === 'ended') return c.ended
   if (c.group)
     return c.started
-      ? `${fmtDur(since)} · ${Object.keys(c.peers ?? {}).length + 1} in the call`
+      ? tr('{time} · {n} in the call', { time: fmtDur(since), n: Object.keys(c.peers ?? {}).length + 1 })
       : c.joined
         ? c.out
-          ? 'Ringing the group…'
-          : 'Joining…'
-        : `Group ${c.video ? 'video' : 'voice'} call${c.from ? ` from ${personName(c.from, people[c.from])}` : ''}`
-  return c.phase === 'active' ? fmtDur(since) : c.phase === 'connecting' ? 'Connecting…' : c.out ? 'Ringing…' : `Incoming ${c.video ? 'video' : 'voice'} call`
+          ? tr('Ringing the group…')
+          : tr('Joining…')
+        : !c.from ? (c.video ? tr('Group video call') : tr('Group voice call')) : c.video ? tr('Group video call from {name}', { name: personName(c.from, people[c.from]) }) : tr('Group voice call from {name}', { name: personName(c.from, people[c.from]) })
+  if (c.reconnecting) return tr('Reconnecting…')
+  return c.phase === 'active' ? fmtDur(since) : c.phase === 'connecting' ? tr('Connecting…') : c.out ? tr('Ringing…') : c.video ? tr('Incoming video call') : tr('Incoming voice call')
 }
 
 /** Shrink the call to a floating card (top left of the call screen); it keeps going. */
@@ -57,8 +59,8 @@ function Shrink({ className = '' }: { className?: string }) {
   return (
     <button
       onClick={() => minimize(true)}
-      aria-label="Minimize call"
-      title="Minimize: keep talking while you use Fog"
+      aria-label={tr('Minimize call')}
+      title={tr('Minimize: keep talking while you use Fog')}
       className={`absolute top-[max(0.75rem,env(safe-area-inset-top))] left-[max(0.75rem,env(safe-area-inset-left))] z-20 grid size-11 place-items-center rounded-full bg-white/15 text-white backdrop-blur-md transition hover:bg-white/25 active:scale-90 ${className}`}
     >
       <Icon name="down" className="size-6" />
@@ -120,7 +122,7 @@ export function CallScreen() {
   const sounds = <Sounds c={c} />
   if (c.minimized) return (<>{sounds}<MiniCall c={c} /></>)
   if (c.group) return (<>{sounds}<GroupCall c={c} chrome={chrome} setChrome={setChrome} nudge={nudge} /></>)
-  const title = chat ? chatTitle(chat, person) : (person?.name ?? 'Unknown')
+  const title = chat ? chatTitle(chat, person) : (person?.name ?? tr('Unknown'))
   const avatar = person?.avatar
   const hidden = remoteVideo && !chrome
   const fade = `transition-opacity duration-300 ${hidden ? 'pointer-events-none opacity-0' : 'opacity-100'}`
@@ -130,7 +132,7 @@ export function CallScreen() {
   return (
     <>
     {sounds}
-    <div className="fade-in fixed inset-0 z-[60] flex flex-col overflow-hidden bg-[#0b1016] text-white" role="dialog" aria-label={`Call with ${title}`} onPointerMove={nudge}>
+    <div className="fade-in fixed inset-0 z-[60] flex flex-col overflow-hidden bg-[#0b1016] text-white" role="dialog" data-call aria-label={tr('Call with {title}', { title })} onPointerMove={nudge}>
       {remoteVideo ? (
         // A shared screen is shown whole (fitted, and zoomable to read the small print); a face fills the frame.
         <Zoomable className="absolute inset-0" reset={c.peerSharing} onTap={() => setChrome((x) => !x)}>
@@ -154,11 +156,11 @@ export function CallScreen() {
         <p className="mt-1 text-white/80 tabular-nums drop-shadow">{status}</p>
         {c.peerSharing && remoteVideo ? (
           <p className="mt-2 flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1 text-xs backdrop-blur-md">
-            <Icon name="screen" className="size-3.5" /> Sharing their screen · pinch to zoom
+            <Icon name="screen" className="size-3.5" />{' '}{tr('Sharing their screen · pinch to zoom')}
           </p>
         ) : (
           <p className="mt-3 flex items-center gap-1.5 text-xs text-white/60">
-            <Icon name="lock" className="size-3.5" /> End-to-end encrypted
+            <Icon name="lock" className="size-3.5" />{' '}{tr('End-to-end encrypted')}
           </p>
         )}
       </header>
@@ -168,7 +170,7 @@ export function CallScreen() {
       {c.video && c.phase !== 'ended' && (c.sharing && c.screen ? (
         <div className={`pointer-events-none absolute right-4 z-10 w-36 overflow-hidden rounded-2xl bg-black shadow-2xl ring-1 ring-white/20 transition-all duration-300 sm:w-52 ${hidden ? 'bottom-[max(1rem,var(--safe-bottom))]' : 'bottom-36'} ${c.peerSharing && hidden ? 'opacity-0' : ''}`}>
           <Media stream={c.screen} className="aspect-video w-full object-contain" />
-          <p className="bg-black/60 px-2 py-1 text-center text-[11px] text-white/85">You're sharing your screen</p>
+          <p className="bg-black/60 px-2 py-1 text-center text-[11px] text-white/85">{tr("You're sharing your screen")}</p>
         </div>
       ) : c.local && !c.camOff ? (
         <Media stream={c.local} mirror={c.facing !== 'environment'} className={`pointer-events-none absolute right-4 z-10 aspect-[3/4] w-28 rounded-2xl object-cover shadow-2xl ring-1 ring-white/20 transition-all duration-300 sm:w-40 ${hidden ? 'bottom-[max(1rem,var(--safe-bottom))]' : 'bottom-36'} ${c.peerSharing && hidden ? 'opacity-0' : ''}`} />
@@ -177,19 +179,19 @@ export function CallScreen() {
       <div className={`relative z-10 mt-auto flex items-end justify-center gap-5 pb-[max(2.5rem,var(--safe-bottom))] sm:gap-8 ${remoteVideo ? `bg-gradient-to-t from-black/60 to-transparent pt-10 ${fade}` : ''}`}>
         {c.phase === 'ended' ? null : !c.out && c.phase === 'ringing' ? (
           <>
-            <Round label="Decline" tone="red" big onClick={decline} icon={<span className="rotate-[135deg]">{phone}</span>} />
-            {c.video && <Round label="Voice only" onClick={() => accept(false)} icon={<Icon name="mic" className="size-7" />} />}
-            <Round label="Accept" tone="green" big onClick={() => accept()} icon={c.video ? <Icon name="camera" className="size-7" /> : phone} />
+            <Round label={tr('Decline')} tone="red" big onClick={decline} icon={<span className="rotate-[135deg]">{phone}</span>} />
+            {c.video && <Round label={tr('Voice only')} onClick={() => accept(false)} icon={<Icon name="mic" className="size-7" />} />}
+            <Round label={tr('Accept')} tone="green" big onClick={() => accept()} icon={c.video ? <Icon name="camera" className="size-7" /> : phone} />
           </>
         ) : (
           <>
-            <Round label={c.muted ? 'Unmute' : 'Mute'} on={c.muted} onClick={toggleMute} icon={<Icon name="mic" className="size-7" />} />
-            {c.video && <Round label={c.camOff ? 'Camera on' : 'Camera off'} on={c.camOff} onClick={toggleCam} icon={<Icon name="camera" className="size-7" />} />}
-            {canFlip(c) && <Round label="Flip camera" onClick={flipCamera} icon={<Icon name="flip" className="size-7" />} />}
+            <Round label={c.muted ? tr('Unmute') : tr('Mute')} on={c.muted} onClick={toggleMute} icon={<Icon name="mic" className="size-7" />} />
+            {c.video && <Round label={c.camOff ? tr('Camera on') : tr('Camera off')} on={c.camOff} onClick={toggleCam} icon={<Icon name="camera" className="size-7" />} />}
+            {canFlip(c) && <Round label={tr('Flip camera')} onClick={flipCamera} icon={<Icon name="flip" className="size-7" />} />}
             {c.video && 'getDisplayMedia' in (navigator.mediaDevices ?? {}) && (
-              <Round label={c.sharing ? 'Stop sharing' : 'Share screen'} on={c.sharing} onClick={toggleScreen} icon={<Icon name="screen" className="size-7" />} />
+              <Round label={c.sharing ? tr('Stop sharing') : tr('Share screen')} on={c.sharing} onClick={toggleScreen} icon={<Icon name="screen" className="size-7" />} />
             )}
-            <Round label="End" tone="red" big onClick={hangup} icon={<span className="rotate-[135deg]">{phone}</span>} />
+            <Round label={tr('End')} tone="red" big onClick={hangup} icon={<span className="rotate-[135deg]">{phone}</span>} />
           </>
         )}
       </div>
@@ -220,19 +222,19 @@ function GroupCall({ c, chrome, setChrome, nudge }: { c: Call; chrome: boolean; 
   const people = useFog((s) => s.people)
   const me = useFog((s) => s.me)
   const profile = useFog((s) => s.profile)
-  const title = chat ? chatTitle(chat) : 'Group'
+  const title = chat ? chatTitle(chat) : tr('Group')
   const peers = Object.entries(c.peers ?? {})
   const sharer = peers.find(([, p]) => p.sharing && p.stream)
   const joined = c.joined && c.phase !== 'ended'
   const hidden = joined && c.video && !!c.started && !chrome
   const fade = `transition-opacity duration-300 ${hidden ? 'pointer-events-none opacity-0' : 'opacity-100'}`
   const status = statusOf(c, people)
-  const mine = <Tile key="me" stream={c.sharing && c.screen ? c.screen : c.local} mirror={!c.sharing && c.facing !== 'environment'} fit={c.sharing} id={me?.id ?? ''} name="You" avatar={profile.avatar} label={c.muted ? 'You (muted)' : 'You'} />
-  const tiles = peers.map(([key, p]) => <Tile key={key} stream={p.stream} id={p.who} name={personName(p.who, people[p.who])} avatar={people[p.who]?.avatar} label={p.connected ? undefined : `${personName(p.who, people[p.who])} · connecting…`} />)
+  const mine = <Tile key="me" stream={c.sharing && c.screen ? c.screen : c.local} mirror={!c.sharing && c.facing !== 'environment'} fit={c.sharing} id={me?.id ?? ''} name={tr('You')} avatar={profile.avatar} label={c.muted ? tr('You (muted)') : tr('You')} />
+  const tiles = peers.map(([key, p]) => <Tile key={key} stream={p.stream} id={p.who} name={personName(p.who, people[p.who])} avatar={people[p.who]?.avatar} label={p.reconnecting ? tr('{name} · reconnecting…', { name: personName(p.who, people[p.who]) }) : p.connected ? undefined : tr('{name} · connecting…', { name: personName(p.who, people[p.who]) })} />)
   const n = tiles.length + 1
   const cols = n <= 1 ? 'grid-cols-1' : n <= 4 ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-3'
   return (
-    <div className="fade-in fixed inset-0 z-[60] flex flex-col overflow-hidden bg-[#0b1016] text-white" role="dialog" aria-label={`Group call in ${title}`} onPointerMove={nudge}>
+    <div className="fade-in fixed inset-0 z-[60] flex flex-col overflow-hidden bg-[#0b1016] text-white" role="dialog" data-call aria-label={tr('Group call in {title}', { title })} onPointerMove={nudge}>
       {joined && <Shrink className={fade} />}
       <header className={`relative z-10 flex flex-col items-center px-6 pt-[max(1rem,env(safe-area-inset-top))] pb-3 text-center ${fade}`}>
         {!joined && (
@@ -243,7 +245,7 @@ function GroupCall({ c, chrome, setChrome, nudge }: { c: Call; chrome: boolean; 
         <h2 className="text-xl font-semibold">{title}</h2>
         <p className="mt-0.5 text-sm text-white/80 tabular-nums">{status}</p>
         <p className="mt-2 flex items-center gap-1.5 text-xs text-white/60">
-          <Icon name="lock" className="size-3.5" /> End-to-end encrypted · relayed, so nobody sees your IP
+          <Icon name="lock" className="size-3.5" />{' '}{tr('End-to-end encrypted · relayed, so nobody sees your IP')}
         </p>
       </header>
 
@@ -271,17 +273,17 @@ function GroupCall({ c, chrome, setChrome, nudge }: { c: Call; chrome: boolean; 
       <div className={`relative z-10 flex items-end justify-center gap-5 pt-3 pb-[max(2rem,var(--safe-bottom))] sm:gap-8 ${joined ? fade : 'mt-auto'}`}>
         {c.phase === 'ended' ? null : !joined ? (
           <>
-            <Round label="Decline" tone="red" big onClick={decline} icon={<span className="rotate-[135deg]">{phone}</span>} />
-            {c.video && <Round label="Voice only" onClick={() => accept(false)} icon={<Icon name="mic" className="size-7" />} />}
-            <Round label="Join" tone="green" big onClick={() => accept()} icon={c.video ? <Icon name="camera" className="size-7" /> : phone} />
+            <Round label={tr('Decline')} tone="red" big onClick={decline} icon={<span className="rotate-[135deg]">{phone}</span>} />
+            {c.video && <Round label={tr('Voice only')} onClick={() => accept(false)} icon={<Icon name="mic" className="size-7" />} />}
+            <Round label={tr('Join')} tone="green" big onClick={() => accept()} icon={c.video ? <Icon name="camera" className="size-7" /> : phone} />
           </>
         ) : (
           <>
-            <Round label={c.muted ? 'Unmute' : 'Mute'} on={c.muted} onClick={toggleMute} icon={<Icon name="mic" className="size-7" />} />
-            {c.video && <Round label={c.camOff ? 'Camera on' : 'Camera off'} on={c.camOff} onClick={toggleCam} icon={<Icon name="camera" className="size-7" />} />}
-            {canFlip(c) && <Round label="Flip camera" onClick={flipCamera} icon={<Icon name="flip" className="size-7" />} />}
-            {c.video && 'getDisplayMedia' in (navigator.mediaDevices ?? {}) && <Round label={c.sharing ? 'Stop sharing' : 'Share screen'} on={c.sharing} onClick={toggleScreen} icon={<Icon name="screen" className="size-7" />} />}
-            <Round label="Leave" tone="red" big onClick={hangup} icon={<span className="rotate-[135deg]">{phone}</span>} />
+            <Round label={c.muted ? tr('Unmute') : tr('Mute')} on={c.muted} onClick={toggleMute} icon={<Icon name="mic" className="size-7" />} />
+            {c.video && <Round label={c.camOff ? tr('Camera on') : tr('Camera off')} on={c.camOff} onClick={toggleCam} icon={<Icon name="camera" className="size-7" />} />}
+            {canFlip(c) && <Round label={tr('Flip camera')} onClick={flipCamera} icon={<Icon name="flip" className="size-7" />} />}
+            {c.video && 'getDisplayMedia' in (navigator.mediaDevices ?? {}) && <Round label={c.sharing ? tr('Stop sharing') : tr('Share screen')} on={c.sharing} onClick={toggleScreen} icon={<Icon name="screen" className="size-7" />} />}
+            <Round label={tr('Leave')} tone="red" big onClick={hangup} icon={<span className="rotate-[135deg]">{phone}</span>} />
           </>
         )}
       </div>
@@ -316,7 +318,7 @@ function MiniCall({ c }: { c: Call }) {
   const [drag, setDrag] = useState<{ x: number; y: number } | null>(null)
   const from = useRef<{ x: number; y: number; id: number } | null>(null)
   const dragged = useRef(false)
-  const title = chat ? chatTitle(chat, c.group ? undefined : people[c.peer]) : c.group ? 'Group' : personName(c.peer, people[c.peer])
+  const title = chat ? chatTitle(chat, c.group ? undefined : people[c.peer]) : c.group ? tr('Group') : personName(c.peer, people[c.peer])
   const avatar = c.group ? (chat ? chatAvatar(chat) : undefined) : people[c.peer]?.avatar
   const ended = c.phase === 'ended'
   // 1:1: their camera. Group: whoever's sharing their screen, otherwise the first camera that's on.
@@ -363,19 +365,19 @@ function MiniCall({ c }: { c: Call }) {
   const shell = 'fade-in fixed z-[45] touch-none text-white shadow-[0_14px_40px_-12px_rgba(0,0,0,0.65)] ring-1 ring-white/15 select-none'
   const controls = !ended && (
     <>
-      <Small label={c.muted ? 'Unmute' : 'Mute'} on={c.muted} onClick={toggleMute}>
+      <Small label={c.muted ? tr('Unmute') : tr('Mute')} on={c.muted} onClick={toggleMute}>
         <Icon name="mic" className="size-[18px]" />
       </Small>
-      <Small label={c.group ? 'Leave' : 'End'} red onClick={hangup}>
+      <Small label={c.group ? tr('Leave') : tr('End')} red onClick={hangup}>
         <span className="rotate-[135deg]">{phoneIcon('size-[18px]')}</span>
       </Small>
     </>
   )
-  const label = `Back to the call ${c.group ? 'in' : 'with'} ${title}`
+  const label = c.group ? tr('Back to the call in {title}', { title }) : tr('Back to the call with {title}', { title })
 
   if (picture)
     return (
-      <div role="group" aria-label={`Call ${c.group ? 'in' : 'with'} ${title}`} className={`${shell} w-32 overflow-hidden rounded-2xl bg-[#0b1016] sm:w-44`} style={style} {...handlers}>
+      <div role="group" data-call aria-label={c.group ? tr('Group call in {title}', { title }) : tr('Call with {title}', { title })} className={`${shell} w-32 overflow-hidden rounded-2xl bg-[#0b1016] sm:w-44`} style={style} {...handlers}>
         <button onClick={open} aria-label={label} title={label} className="block aspect-[3/4] w-full">
           <Media stream={picture} className={`size-full ${fit ? 'object-contain' : 'object-cover'}`} />
         </button>
@@ -384,7 +386,7 @@ function MiniCall({ c }: { c: Call }) {
       </div>
     )
   return (
-    <div role="group" aria-label={`Call ${c.group ? 'in' : 'with'} ${title}`} className={`${shell} flex max-w-[calc(100vw-1.5rem)] items-center gap-1.5 rounded-full bg-[#0b1016]/95 p-1.5 backdrop-blur-md`} style={style} {...handlers}>
+    <div role="group" data-call aria-label={c.group ? tr('Group call in {title}', { title }) : tr('Call with {title}', { title })} className={`${shell} flex max-w-[calc(100vw-1.5rem)] items-center gap-1.5 rounded-full bg-[#0b1016]/95 p-1.5 backdrop-blur-md`} style={style} {...handlers}>
       <button onClick={open} aria-label={label} title={label} className="flex min-w-0 items-center gap-2.5 rounded-full pr-1.5 text-left">
         <span className="relative shrink-0">
           <Avatar id={c.peer} name={title} src={avatar} size={36} />

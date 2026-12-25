@@ -1,6 +1,6 @@
 # Desktop releases. Push a tag like v0.2.0 and this builds Fog for every platform and publishes a
 # GitHub release with the installers. Running it by hand from the Actions tab builds everything as
-# downloadable workflow artifacts without making a release.
+# downloadable workflow artifacts without making a release. Nothing is built until the tests pass.
 name: Release desktop
 
 on:
@@ -16,9 +16,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   # The crypto core is compiled to WebAssembly once and shared, so every platform ships the same bytes.
   core:
     name: Crypto core (wasm)
+    needs: test
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

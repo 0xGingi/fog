@@ -8,10 +8,11 @@ export default defineConfig(({ mode }) => {
   const desktop = mode === 'desktop'
 
   // Strict CSP for production builds (dev needs inline scripts for HMR). XSS here would mean stolen keys.
-  // Native builds talk to a remote server, so it joins connect-src.
+  // Native builds talk to a remote server, so it joins connect-src. You can pick your own in the app, and
+  // this list is fixed when the app is built, so it has to allow any server over TLS.
   const server = env.VITE_FOG_SERVER ? new URL(env.VITE_FOG_SERVER) : null
   // The desktop app also talks to its native side over Tauri's IPC protocol.
-  const connect = server ? `'self' ${server.origin} ${server.protocol === 'https:' ? 'wss' : 'ws'}://${server.host}${desktop ? ' ipc: http://ipc.localhost' : ''}` : "'self'"
+  const connect = server ? `'self' ${server.origin} ${server.protocol === 'https:' ? 'wss' : 'ws'}://${server.host}${desktop ? ' https: wss: ipc: http://ipc.localhost' : ''}` : "'self'"
   const csp: Plugin = {
     name: 'csp',
     apply: 'build',

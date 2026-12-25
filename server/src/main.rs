@@ -42,6 +42,8 @@ const MAX_PART: usize = 16 * 1024 * 1024;
 const UPLOAD_BYTES_PER_DAY: u64 = 4 * 1024 * 1024 * 1024;
 /// Upload bytes per network per day, so a batch of fresh accounts can't each bring their own 4 GB.
 const UPLOAD_BYTES_PER_IP_DAY: u64 = 32 * 1024 * 1024 * 1024;
+/// Smallest charge for a file in a media backup, so tiny ones can't pile up without end.
+const MIN_KEPT: u64 = 64 * 1024;
 /// Free space the blob volume keeps (it holds the database too): uploads are refused before it fills.
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_QUEUED_PER_RECIPIENT: i64 = 10_000;
@@ -91,6 +93,8 @@ struct App {
     uploads: Mutex<HashMap<String, (u64, Instant)>>,
     /// Upload slots reserved for a chat backup: id -> (account, expiry).
     backup_slots: Mutex<HashMap<String, (String, Instant)>>,
+    /// Bytes of media each account may keep in its backup (0: media backup is off).
+    media_limit: u64,
     /// Public hostname for STUN/TURN (defaults to the Host the client connected to).
     ice_host: Option<String>,
     /// Shared secret with coturn (`use-auth-secret`) for short-lived TURN credentials.
@@ -242,7 +246,9 @@ async fn main() {
            seen INTEGER NOT NULL, PRIMARY KEY(account, id));
          CREATE TABLE IF NOT EXISTS push_tokens(
            account TEXT NOT NULL, device INTEGER NOT NULL, kind TEXT NOT NULL, token TEXT NOT NULL,
-           PRIMARY KEY(account, device));",
+           PRIMARY KEY(account, device));
+         CREATE TABLE IF NOT EXISTS media_backup(blob TEXT PRIMARY KEY, account TEXT NOT NULL, size INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS media_backup_account ON media_backup(account);",
     )
     .expect("migrate");
     migrate_devices(&db);
@@ -254,6 +260,7 @@ async fn main() {
     let _ = db.execute("ALTER TABLE accounts ADD COLUMN backup TEXT", []);
     let (trust_root, server_cert, server_key) = sealed_keys(&db, &std::path::Path::new(&db_path).with_file_name("trust-root.key"));
     let directory = directory::Directory::open(&db).expect("username directory");
+    let web_key = web_push_key(&db);
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let (wakes, wake_rx) = mpsc::unbounded_channel();
     let app = Arc::new(App {
@@ -264,6 +271,7 @@ async fn main() {
         blobs,
         uploads: Mutex::default(),
         backup_slots: Mutex::default(),
+        media_limit: env("FOG_MEDIA_BACKUP_MB").map_or(1024, |v| v.parse::<u64>().expect("FOG_MEDIA_BACKUP_MB: a number of megabytes")) * 1024 * 1024,
         ice_host: env("FOG_ICE_HOST"),
         turn_secret: env("FOG_TURN_SECRET"),
         limits: Limiter::default(),
@@ -276,7 +284,7 @@ async fn main() {
         server_cert,
         server_key,
         directory,
-        pusher: push::Pusher::from_env(),
+        pusher: push::Pusher::from_env(&web_key),
         wakes,
     });
     tokio::spawn(sweep(app.clone()));
@@ -410,7 +418,7 @@ fn remove_device(app: &App, db: &Connection, account: &str, device: u32) -> Resu
 }
 
 /// Delete an account: linked devices are cut off at once, then the account row (freeing its
-/// username), the calling device's rows, its backup and the reports it filed go. Reports others
+/// username), the calling device's rows, its backups and the reports it filed go. Reports others
 /// filed about it stay. The calling device's connection is left to the app, which wipes itself.
 fn delete_account(app: &App, db: &Connection, account: &str, here: u32) -> Result<(), String> {
     let e = |e: rusqlite::Error| e.to_string();
@@ -422,6 +430,7 @@ fn delete_account(app: &App, db: &Connection, account: &str, here: u32) -> Resul
         remove_device(app, db, account, d)?;
     }
     let (backup, username): (Option<String>, Option<String>) = db.query_row("SELECT backup, username FROM accounts WHERE id=?", [account], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
+    let media = media_ids(db, account).map_err(e)?;
     let tx = db.unchecked_transaction().map_err(e)?;
     app.directory.forget(db, account, username.as_deref()).map_err(e)?;
     for sql in [
@@ -431,12 +440,13 @@ fn delete_account(app: &App, db: &Connection, account: &str, here: u32) -> Resul
         "DELETE FROM messages WHERE recipient=?",
         "DELETE FROM push_tokens WHERE account=?",
         "DELETE FROM reports WHERE reporter=?",
+        "DELETE FROM media_backup WHERE account=?",
         "DELETE FROM accounts WHERE id=?",
     ] {
         db.execute(sql, [account]).map_err(e)?;
     }
     tx.commit().map_err(e)?;
-    if let Some(b) = backup.filter(|b| blob_id_ok(b)) {
+    for b in backup.into_iter().chain(media).filter(|b| blob_id_ok(b)) {
         let _ = std::fs::remove_file(app.blobs.join(b));
     }
     Ok(())
@@ -550,13 +560,10 @@ async fn sweep(app: Shared) {
                 eprintln!("sweep: {e}");
             }
         }
-        // Chat backups stay however long it's been: losing your phone is exactly when you need one.
-        let backups: std::collections::HashSet<String> = {
-            let db = app.db.lock().unwrap();
-            let mut st = db.prepare("SELECT backup FROM accounts WHERE backup IS NOT NULL").expect("query");
-            st.query_map([], |r| r.get(0)).and_then(|rows| rows.collect()).unwrap_or_default()
-        };
-        if let Ok(dir) = std::fs::read_dir(&app.blobs) {
+        // Backups stay however long it's been: losing your phone is exactly when you need one. (If
+        // the list can't be read, nothing is deleted this time.)
+        let backups = kept_blobs(&app).inspect_err(|e| eprintln!("sweep: {e}"));
+        if let (Ok(backups), Ok(dir)) = (backups, std::fs::read_dir(&app.blobs)) {
             let max_age = Duration::from_secs(BLOB_TTL_DAYS * 86_400);
             for f in dir.flatten() {
                 let old = f.metadata().and_then(|m| m.modified()).map(|t| t.elapsed().unwrap_or_default() > max_age).unwrap_or(false);
@@ -571,6 +578,49 @@ async fn sweep(app: Shared) {
         app.limits.prune();
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
+}
+
+/// Every blob that's part of a backup. Media whose upload never finished is forgotten first, so it
+/// doesn't count against its account.
+fn kept_blobs(app: &App) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let db = app.db.lock().unwrap();
+    let media: Vec<String> = db.prepare("SELECT blob FROM media_backup")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    for id in media {
+        let uploading = app.uploads.lock().unwrap().get(&id).is_some_and(|(_, e)| *e > Instant::now());
+        if !uploading && !app.blobs.join(&id).is_file() {
+            db.execute("DELETE FROM media_backup WHERE blob=?", [&id])?;
+        }
+    }
+    db.prepare("SELECT backup FROM accounts WHERE backup IS NOT NULL UNION SELECT blob FROM media_backup")?.query_map([], |r| r.get(0))?.collect()
+}
+
+/// Remove files from an account's media backup: only its own, whatever ids it sends.
+fn drop_media(app: &App, db: &Connection, account: &str, ids: &[String]) -> rusqlite::Result<()> {
+    for id in ids.iter().filter(|id| blob_id_ok(id)) {
+        if db.execute("DELETE FROM media_backup WHERE blob=? AND account=?", params![id, account])? > 0 {
+            app.uploads.lock().unwrap().remove(id);
+            let _ = std::fs::remove_file(app.blobs.join(id));
+        }
+    }
+    Ok(())
+}
+
+fn media_ids(db: &Connection, account: &str) -> rusqlite::Result<Vec<String>> {
+    db.prepare("SELECT blob FROM media_backup WHERE account=?")?.query_map([account], |r| r.get(0))?.collect()
+}
+
+fn media_used(db: &Connection, account: &str) -> rusqlite::Result<u64> {
+    db.query_row("SELECT coalesce(sum(size), 0) FROM media_backup WHERE account=?", [account], |r| r.get::<_, i64>(0)).map(|n| n as u64)
+}
+
+/// The server's Web Push key, made on first run. Browsers' subscriptions are tied to it.
+fn web_push_key(db: &Connection) -> Vec<u8> {
+    if let Some(k) = db.query_row("SELECT value FROM server_keys WHERE name='web_push'", [], |r| r.get(0)).optional().expect("web push key") {
+        return k;
+    }
+    let k = push::new_web_key();
+    db.execute("INSERT INTO server_keys(name, value) VALUES('web_push', ?)", [&k]).expect("store web push key");
+    k
 }
 
 /// Load (or create on first run) the sealed-sender trust root and server certificate.
@@ -1232,7 +1282,7 @@ async fn conn(app: Shared, mut sock: WebSocket, host: String, ip: IpAddr) -> Res
             queued,
         )
     };
-    let mut ready = json!({"t": "ready", "registered": registered, "device": device, "username": username, "prekeys": prekeys, "kyber": kyber, "pow": app.pow_bits, "trust": B64.encode(&app.trust_root)});
+    let mut ready = json!({"t": "ready", "registered": registered, "device": device, "username": username, "prekeys": prekeys, "kyber": kyber, "pow": app.pow_bits, "trust": B64.encode(&app.trust_root), "vapid": app.pusher.web_key(), "media": app.media_limit});
     if auth.sync {
         ready["sync"] = json!({"total": queued, "now": now_ms()});
     }
@@ -1445,6 +1495,19 @@ enum Req {
         /// For a chat backup: only a slot reserved this way can become the account's backup.
         #[serde(default)]
         backup: bool,
+        /// For the media backup (main device): kept until dropped, and counted against its limit.
+        #[serde(default)]
+        keep: bool,
+    },
+    /// Media backup: how much room it uses. `drop` takes files out of it, `clear` all of them (main
+    /// device); `list` says which it holds.
+    Media {
+        #[serde(default)]
+        drop: Vec<String>,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default)]
+        list: bool,
     },
     /// STUN/TURN servers for calls, with short-lived TURN credentials.
     Ice,
@@ -1469,8 +1532,8 @@ enum Req {
     Provision { channel: String, body: String },
     /// Main device: remove any linked device. Linked devices: remove themselves.
     Unlink { device: u32 },
-    /// Phone apps: where to send push notifications for this device ("apns", "apns-dev" or "fcm";
-    /// an empty token turns them off).
+    /// Where to send push notifications for this device ("apns", "apns-dev" or "fcm" for phone apps,
+    /// "web" with a push address for browsers; an empty token turns them off).
     Push { kind: String, token: String },
     /// Phone apps: the app went to the background (or came back).
     Away { away: bool },
@@ -1512,6 +1575,8 @@ fn handle(app: &App, cx: &Ctx, text: &str) -> Value {
         // Fetching a link channel's Kyber key is a read: it doesn't use up the allowance for linking itself.
         Req::Devices | Req::LinkKem { .. } => ("devices", 1.0, 30.0),
         Req::LinkBegin | Req::Provision { .. } | Req::Unlink { .. } | Req::MakeMain { .. } | Req::DeviceKey { .. } => ("link", 0.05, 10.0),
+        Req::Upload { keep: true, .. } => ("keep", 1.0, 60.0),
+        Req::Media { .. } => ("media", 0.2, 20.0),
         Req::Upload { .. } => ("upload", 0.5, 60.0),
         Req::Keys { .. } => ("keys", 0.2, 10.0),
         // Every change is an entry all clients download, so ten a day.
@@ -1863,10 +1928,18 @@ fn rpc_db(db: &Connection, app: &App, cx: &Ctx, req: Req) -> Result<Value, Strin
             push_all(app, me, json!({"t": "devices"}));
             Ok(json!({}))
         }
-        Req::Upload { size, backup } => {
+        Req::Upload { size, backup, keep } => {
             // A chat backup is text (attachments aren't in it) and goes up in one request.
-            if size == 0 || size > MAX_LARGE_BLOB || (backup && size > MAX_BLOB) {
+            if size == 0 || size > MAX_LARGE_BLOB || ((backup || keep) && size > MAX_BLOB) {
                 return Err("too_large".into());
+            }
+            if keep {
+                if !is_main(db, me, cx.device) {
+                    return Err("main_only".into());
+                }
+                if media_used(db, me).map_err(e)? + size.max(MIN_KEPT) > app.media_limit {
+                    return Err("backup_full".into());
+                }
             }
             let mut slots = app.uploads.lock().unwrap();
             slots.retain(|_, (_, e)| *e > Instant::now());
@@ -1885,12 +1958,29 @@ fn rpc_db(db: &Connection, app: &App, cx: &Ctx, req: Req) -> Result<Value, Strin
             // Big uploads go in resumable parts, which may take a while on a slow connection.
             let life = if size > MAX_BLOB { 86_400 } else { 600 };
             slots.insert(id.clone(), (size, Instant::now() + Duration::from_secs(life)));
+            if keep {
+                db.execute("INSERT INTO media_backup(blob, account, size) VALUES(?, ?, ?)", params![id, me, size.max(MIN_KEPT) as i64]).map_err(e)?;
+            }
             if backup {
                 let mut b = app.backup_slots.lock().unwrap();
                 b.retain(|_, (_, e)| *e > Instant::now());
                 b.insert(id.clone(), (me.to_owned(), Instant::now() + Duration::from_secs(3600)));
             }
             Ok(json!({"id": id}))
+        }
+        Req::Media { drop, clear, list } => {
+            if clear || !drop.is_empty() {
+                if !is_main(db, me, cx.device) {
+                    return Err("main_only".into());
+                }
+                let ids = if clear { media_ids(db, me).map_err(e)? } else { drop };
+                drop_media(app, db, me, &ids).map_err(e)?;
+            }
+            let mut out = json!({"used": media_used(db, me).map_err(e)?, "limit": app.media_limit});
+            if list {
+                out["ids"] = media_ids(db, me).map_err(e)?.into();
+            }
+            Ok(out)
         }
         Req::Report { id } => {
             if id.len() <= 64 {
@@ -2110,13 +2200,13 @@ fn push(app: &App, to: &str, device: u32, v: Value) {
 }
 
 /// A message or call for a device that isn't looking (offline, or a phone app in the background):
-/// if it's a phone with push turned on, wake it. Senders mark what's urgent, so receipts and typing
+/// if it has push turned on, wake it. Senders mark what's urgent, so receipts and typing
 /// don't buzz anyone; at most one push every 30 seconds per device (each replaces the last anyway).
 /// Calls always ring (their own, looser limit), whatever messages were pushed just before.
 fn wake(app: &App, to: &str, device: u32, call: bool) {
     let away = app.online.lock().unwrap().get(&format!("{to}.{device}")).is_none_or(|c| c.away);
     let allowed = if call { app.limits.allow(&format!("ring:{to}.{device}"), 1.0 / 10.0, 3.0) } else { app.limits.allow(&format!("wake:{to}.{device}"), 1.0 / 30.0, 2.0) };
-    if away && app.pusher.enabled() && allowed {
+    if away && allowed {
         let _ = app.wakes.send((to.to_owned(), device, call));
     }
 }
@@ -2423,6 +2513,7 @@ mod tests {
              CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL);
              CREATE TABLE devices(account TEXT NOT NULL, id INTEGER NOT NULL, keys TEXT, name TEXT, created INTEGER NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(account, id));
              CREATE TABLE push_tokens(account TEXT NOT NULL, device INTEGER NOT NULL, kind TEXT NOT NULL, token TEXT NOT NULL, PRIMARY KEY(account, device));
+             CREATE TABLE media_backup(blob TEXT PRIMARY KEY, account TEXT NOT NULL, size INTEGER NOT NULL);
              CREATE TABLE reports(reporter TEXT NOT NULL, reported TEXT NOT NULL, ts INTEGER NOT NULL);",
         )
         .unwrap();
@@ -2439,6 +2530,7 @@ mod tests {
             blobs: std::env::temp_dir(),
             uploads: Mutex::default(),
             backup_slots: Mutex::default(),
+            media_limit: 200_000,
             ice_host: None,
             turn_secret: None,
             limits: Limiter::default(),
@@ -2450,7 +2542,7 @@ mod tests {
             server_cert: vec![],
             server_key: vec![],
             directory,
-            pusher: push::Pusher::from_env(),
+            pusher: push::Pusher::from_env(&push::new_web_key()),
             wakes,
         }
     }
@@ -2502,6 +2594,47 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(remaining, [1, 2, 4, 6]);
+    }
+
+    #[test]
+    fn media_backup_has_a_limit_and_outlives_the_sweep_until_its_dropped() {
+        let app = test_app();
+        {
+            let db = app.db.lock().unwrap();
+            for who in ["alice", "bob"] {
+                db.execute("INSERT INTO accounts(id, keys, created, main) VALUES(?, '{}', 0, 'k')", [who]).unwrap();
+            }
+        }
+        let cx = |me: &'static str, device| Ctx { me, device, main: None, phrase: false, host: "localhost", nonce: "", ip: "127.0.0.1".parse().unwrap() };
+        let call = |me, device, req| rpc_db(&app.db.lock().unwrap(), &app, &cx(me, device), req);
+        let keep = |me, device, size| call(me, device, Req::Upload { size, backup: false, keep: true }).map(|v| v["id"].as_str().unwrap().to_owned());
+        let media = |me, device, drop: &[&String], clear| call(me, device, Req::Media { drop: drop.iter().map(|s| s.to_string()).collect(), clear, list: true });
+
+        assert_eq!(keep("alice", 2, 10).unwrap_err(), "main_only");
+        let a = keep("alice", 1, 100_000).unwrap();
+        let tiny = keep("alice", 1, 10).unwrap(); // charged MIN_KEPT
+        assert_eq!(keep("alice", 1, 40_000).unwrap_err(), "backup_full");
+        let b = keep("bob", 1, 100_000).unwrap();
+        for id in [&a, &b] {
+            std::fs::write(app.blobs.join(id), "x").unwrap();
+            app.uploads.lock().unwrap().remove(id);
+        }
+
+        // Still uploading: it counts. Never finished: it's forgotten.
+        assert!(kept_blobs(&app).unwrap().contains(&tiny));
+        app.uploads.lock().unwrap().remove(&tiny);
+        let kept = kept_blobs(&app).unwrap();
+        assert!(kept.contains(&a) && kept.contains(&b) && !kept.contains(&tiny));
+        assert_eq!(media("alice", 1, &[], false).unwrap()["used"], 100_000);
+
+        // Nobody else's files, and only from the main device.
+        assert_eq!(media("alice", 2, &[&a], false).unwrap_err(), "main_only");
+        media("alice", 1, &[&b, &"../x".to_string()], false).unwrap();
+        assert!(app.blobs.join(&b).is_file());
+        assert_eq!(media("alice", 1, &[&a], false).unwrap()["ids"], json!([]));
+        assert!(!app.blobs.join(&a).exists());
+        delete_account(&app, &app.db.lock().unwrap(), "bob", 1).unwrap();
+        assert!(!app.blobs.join(&b).exists() && kept_blobs(&app).unwrap().is_empty());
     }
 
     #[test]

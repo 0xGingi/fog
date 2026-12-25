@@ -1,6 +1,7 @@
 // Markdown for bot messages (headings, lists, tables, quotes, code, links), the way language models
 // write it. Builds React nodes only, never HTML strings, so a message can't inject markup. Unfinished
 // syntax (a reply still streaming in, an unclosed code block) renders as well as it can.
+import { tr } from './i18n'
 import { useState, useSyncExternalStore, type ReactNode } from 'react'
 import { copy, Dialog, Button, Icon } from './ui'
 import { externalClick, openExternal } from './fog'
@@ -22,14 +23,14 @@ export function LinkCheck() {
   const host = URL.parse(url)?.host ?? url
   return (
     <Dialog
-      title="Open this link?"
+      title={tr('Open this link?')}
       onClose={close}
       actions={
         <>
           <Button kind="ghost" onClick={close}>
-            Cancel
+            {tr('Cancel')}
           </Button>
-          <Button onClick={() => (openExternal(url), close())}>Open {host}</Button>
+          <Button onClick={() => (openExternal(url), close())}>{tr('Open {host}', { host })}</Button>
         </>
       }
     >
@@ -67,7 +68,7 @@ const INLINE =
 function Spoiler({ children }: { children: ReactNode }) {
   const [shown, setShown] = useState(false)
   return (
-    <span onClick={(e) => (e.stopPropagation(), setShown(true))} className={shown ? 'rounded bg-black/[0.06] px-0.5 dark:bg-white/10' : 'cursor-pointer rounded bg-black/25 px-0.5 text-transparent select-none dark:bg-white/30'} aria-label={shown ? undefined : 'Spoiler, tap to show'}>
+    <span onClick={(e) => (e.stopPropagation(), setShown(true))} className={shown ? 'rounded bg-black/[0.06] px-0.5 dark:bg-white/10' : 'cursor-pointer rounded bg-black/25 px-0.5 text-transparent select-none dark:bg-white/30'} aria-label={shown ? undefined : tr('Spoiler, tap to show')}>
       {children}
     </span>
   )
@@ -137,7 +138,7 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
     <div className="my-1 overflow-hidden rounded-lg bg-black/[0.07] dark:bg-white/10">
       <div className="flex items-center justify-between px-2.5 pt-1.5 text-[11px] opacity-60">
         <span className="font-mono">{lang}</span>
-        <button onClick={(e) => (e.stopPropagation(), copy(code, 'Code copied'))} className="rounded p-0.5 hover:opacity-100" aria-label="Copy code">
+        <button onClick={(e) => (e.stopPropagation(), copy(code, tr('Code copied')))} className="rounded p-0.5 hover:opacity-100" aria-label={tr('Copy code')}>
           <Icon name="copy" className="size-3.5" />
         </button>
       </div>

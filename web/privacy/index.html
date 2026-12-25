@@ -15,7 +15,7 @@
       <a href="/" class="flex items-center gap-2.5 text-xl font-semibold tracking-tight no-underline!"><img src="/icon.svg" alt="" class="size-8" /> fog</a>
 
       <h1 class="mt-10 text-3xl font-semibold tracking-tight">Privacy Policy</h1>
-      <p class="text-muted">Effective November 27, 2026</p>
+      <p class="text-muted">Effective December 24, 2026</p>
 
       <p>This policy covers Fog Messenger ("Fog"): the apps for Android, iOS, desktop and the web, and the Fog server at getfog.org, operated by 0xGingi ("we") as a hobby project in testing. Fog is open source, so you can check everything here against <a href="https://github.com/0xGingi/fog" rel="noopener">the code</a>.</p>
       <p>Anyone can run their own Fog server. If your app is connected to a server someone else runs, that person, not us, decides what their server keeps, and this policy doesn't cover it.</p>
@@ -37,7 +37,7 @@
         <li>Your display name and profile picture</li>
         <li>Group names, pictures and member lists</li>
         <li>Your chat list, contacts and block list</li>
-        <li>Chat backups (encrypted with a key from your recovery phrase)</li>
+        <li>Chat and media backups (encrypted with keys only your devices and recovery phrase unlock)</li>
       </ul>
       <p>When your client has the recipient’s access key, sealed sender omits your account ID from the delivery request. The relay still sees the connecting IP address.</p>
 
@@ -55,11 +55,13 @@
         <li><strong>Sender information.</strong> Ordinary delivery also records the sender’s account and device IDs. This includes first contacts without an access key, syncs between your own devices, and retries you authorize after sealed delivery is refused.</li>
         <li><strong>Encrypted attachments</strong> become eligible for hourly cleanup 45 days after upload.</li>
         <li><strong>Chat backups.</strong> By default, the main device periodically uploads encrypted chat history and attachment references. The server associates the latest backup with your account and sees its size. Your recovery phrase unlocks it. A new backup replaces the old one. Turning backups off requests removal when your main device can reach the server and any pending restore is resolved. Account deletion removes the current backup.</li>
+        <li><strong>Media backups (optional).</strong> Off unless you turn them on. The main device uploads an extra encrypted copy of your photos, voice messages, stickers and saved GIFs. The server associates these copies with your account and sees their number, approximate sizes and when they were uploaded. They don't expire after 45 days: they stay until your app removes them, you turn media or chat backups off, or you delete your account.</li>
       </ul>
       <p>Linking another device can upload a separate encrypted chat-history archive even when regular backups are off. This archive follows the 45-day attachment cleanup schedule, including after account deletion. The short-lived pairing channel carries the information needed to open it.</p>
       <h3>Notifications</h3>
       <ul>
         <li><strong>Push token.</strong> When Fog notifications are enabled, the mobile app can register a token with the server to wake your device. Android can obtain a Firebase token even if you decline the system prompt to display notifications. The provider receives a generic message or call alert. If you enable on-device previews, your device can display a sender or message text. Turning notifications off in Fog or logging out requests token removal. If the request cannot reach the server, the token can remain until a successful removal, device unlink, account deletion or a provider response that invalidates it.</li>
+        <li><strong>Browser notifications (optional).</strong> If you choose to be notified while Fog is closed in a browser, the server stores an address at your browser maker's push service (such as Google, Mozilla, Apple or Microsoft) and sends it empty notifications. That service learns that something arrived and when. Turning this off or logging out requests removal in the same way.</li>
       </ul>
       <h3>Abuse reports</h3>
       <ul>

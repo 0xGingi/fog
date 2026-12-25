@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # release.yml runs these tests before it publishes anything
 
 permissions:
   contents: read
@@ -63,3 +64,9 @@ jobs:
       - name: Group permissions, offline delivery and Sender Keys
         working-directory: web
         run: bun test groups.test.ts && bun groups.e2e.ts
+      - name: Translations keep their placeholders
+        working-directory: web
+        run: bun test locales.test.ts
+      - name: Calls between two browsers (Chrome comes with the runner)
+        working-directory: web
+        run: bun calls.e2e.ts

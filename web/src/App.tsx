@@ -1,3 +1,4 @@
+import { chosenLang, LANGUAGES, setLang, tr, trn, type Lang } from './i18n'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import * as fog from './fog'
 import { chatAvatar, chatTitle, isMuted, msgStatus, personName, SAVED, shortId, timerLabel, TIMERS, useFog, type Chat, type Msg } from './fog'
@@ -5,7 +6,7 @@ import { ChatPane, ForwardDialog } from './chat'
 import { CallScreen } from './callscreen'
 import { renderSVG } from 'uqr'
 import { dayLabel, fmtTime, snippet, sysText, Ticks } from './bubble'
-import { avatarFrom, download, SERVER, useLocalUrl } from './media'
+import { avatarFrom, DEFAULT_SERVER, download, fmtSize, SERVER, useLocalUrl } from './media'
 import * as db from './db'
 import { BotDialogs } from './botui'
 import { LinkCheck } from './markdown'
@@ -65,12 +66,74 @@ function HostedTerms() {
   const [adult, setAdult] = useState(false)
   return (
     <Centered>
-      <h1 className="text-2xl font-bold">Use Fog on getfog.org</h1>
-      <p className="mt-3">Read the <PolicyLink path="/terms/">Terms of Use</PolicyLink> before continuing. The <PolicyLink path="/privacy/">Privacy Policy</PolicyLink> explains how Fog handles your data.</p>
-      <label className="my-5 flex items-center gap-3"><input type="checkbox" checked={adult} onChange={(e) => setAdult(e.target.checked)} /> I am 18 or older.</label>
-      <Button disabled={!adult} onClick={() => fog.acceptTerms().catch(() => fog.toast("Couldn't save your acceptance on this device. Try again."))}>Agree to the Terms and continue</Button>
-      <button className="mt-5 block text-sm underline" onClick={fog.openAccountDeletion}>Delete an existing account</button>
+      <h1 className="text-2xl font-bold">{tr('Use Fog on getfog.org')}</h1>
+      <p className="mt-3">{tr('Read the')}{' '}<PolicyLink path="/terms/">{tr('Terms of Use')}</PolicyLink>{' '}{tr('before continuing. The')}{' '}<PolicyLink path="/privacy/">{tr('Privacy Policy')}</PolicyLink>{' '}{tr('explains how Fog handles your data.')}</p>
+      <label className="my-5 flex items-center gap-3"><input type="checkbox" checked={adult} onChange={(e) => setAdult(e.target.checked)} />{' '}{tr('I am 18 or older.')}</label>
+      <Button disabled={!adult} onClick={() => fog.acceptTerms().catch(() => fog.toast(tr("Couldn't save your acceptance on this device. Try again.")))}>{tr('Agree to the Terms and continue')}</Button>
+      <button className="mt-5 block text-sm underline" onClick={fog.openAccountDeletion}>{tr('Delete an existing account')}</button>
+      <ServerChoice className="mt-3" />
     </Centered>
+  )
+}
+
+/** Native apps, before signing up: which Fog server to use. (On the web it's the one the page came from.) */
+function ServerChoice({ className = '' }: { className?: string }) {
+  const [fresh, setFresh] = useState(false)
+  const [open, setOpen] = useState(false)
+  const [address, setAddress] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  useEffect(() => void db.kv('account').then((a) => setFresh(!a)), [])
+  if (!fog.isDesktop || !fresh) return null
+  const save = (to: string) => (setBusy(true), setErr(''), fog.useServer(to).catch((e) => (setErr(e.message), setBusy(false))))
+  const other = DEFAULT_SERVER && new URL(DEFAULT_SERVER).origin !== SERVER.origin
+  return (
+    <>
+      <button className={`block text-sm underline ${className}`} onClick={() => setOpen(true)}>
+        {tr('Server: {host}', { host: SERVER.host })}
+      </button>
+      {open && (
+        <Dialog
+          title={tr('Fog server')}
+          onClose={() => setOpen(false)}
+          actions={
+            <>
+              <Button kind="ghost" onClick={() => setOpen(false)}>
+                {tr('Cancel')}
+              </Button>
+              <Button disabled={busy || !address.trim()} onClick={() => save(address.trim())}>
+                {busy ? tr('Checking…') : tr('Use this server')}
+              </Button>
+            </>
+          }
+        >
+          <p>{tr('Use a server that you or someone you trust runs. You can only message people on the same server.')}</p>
+          <input
+            aria-label={tr('Server address')}
+            value={address}
+            onChange={(e) => setAddress(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && address.trim() && !busy && save(address.trim())}
+            placeholder="fog.example.com"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            inputMode="url"
+            className="mt-4 w-full rounded-xl bg-raised px-4 py-3 text-base text-ink outline-none"
+          />
+          {err && (
+            <p role="alert" className="mt-3 text-sm text-danger">
+              {err}
+            </p>
+          )}
+          {/Android|iPhone|iPad/i.test(navigator.userAgent) && <p className="mt-3 text-sm">{tr('Notifications while Fog is closed only work with getfog.org in this app.')}</p>}
+          {other && (
+            <button className="mt-3 block text-sm underline" disabled={busy} onClick={() => save(DEFAULT_SERVER!)}>
+              {tr('Go back to {host}', { host: new URL(DEFAULT_SERVER!).host })}
+            </button>
+          )}
+        </Dialog>
+      )}
+    </>
   )
 }
 
@@ -91,18 +154,18 @@ function DeleteOnline({ done }: { done: boolean }) {
   }
   return (
     <Centered>
-      <h1 className="text-2xl font-bold">{done ? 'Account deleted' : 'Delete your Fog account'}</h1>
-      {done ? <p className="mt-3">The server confirmed deletion. {localDeletionFailed ? 'Local data could not be erased. Clear Fog’s data in your browser or device settings.' : 'You can close this page.'}</p> : <>
-        {me && <p className="mt-3 break-all">Account on this device: {me.username ? '@' + me.username : me.id}</p>}
-        {!me?.main && <label className="mt-5 block">Your recovery phrase
+      <h1 className="text-2xl font-bold">{done ? tr('Account deleted') : tr('Delete your Fog account')}</h1>
+      {done ? <p className="mt-3">{tr('The server confirmed deletion.')}{' '}{localDeletionFailed ? tr('Local data could not be erased. Clear Fog’s data in your browser or device settings.') : tr('You can close this page.')}</p> : <>
+        {me && <p className="mt-3 break-all">{tr('Account on this device:')}{' '}{me.username ? '@' + me.username : me.id}</p>}
+        {!me?.main && <label className="mt-5 block">{tr('Your recovery phrase')}
           <input type="password" autoComplete="off" autoCapitalize="none" spellCheck={false} value={phrase} onChange={(e) => setPhrase(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-raised p-3" />
-          <span className="mt-2 block text-sm text-muted">Fog uses your words on this device to prove account ownership. Never send them to support.</span>
+          <span className="mt-2 block text-sm text-muted">{tr('Fog uses your words on this device to prove account ownership. Never send them to support.')}</span>
         </label>}
-        <p className="mt-4">Deletion removes your account, username and current chat backup from {SERVER.host}. Delivered messages can remain with recipients. <PolicyLink path="/delete/">See what is kept.</PolicyLink></p>
-        <label className="my-5 flex items-start gap-3"><input className="mt-1" type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} /> I understand that deleting this account is permanent.</label>
-        <Button kind="danger" disabled={busy || !confirmed || (!me?.main && !fog.validPhrase(words))} onClick={submit}>{busy ? 'Deleting…' : 'Permanently delete account'}</Button>
+        <p className="mt-4">{tr('Deletion removes your account, username and backups from {host}. Delivered messages can remain with recipients.', { host: SERVER.host })}{' '}<PolicyLink path="/delete/">{tr('See what is kept.')}</PolicyLink></p>
+        <label className="my-5 flex items-start gap-3"><input className="mt-1" type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />{' '}{tr('I understand that deleting this account is permanent.')}</label>
+        <Button kind="danger" disabled={busy || !confirmed || (!me?.main && !fog.validPhrase(words))} onClick={submit}>{busy ? tr('Deleting…') : tr('Permanently delete account')}</Button>
         {error && <p className="mt-3 text-danger" role="alert">{error}</p>}
-        <button className="mt-5 block text-sm underline" disabled={busy} onClick={() => { const url = new URL(location.href); url.searchParams.delete('delete'); location.replace(url.href) }}>Cancel</button>
+        <button className="mt-5 block text-sm underline" disabled={busy} onClick={() => { const url = new URL(location.href); url.searchParams.delete('delete'); location.replace(url.href) }}>{tr('Cancel')}</button>
       </>}
     </Centered>
   )
@@ -111,13 +174,13 @@ function DeleteOnline({ done }: { done: boolean }) {
 function Locked() {
   return (
     <Centered>
-      <h1 className="text-2xl font-bold">Fog is open in another tab</h1>
-      <p className="mt-2 text-muted">Only one tab can hold your keys at a time. Close the other tab and Fog continues here.</p>
+      <h1 className="text-2xl font-bold">{tr('Fog is open in another tab')}</h1>
+      <p className="mt-2 text-muted">{tr('Only one tab can hold your keys at a time. Close the other tab and Fog continues here.')}</p>
     </Centered>
   )
 }
 
-const BIO_NAME: Record<string, string> = { face: 'Face ID', touch: 'Touch ID', optic: 'Optic ID', biometric: 'fingerprint' }
+const BIO_NAME: Record<string, string> = { face: 'Face ID', touch: 'Touch ID', optic: 'Optic ID', biometric: tr('fingerprint') }
 const waitLabel = (ms: number) => (ms < 60_000 ? `${Math.ceil(ms / 1000)} s` : `${Math.ceil(ms / 60_000)} min`)
 
 function LockScreen() {
@@ -130,7 +193,7 @@ function LockScreen() {
   const [pin, setPin] = useState(0)
   const [wait, setWait] = useState(0)
   const [forgot, setForgot] = useState(false)
-  const word = pin ? 'PIN' : 'passcode'
+  const word = pin ? tr('PIN') : tr('passcode')
   const done = () => fog.unlocked()
   const tryBio = async (kind: string, word: string) => {
     setErr(null)
@@ -140,8 +203,8 @@ function LockScreen() {
     } catch (e) {
       if (e === 'invalidated') {
         setBio('')
-        setErr(`${BIO_NAME[kind]} changed on this phone. Use your ${word}, then turn it back on in Settings.`)
-      } else if (e !== 'cancelled') setErr(`${BIO_NAME[kind]} didn't work. Use your ${word}.`)
+        setErr(tr('{bio} changed on this phone. Use your {word}, then turn it back on in Settings.', { bio: BIO_NAME[kind], word }))
+      } else if (e !== 'cancelled') setErr(tr("{bio} didn't work. Use your {word}.", { bio: BIO_NAME[kind], word }))
     }
   }
   useEffect(() => {
@@ -153,7 +216,7 @@ function LockScreen() {
       if (bioOn && kind) {
         setBio(kind)
         // Ask right away, like the phone's own lock screen.
-        void tryBio(kind, len ? 'PIN' : 'passcode')
+        void tryBio(kind, len ? tr('PIN') : tr('passcode'))
       }
     })()
   }, [])
@@ -169,7 +232,7 @@ function LockScreen() {
       await db.unlockWithPasscode(value)
       done()
     } catch {
-      setErr(`Wrong ${word}. Try again.`)
+      setErr(tr('Wrong {word}. Try again.', { word }))
       setCode('')
       setBusy(false)
       setWait(await db.lockDelay())
@@ -182,8 +245,8 @@ function LockScreen() {
         <span className="grid size-16 place-items-center rounded-2xl bg-lamp text-lamp-ink">
           <Icon name="lockOn" className="size-8" />
         </span>
-        <h1 className="mt-4 text-2xl font-bold">Fog is locked</h1>
-        <p className="mt-1 text-muted">Your messages are encrypted on this device.</p>
+        <h1 className="mt-4 text-2xl font-bold">{tr('Fog is locked')}</h1>
+        <p className="mt-1 text-muted">{tr('Your messages are encrypted on this device.')}</p>
       </div>
       <form onSubmit={(e) => (e.preventDefault(), void submit(code))} className="mt-6">
         <input
@@ -199,24 +262,24 @@ function LockScreen() {
           }}
           autoFocus
           autoComplete="current-password"
-          placeholder={pin ? 'PIN' : 'Passcode'}
-          aria-label={pin ? 'PIN' : 'Passcode'}
+          placeholder={pin ? tr('PIN') : tr('Passcode')}
+          aria-label={pin ? tr('PIN') : tr('Passcode')}
           aria-invalid={!!err}
           className={`h-14 w-full rounded-2xl border bg-raised px-4 text-center text-lg tracking-widest outline-none focus:border-lamp disabled:opacity-60 ${err ? 'border-danger' : 'border-line'}`}
         />
         <p role="alert" className="mt-1 min-h-5 text-center text-sm text-danger">
-          {wait > 0 ? `Too many tries. Try again in ${waitLabel(wait)}.` : err}
+          {wait > 0 ? tr('Too many tries. Try again in {time}.', { time: waitLabel(wait) }) : err}
         </p>
         {!pin && (
           <Button className="mt-2 w-full" disabled={!code || blocked}>
-            {busy ? <Spinner /> : 'Unlock'}
+            {busy ? <Spinner /> : tr('Unlock')}
           </Button>
         )}
       </form>
       {bio && (
         <Button kind="soft" className="mt-2 w-full" onClick={() => tryBio(bio, word)}>
           <span className="flex items-center justify-center gap-2">
-            <Icon name="shield" className="size-5" /> Unlock with {BIO_NAME[bio]}
+            <Icon name="shield" className="size-5" />{' '}{tr('Unlock with {bio}', { bio: BIO_NAME[bio] })}
           </span>
         </Button>
       )}
@@ -229,34 +292,34 @@ function LockScreen() {
               await db.unlockWithPasskey()
               done()
             } catch {
-              setErr(`Passkey didn't work. Use your ${word} instead.`)
+              setErr(tr("Passkey didn't work. Use your {word} instead.", { word }))
             }
           }}
         >
           <span className="flex items-center justify-center gap-2">
-            <Icon name="key" className="size-5" /> Unlock with passkey
+            <Icon name="key" className="size-5" />{' '}{tr('Unlock with passkey')}
           </span>
         </Button>
       )}
       <button onClick={() => setForgot(true)} className="mt-4 w-full text-sm text-muted hover:text-ink">
-        Forgot your {word}?
+        {tr('Forgot your {word}?', { word })}
       </button>
       {forgot && (
         <Dialog
-          title="Reset Fog on this device?"
+          title={tr('Reset Fog on this device?')}
           onClose={() => setForgot(false)}
           actions={
             <>
               <Button kind="ghost" onClick={() => setForgot(false)}>
-                Cancel
+                {tr('Cancel')}
               </Button>
               <Button kind="danger" onClick={fog.logout}>
-                Erase and start over
+                {tr('Erase and start over')}
               </Button>
             </>
           }
         >
-          Without the {word}, the data on this device can't be decrypted. You can erase it and restore your account with your 24-word recovery phrase. Messages stored only on this device will be lost.
+          {tr("Without the {word}, the data on this device can't be decrypted. You can erase it and restore your account with your 24-word recovery phrase. Messages stored only on this device will be lost.", { word })}
         </Dialog>
       )}
     </Centered>
@@ -285,7 +348,7 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
     void db.pinSupported().then((ok) => (setCanPin(ok), setUsePin(ok)))
   }, [])
   const bits = db.passcodeBits(a)
-  const word = usePin ? 'PIN' : 'passcode'
+  const word = usePin ? tr('PIN') : tr('passcode')
   const ok = (usePin ? db.pinOk(a) : a.length >= 8 && bits >= db.MIN_PASSCODE_BITS) && a === b
   const field = 'mt-2 h-12 w-full rounded-xl border border-line bg-raised px-4 text-base text-ink outline-none focus:border-lamp'
   const typed = (v: string) => (usePin ? v.replace(/\D/g, '') : v)
@@ -293,12 +356,12 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
   if (step === 'autolock')
     return (
       <Choice
-        title="Auto-lock"
+        title={tr('Auto-lock')}
         options={[
-          [1, 'After 1 minute'],
-          [5, 'After 5 minutes'],
-          [60, 'After 1 hour'],
-          [0, 'Never (only when I lock it)'],
+          [1, tr('After 1 minute')],
+          [5, tr('After 5 minutes')],
+          [60, tr('After 1 hour')],
+          [0, tr('Never (only when I lock it)')],
         ]}
         value={settings.autoLock}
         onPick={(v) => fog.updateSettings({ autoLock: v })}
@@ -308,12 +371,12 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
   if (step === 'set' || !on)
     return (
       <Dialog
-        title={on ? `Change ${word}` : 'Turn on app lock'}
+        title={on ? tr('Change {word}', { word }) : tr('Turn on app lock')}
         onClose={onClose}
         actions={
           <>
             <Button kind="ghost" onClick={onClose}>
-              Cancel
+              {tr('Cancel')}
             </Button>
             <Button
               disabled={!ok || busy}
@@ -321,7 +384,7 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
                 setBusy(true)
                 if (on) await db.changePasscode(a, usePin)
                 else await db.enableLock(a, usePin)
-                fog.toast(on ? `${usePin ? 'PIN' : 'Passcode'} changed` : 'App lock is on')
+                fog.toast(on ? tr('{word} changed', { word: usePin ? tr('PIN') : tr('Passcode') }) : tr('App lock is on'))
                 setBusy(false)
                 setA('')
                 setB('')
@@ -329,15 +392,15 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
                 refresh()
               }}
             >
-              {busy ? <Spinner /> : on ? 'Change' : 'Turn on'}
+              {busy ? <Spinner /> : on ? tr('Change') : tr('Turn on')}
             </Button>
           </>
         }
       >
-        <p>Everything Fog stores on this device gets encrypted with your {word}. If you forget it, you'll need your recovery phrase.</p>
+        <p>{tr("Everything Fog stores on this device gets encrypted with your {word}. If you forget it, you'll need your recovery phrase.", { word })}</p>
         {canPin && (
           <button className="mt-2 text-sm text-lamp underline" onClick={() => (setUsePin(!usePin), setA(''), setB(''))}>
-            {usePin ? 'Use a passcode with letters instead' : 'Use a number PIN instead'}
+            {usePin ? tr('Use a passcode with letters instead') : tr('Use a number PIN instead')}
           </button>
         )}
         <input
@@ -348,11 +411,11 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
           autoComplete="new-password"
           value={a}
           onChange={(e) => setA(typed(e.target.value))}
-          placeholder={usePin ? 'New PIN (6+ digits)' : 'New passcode (8+ characters)'}
-          aria-label={`New ${word}`}
+          placeholder={usePin ? tr('New PIN (6+ digits)') : tr('New passcode (8+ characters)')}
+          aria-label={tr('New {word}', { word })}
           className={`${field} mt-4`}
         />
-        {a && usePin && !db.pinOk(a) && <p className="mt-1 text-sm text-danger">{a.length < 6 ? 'Use at least 6 digits.' : 'Too easy to guess. Avoid repeats and runs like 123456.'}</p>}
+        {a && usePin && !db.pinOk(a) && <p className="mt-1 text-sm text-danger">{a.length < 6 ? tr('Use at least 6 digits.') : tr('Too easy to guess. Avoid repeats and runs like 123456.')}</p>}
         {a && !usePin && (
           <div className="mt-2" aria-live="polite">
             <div className="flex h-1.5 gap-1">
@@ -361,31 +424,31 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
               ))}
             </div>
             <p className={`mt-1 text-sm ${bits >= db.MIN_PASSCODE_BITS && a.length >= 8 ? 'text-muted' : 'text-danger'}`}>
-              {a.length < 8 ? 'Use at least 8 characters.' : bits < db.MIN_PASSCODE_BITS ? 'Too easy to guess. Add length or mix in letters and symbols.' : bits < 60 ? 'Good.' : 'Strong.'}
+              {a.length < 8 ? tr('Use at least 8 characters.') : bits < db.MIN_PASSCODE_BITS ? tr('Too easy to guess. Add length or mix in letters and symbols.') : bits < 60 ? tr('Good.') : tr('Strong.')}
             </p>
           </div>
         )}
-        <input type="password" inputMode={usePin ? 'numeric' : undefined} autoComplete="new-password" value={b} onChange={(e) => setB(typed(e.target.value))} placeholder={`Repeat ${word}`} aria-label={`Repeat ${word}`} className={field} />
-        {b && a !== b && <p className="mt-1 text-sm text-danger">{usePin ? "PINs don't match." : "Passcodes don't match."}</p>}
+        <input type="password" inputMode={usePin ? 'numeric' : undefined} autoComplete="new-password" value={b} onChange={(e) => setB(typed(e.target.value))} placeholder={tr('Repeat {word}', { word })} aria-label={tr('Repeat {word}', { word })} className={field} />
+        {b && a !== b && <p className="mt-1 text-sm text-danger">{usePin ? tr("PINs don't match.") : tr("Passcodes don't match.")}</p>}
       </Dialog>
     )
   return (
-    <Dialog title="App lock" onClose={onClose} actions={<Button onClick={onClose}>Done</Button>}>
+    <Dialog title={tr('App lock')} onClose={onClose} actions={<Button onClick={onClose}>{tr('Done')}</Button>}>
       <div className="-mx-3 mt-1 text-ink">
-        <Row icon="timer" title="Auto-lock" sub={settings.autoLock ? `After ${settings.autoLock === 60 ? '1 hour' : `${settings.autoLock} minute${settings.autoLock > 1 ? 's' : ''}`} without activity` : 'Never'} onClick={() => setStep('autolock')} />
+        <Row icon="timer" title={tr('Auto-lock')} sub={settings.autoLock ? settings.autoLock === 60 ? tr('After 1 hour without activity') : trn(settings.autoLock, 'After 1 minute without activity', 'After {n} minutes without activity') : tr('Never')} onClick={() => setStep('autolock')} />
         {bioKind && (
           <Row
             icon="shield"
-            title={hasBio ? `${BIO_NAME[bioKind]} unlock is on` : `Unlock with ${BIO_NAME[bioKind]}`}
-            sub={hasBio ? 'Tap to turn off' : bioKind === 'biometric' ? 'Fingerprint or face unlock on this phone' : 'Instead of typing your PIN or passcode'}
+            title={hasBio ? tr('{bio} unlock is on', { bio: BIO_NAME[bioKind] }) : tr('Unlock with {bio}', { bio: BIO_NAME[bioKind] })}
+            sub={hasBio ? tr('Tap to turn off') : bioKind === 'biometric' ? tr('Fingerprint or face unlock on this phone') : tr('Instead of typing your PIN or passcode')}
             onClick={async () => {
               try {
                 if (hasBio) await db.removeBiometric()
                 else await db.addBiometric()
-                fog.toast(hasBio ? `${BIO_NAME[bioKind]} unlock is off` : `${BIO_NAME[bioKind]} unlock is on`)
+                fog.toast(hasBio ? tr('{bio} unlock is off', { bio: BIO_NAME[bioKind] }) : tr('{bio} unlock is on', { bio: BIO_NAME[bioKind] }))
                 refresh()
               } catch (e) {
-                if (e !== 'cancelled') fog.toast(`Couldn't turn on ${BIO_NAME[bioKind]} unlock`)
+                if (e !== 'cancelled') fog.toast(tr("Couldn't turn on {bio} unlock", { bio: BIO_NAME[bioKind] }))
               }
             }}
           />
@@ -393,28 +456,28 @@ function AppLockDialog({ onClose }: { onClose: () => void }) {
         {db.passkeySupported() && (
           <Row
             icon="key"
-            title={hasPasskey ? 'Passkey unlock is on' : 'Unlock with a passkey'}
-            sub={hasPasskey ? 'Tap to remove' : 'Touch ID, Face ID, Windows Hello or a security key'}
+            title={hasPasskey ? tr('Passkey unlock is on') : tr('Unlock with a passkey')}
+            sub={hasPasskey ? tr('Tap to remove') : tr('Touch ID, Face ID, Windows Hello or a security key')}
             onClick={async () => {
               try {
                 if (hasPasskey) await db.removePasskey()
                 else await db.addPasskey()
-                fog.toast(hasPasskey ? 'Passkey removed' : 'Passkey added')
+                fog.toast(hasPasskey ? tr('Passkey removed') : tr('Passkey added'))
                 refresh()
               } catch {
-                fog.toast("This browser or device can't use a passkey for app lock")
+                fog.toast(tr("This browser or device can't use a passkey for app lock"))
               }
             }}
           />
         )}
-        <Row icon="pencil" title={canPin ? 'Change PIN or passcode' : 'Change passcode'} onClick={() => setStep('set')} />
-        <Row icon="lockOn" title="Lock now" onClick={fog.lockNow} />
+        <Row icon="pencil" title={canPin ? tr('Change PIN or passcode') : tr('Change passcode')} onClick={() => setStep('set')} />
+        <Row icon="lockOn" title={tr('Lock now')} onClick={fog.lockNow} />
         <Row
           icon="close"
-          title={<span className="text-danger">Turn off app lock</span>}
+          title={<span className="text-danger">{tr('Turn off app lock')}</span>}
           onClick={async () => {
             await db.disableLock()
-            fog.toast('App lock is off')
+            fog.toast(tr('App lock is off'))
             onClose()
           }}
         />
@@ -432,24 +495,25 @@ function Onboarding() {
   return (
     <div className="fogbank flex min-h-full flex-col items-center justify-center px-6 text-center">
       <h1 className="wordmark text-[clamp(96px,22vw,180px)] leading-none font-[850] tracking-[-0.06em]">fog</h1>
-      <p className="mt-8 max-w-sm text-lg text-muted">Private messaging with no phone number, email or password. Your account is a key that only you hold.</p>
+      <p className="mt-8 max-w-sm text-lg text-muted">{tr('Private messaging with no phone number, email or password. Your account is a key that only you hold.')}</p>
       {unlinked && (
         <p role="status" className="mt-6 max-w-sm rounded-2xl bg-raised px-4 py-3 text-sm">
-          This device was unlinked from your account, and everything Fog stored on it was erased.
+          {tr('This device was unlinked from your account, and everything Fog stored on it was erased.')}
         </p>
       )}
       <div className="mt-10 flex w-full max-w-xs flex-col gap-2">
-        <Button onClick={() => setStep('create')}>Create account</Button>
+        <Button onClick={() => setStep('create')}>{tr('Create account')}</Button>
         <Button kind="ghost" onClick={() => setStep('link')}>
-          Link to an existing account
+          {tr('Link to an existing account')}
         </Button>
         <Button kind="ghost" onClick={() => setStep('restore')}>
-          I have a recovery phrase
+          {tr('I have a recovery phrase')}
         </Button>
       </div>
       <p className="mt-10 flex items-center gap-1.5 text-sm text-muted">
-        <Icon name="lock" className="size-4" /> End-to-end encrypted with the Signal protocol
+        <Icon name="lock" className="size-4" />{' '}{tr('End-to-end encrypted with the Signal protocol')}
       </p>
+      <ServerChoice className="mt-3 text-muted" />
       <style>{`.wordmark{animation:clear 1.6s cubic-bezier(.2,.7,.2,1) both}@keyframes clear{from{filter:blur(18px);opacity:.15;letter-spacing:.05em}}`}</style>
     </div>
   )
@@ -458,7 +522,7 @@ function Onboarding() {
 function Back({ onClick }: { onClick: () => void }) {
   return (
     <button onClick={onClick} className="-ml-2 mb-4 flex items-center text-sm text-muted hover:text-ink">
-      <Icon name="back" className="size-5" /> Back
+      <Icon name="back" className="size-5" />{' '}{tr('Back')}
     </button>
   )
 }
@@ -472,8 +536,8 @@ function CreateStep({ onBack }: { onBack: () => void }) {
   return (
     <Centered>
       <Back onClick={onBack} />
-      <h1 className="text-2xl font-bold">Your recovery phrase</h1>
-      <p className="mt-2 text-muted">These 24 words are your account. Anyone who has them can read your messages. If you lose them, nobody can recover your account.</p>
+      <h1 className="text-2xl font-bold">{tr('Your recovery phrase')}</h1>
+      <p className="mt-2 text-muted">{tr('These 24 words are your account. Anyone who has them can read your messages. If you lose them, nobody can recover your account.')}</p>
       <div className="relative mt-6">
         <ol className={`grid grid-cols-2 gap-x-4 gap-y-2 rounded-2xl bg-raised p-4 sm:grid-cols-3 ${shown ? '' : 'fogged'}`}>
           {phrase.split(' ').map((w, i) => (
@@ -486,19 +550,19 @@ function CreateStep({ onBack }: { onBack: () => void }) {
         {!shown && (
           <button onClick={() => setShown(true)} className="absolute inset-0 grid place-items-center rounded-2xl font-semibold">
             <span className="flex items-center gap-2 rounded-full bg-panel px-4 py-2 shadow">
-              <Icon name="eye" className="size-5" /> Show words
+              <Icon name="eye" className="size-5" />{' '}{tr('Show words')}
             </span>
           </button>
         )}
       </div>
       {shown && (
-        <button onClick={() => copy(phrase, 'Recovery phrase copied')} className="mt-2 flex items-center gap-1.5 text-sm text-muted hover:text-ink">
-          <Icon name="copy" className="size-4" /> Copy words
+        <button onClick={() => copy(phrase, tr('Recovery phrase copied'))} className="mt-2 flex items-center gap-1.5 text-sm text-muted hover:text-ink">
+          <Icon name="copy" className="size-4" />{' '}{tr('Copy words')}
         </button>
       )}
       <label className="mt-6 flex cursor-pointer items-start gap-3">
         <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} disabled={!shown} className="mt-0.5 size-5 accent-[var(--lamp)]" />
-        <span>I've written these words down somewhere safe</span>
+        <span>{tr("I've written these words down somewhere safe")}</span>
       </label>
       {err && (
         <p role="alert" className="mt-4 text-sm text-danger">
@@ -512,10 +576,10 @@ function CreateStep({ onBack }: { onBack: () => void }) {
       >
         {busy ? (
           <span className="flex items-center justify-center gap-2">
-            <Spinner /> Creating your keys
+            <Spinner />{' '}{tr('Creating your keys')}
           </span>
         ) : (
-          'Continue'
+          tr('Continue')
         )}
       </Button>
     </Centered>
@@ -528,7 +592,7 @@ function PhraseInput({ value, onChange }: { value: string; onChange: (v: string)
   return (
     <>
       <textarea
-        aria-label="Recovery phrase"
+        aria-label={tr('Recovery phrase')}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         rows={5}
@@ -536,10 +600,10 @@ function PhraseInput({ value, onChange }: { value: string; onChange: (v: string)
         spellCheck={false}
         autoCapitalize="none"
         autoComplete="off"
-        placeholder="word1 word2 word3 …"
+        placeholder={tr('word1 word2 word3 …')}
         className="mt-6 w-full resize-none rounded-2xl border border-line bg-raised p-4 text-base outline-none focus:border-lamp"
       />
-      <p className={`mt-1 text-sm ${invalid ? 'text-danger' : 'text-muted'}`}>{invalid ? "That phrase isn't valid. Check each word's spelling." : `${words} of 24 words`}</p>
+      <p className={`mt-1 text-sm ${invalid ? 'text-danger' : 'text-muted'}`}>{invalid ? tr("That phrase isn't valid. Check each word's spelling.") : tr('{words} of 24 words', { words })}</p>
     </>
   )
 }
@@ -552,10 +616,10 @@ function RestoreStep({ onBack }: { onBack: () => void }) {
   return (
     <Centered>
       <Back onClick={onBack} />
-      <h1 className="text-2xl font-bold">Restore your account</h1>
+      <h1 className="text-2xl font-bold">{tr('Restore your account')}</h1>
       <p className="mt-2 text-muted">
-        Enter your 24-word recovery phrase. This becomes your main device, any linked devices are signed out, and your chats come back from your latest backup if backups were on. To add a device instead, use{' '}
-        <span className="font-medium text-ink">Link to an existing account</span>.
+        {tr('Enter your 24-word recovery phrase. This becomes your main device, any linked devices are signed out, and your chats come back from your latest backup if backups were on. To add a device instead, use')}{' '}
+        <span className="font-medium text-ink">{tr('Link to an existing account')}</span>.
       </p>
       <PhraseInput value={text} onChange={setText} />
       {err && (
@@ -570,10 +634,10 @@ function RestoreStep({ onBack }: { onBack: () => void }) {
       >
         {busy ? (
           <span className="flex items-center justify-center gap-2">
-            <Spinner /> Restoring
+            <Spinner />{' '}{tr('Restoring')}
           </span>
         ) : (
-          'Restore account'
+          tr('Restore account')
         )}
       </Button>
     </Centered>
@@ -601,10 +665,10 @@ function LinkStep({ onBack }: { onBack: () => void }) {
           setErr(
             (
               {
-                expired: 'This code expired.',
-                cancelled: 'Linking cancelled. Nothing was copied to this device.',
-                old_main: 'Update Fog on your main device, then try again. Nothing was copied to this device.',
-                old_server: "This Fog server needs updating before it can link devices.",
+                expired: tr('This code expired.'),
+                cancelled: tr('Linking cancelled. Nothing was copied to this device.'),
+                old_main: tr('Update Fog on your main device, then try again. Nothing was copied to this device.'),
+                old_server: tr('This Fog server needs updating before it can link devices.'),
               } as Record<string, string>
             )[e.message] ?? e.message,
           ),
@@ -615,35 +679,35 @@ function LinkStep({ onBack }: { onBack: () => void }) {
   if (step === 'confirm' && check && !err)
     return (
       <Centered>
-        <h1 className="text-2xl font-bold">Check the code</h1>
-        <p className="mt-2 text-muted">Your main device is showing a code. Make sure it's the same as this one before you continue.</p>
+        <h1 className="text-2xl font-bold">{tr('Check the code')}</h1>
+        <p className="mt-2 text-muted">{tr("Your main device is showing a code. Make sure it's the same as this one before you continue.")}</p>
         <p className="mt-6 text-center font-mono text-4xl font-semibold tracking-wider tabular-nums">{check.code}</p>
         <Button className="mt-8 w-full" onClick={() => check.answer(true)}>
-          It matches
+          {tr('It matches')}
         </Button>
         <Button kind="ghost" className="mt-2 w-full" onClick={() => check.answer(false)}>
-          It doesn't match
+          {tr("It doesn't match")}
         </Button>
       </Centered>
     )
   return (
     <Centered>
       <Back onClick={onBack} />
-      <h1 className="text-2xl font-bold">Link to your account</h1>
+      <h1 className="text-2xl font-bold">{tr('Link to your account')}</h1>
       <p className="mt-2 text-muted">
-        On your main device (the one with your recovery phrase), open <span className="font-medium text-ink">Settings → Devices → Link a device</span> and scan this code.
+        {tr('On your main device (the one with your recovery phrase), open')}{' '}<span className="font-medium text-ink">{tr('Settings → Devices → Link a device')}</span>{' '}{tr('and scan this code.')}
       </p>
       <div className="mx-auto mt-6 grid aspect-square w-full max-w-72 place-items-center rounded-3xl bg-white p-4 shadow-sm">
-        {step === 'waiting' && qr && !err ? <img src={qr} alt="Link code" className="size-full" /> : err ? <Icon name="qr" className="size-16 text-[#9aa5b1]" /> : <Spinner />}
+        {step === 'waiting' && qr && !err ? <img src={qr} alt={tr('Link code')} className="size-full" /> : err ? <Icon name="qr" className="size-16 text-[#9aa5b1]" /> : <Spinner />}
       </div>
       {step !== 'waiting' && !err && (
         <p role="status" className="mt-4 text-center font-medium">
-          {step === 'approve' ? 'Now confirm the code on your main device…' : step === 'linking' ? 'Setting up this device…' : 'Copying your chats…'}
+          {step === 'approve' ? tr('Now confirm the code on your main device…') : step === 'linking' ? tr('Setting up this device…') : tr('Copying your chats…')}
         </p>
       )}
       {step === 'waiting' && code && !err && (
-        <button onClick={() => copy(code, 'Code copied. Paste it on your main device.')} className="mt-4 flex items-center justify-center gap-1.5 text-sm text-muted hover:text-ink">
-          <Icon name="copy" className="size-4" /> Can't scan? Copy the code instead
+        <button onClick={() => copy(code, tr('Code copied. Paste it on your main device.'))} className="mt-4 flex items-center justify-center gap-1.5 text-sm text-muted hover:text-ink">
+          <Icon name="copy" className="size-4" />{' '}{tr("Can't scan? Copy the code instead")}
         </button>
       )}
       {err && (
@@ -652,11 +716,11 @@ function LinkStep({ onBack }: { onBack: () => void }) {
             {err}
           </p>
           <Button className="mt-4 w-full" onClick={() => setAttempt((n) => n + 1)}>
-            Show a new code
+            {tr('Show a new code')}
           </Button>
         </>
       )}
-      <p className="mt-6 text-center text-sm text-muted">Your chats are copied to this device end-to-end encrypted. The server can't read them.</p>
+      <p className="mt-6 text-center text-sm text-muted">{tr("Your chats are copied to this device end-to-end encrypted. The server can't read them.")}</p>
     </Centered>
   )
 }
@@ -672,11 +736,11 @@ function useUsername(initial = '') {
     return () => clearTimeout(t)
   }, [name, initial])
   const hint = {
-    idle: '3 to 32 characters: lowercase letters, numbers and underscores.',
-    checking: 'Checking…',
-    available: `@${name} is available`,
-    taken: `@${name} is taken`,
-    invalid: 'Start with a letter. Use only lowercase letters, numbers and underscores.',
+    idle: tr('3 to 32 characters: lowercase letters, numbers and underscores.'),
+    checking: tr('Checking…'),
+    available: tr('@{name} is available', { name }),
+    taken: tr('@{name} is taken', { name }),
+    invalid: tr('Start with a letter. Use only lowercase letters, numbers and underscores.'),
   }[status]
   const field = (
     <>
@@ -706,8 +770,8 @@ function UsernameStep() {
   const [busy, setBusy] = useState(false)
   return (
     <Centered>
-      <h1 className="text-2xl font-bold">Choose a username</h1>
-      <p className="mt-2 text-muted">People find you by your username. It's the only thing about you the server knows.</p>
+      <h1 className="text-2xl font-bold">{tr('Choose a username')}</h1>
+      <p className="mt-2 text-muted">{tr("People find you by your username. It's the only thing about you the server knows.")}</p>
       <form
         className="mt-6"
         onSubmit={async (e) => {
@@ -723,11 +787,11 @@ function UsernameStep() {
       >
         {u.field}
         <Button className="mt-6 w-full" disabled={u.status !== 'available' || busy}>
-          {busy ? <Spinner /> : 'Continue'}
+          {busy ? <Spinner /> : tr('Continue')}
         </Button>
       </form>
       <button onClick={fog.skipUsername} className="mt-3 w-full text-sm text-muted hover:text-ink">
-        Skip for now. People can still reach you by account ID.
+        {tr('Skip for now. People can still reach you by account ID.')}
       </button>
     </Centered>
   )
@@ -919,8 +983,8 @@ function Main() {
       {shared && (
         <ForwardDialog
           key={shared.id}
-          title="Send to…"
-          about={shared.files.length > 1 ? `${shared.files.length} files` : (shared.files[0]?.name ?? shared.text ?? '')}
+          title={tr('Send to…')}
+          about={shared.files.length > 1 ? tr('{n} files', { n: shared.files.length }) : (shared.files[0]?.name ?? shared.text ?? '')}
           onClose={() => fog.dropShared()}
           onSend={(targets) => void fog.sendShared(targets)}
         />
@@ -929,18 +993,18 @@ function Main() {
       {active && info && <ChatInfo key={active} id={active} onClose={() => setInfo(false)} />}
       {protect === 'ask' && (
         <Dialog
-          title="Protect Fog on this device"
+          title={tr('Protect Fog on this device')}
           onClose={() => (fog.updateSettings({ lockPrompted: true }), setProtect(null))}
           actions={
             <>
               <Button kind="ghost" onClick={() => (fog.updateSettings({ lockPrompted: true }), setProtect(null))}>
-                Not now
+                {tr('Not now')}
               </Button>
-              <Button onClick={() => (fog.updateSettings({ lockPrompted: true }), setProtect('set'))}>Set up app lock</Button>
+              <Button onClick={() => (fog.updateSettings({ lockPrompted: true }), setProtect('set'))}>{tr('Set up app lock')}</Button>
             </>
           }
         >
-          Your keys and messages are stored on this device. With app lock, they're encrypted so nobody with access to this device can read them.{' '}You can change this later in Settings.
+          {tr("Your keys and messages are stored on this device. With app lock, they're encrypted so nobody with access to this device can read them. You can change this later in Settings.")}
         </Dialog>
       )}
       {protect === 'set' && <AppLockDialog onClose={() => setProtect(null)} />}
@@ -951,7 +1015,7 @@ function Main() {
 function EmptyPane() {
   return (
     <div className="fogbank grid h-full place-items-center">
-      <span className="rounded-full bg-black/25 px-4 py-1.5 text-sm font-medium text-white backdrop-blur-md dark:bg-white/10">Select a chat to start messaging</span>
+      <span className="rounded-full bg-black/25 px-4 py-1.5 text-sm font-medium text-white backdrop-blur-md dark:bg-white/10">{tr('Select a chat to start messaging')}</span>
     </div>
   )
 }
@@ -997,17 +1061,17 @@ function Sidebar({
     return (
       <>
         <header className="flex h-16 shrink-0 items-center justify-center">
-          <IconButton icon="menu" label="Settings" onClick={onMenu} />
+          <IconButton icon="menu" label={tr('Settings')} onClick={onMenu} />
         </header>
         <InboxProgress compact />
         <DirectoryWarning compact />
         <ReleaseHint compact />
-        <nav className="scroll-thin flex flex-1 flex-col gap-1 overflow-y-auto pb-24" aria-label="Chats">
-          <button onClick={onSearch} title="Search" aria-label="Search chats and messages" className="mx-auto grid size-12 shrink-0 place-items-center rounded-full bg-raised text-muted transition hover:text-ink">
+        <nav className="scroll-thin flex flex-1 flex-col gap-1 overflow-y-auto pb-24" aria-label={tr('Chats')}>
+          <button onClick={onSearch} title={tr('Search')} aria-label={tr('Search chats and messages')} className="mx-auto grid size-12 shrink-0 place-items-center rounded-full bg-raised text-muted transition hover:text-ink">
             {conn === 'online' ? <Icon name="search" className="size-5" /> : <Spinner className="size-4" />}
           </button>
           {requests.length > 0 && (
-            <button onClick={onRequests} title="Message requests" aria-label={`Message requests, ${requests.length}`} className="relative mx-auto grid size-[64px] place-items-center rounded-2xl hover:bg-hover">
+            <button onClick={onRequests} title={tr('Message requests')} aria-label={tr('Message requests, {n}', { n: requests.length })} className="relative mx-auto grid size-[64px] place-items-center rounded-2xl hover:bg-hover">
               <span className="grid size-[50px] place-items-center rounded-full bg-lamp/20 text-lamp">
                 <Icon name="inbox" />
               </span>
@@ -1015,7 +1079,7 @@ function Sidebar({
             </button>
           )}
           {archived.length > 0 && (
-            <button onClick={onArchived} title="Archived chats" aria-label="Archived chats" className="relative mx-auto grid size-[64px] place-items-center rounded-2xl hover:bg-hover">
+            <button onClick={onArchived} title={tr('Archived chats')} aria-label={tr('Archived chats')} className="relative mx-auto grid size-[64px] place-items-center rounded-2xl hover:bg-hover">
               <span className="grid size-[50px] place-items-center rounded-full bg-raised text-muted">
                 <Icon name="archive" />
               </span>
@@ -1027,8 +1091,8 @@ function Sidebar({
         </nav>
         <button
           onClick={onNew}
-          aria-label="New chat"
-          title="New chat"
+          aria-label={tr('New chat')}
+          title={tr('New chat')}
           className="absolute bottom-[max(1.25rem,var(--safe-bottom))] left-1/2 grid size-12 -translate-x-1/2 place-items-center rounded-full bg-lamp text-lamp-ink shadow-lg shadow-black/25 transition hover:scale-105 active:scale-95"
         >
           <Icon name="pencil" className="size-5" />
@@ -1041,7 +1105,7 @@ function Sidebar({
     <>
       {/* min-w: as the list widens out of the rail, it's revealed at its real size, not squeezed. */}
       <header className="flex h-16 shrink-0 items-center gap-2 px-3 md:min-w-[280px]">
-        <IconButton icon="menu" label="Settings" onClick={onMenu} />
+        <IconButton icon="menu" label={tr('Settings')} onClick={onMenu} />
         <div className="flex h-10 flex-1 items-center gap-2 rounded-full bg-raised px-3 text-muted focus-within:ring-2 focus-within:ring-lamp/50">
           {conn === 'online' ? <Icon name="search" className="size-5 shrink-0" /> : <Spinner className="size-4 shrink-0" />}
           <input
@@ -1049,11 +1113,11 @@ function Sidebar({
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             onKeyDown={(e) => e.key === 'Escape' && (setFilter(''), e.currentTarget.blur())}
-            placeholder={conn === 'online' ? 'Search' : 'Connecting…'}
-            aria-label="Search chats and messages"
+            placeholder={conn === 'online' ? tr('Search') : tr('Connecting…')}
+            aria-label={tr('Search chats and messages')}
             className="w-full bg-transparent text-base text-ink outline-none placeholder:text-muted md:text-[15px]"
           />
-          {filter && <IconButton icon="close" label="Clear search" onClick={() => setFilter('')} className="-mr-2 size-8" />}
+          {filter && <IconButton icon="close" label={tr('Clear search')} onClick={() => setFilter('')} className="-mr-2 size-8" />}
         </div>
       </header>
       <InboxProgress />
@@ -1061,7 +1125,7 @@ function Sidebar({
       {!q && <ReleaseHint />}
       <nav
         className="scroll-thin flex-1 overflow-y-auto px-2 pb-24 md:min-w-[280px]"
-        aria-label="Chats"
+        aria-label={tr('Chats')}
         onKeyDown={(e) => {
           // Arrow keys move between chats, like a list.
           if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
@@ -1072,14 +1136,14 @@ function Sidebar({
           rows[Math.max(0, Math.min(rows.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))]?.focus()
         }}
       >
-        {q && list.length > 0 && <p className="px-3 pt-2 pb-1 text-sm font-semibold text-muted">Chats</p>}
+        {q && list.length > 0 && <p className="px-3 pt-2 pb-1 text-sm font-semibold text-muted">{tr('Chats')}</p>}
         {!q && requests.length > 0 && (
           <button onClick={onRequests} className="flex w-full items-center gap-3 rounded-2xl p-2.5 text-left transition hover:bg-hover">
             <span className="grid size-[54px] shrink-0 place-items-center rounded-full bg-lamp/20 text-lamp">
               <Icon name="inbox" />
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block font-semibold">Message requests</span>
+              <span className="block font-semibold">{tr('Message requests')}</span>
               <span className="block truncate text-[15px] text-muted">{requests.map((c) => chatTitle(c, people[c.id])).join(', ')}</span>
             </span>
             <span className="grid h-5 min-w-5 place-items-center rounded-full bg-lamp px-1.5 text-xs font-bold text-lamp-ink">{requests.length}</span>
@@ -1091,7 +1155,7 @@ function Sidebar({
               <Icon name="archive" />
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block font-semibold">Archived chats</span>
+              <span className="block font-semibold">{tr('Archived chats')}</span>
               <span className="block truncate text-[15px] text-muted">{archived.map((c) => chatTitle(c, people[c.id])).join(', ')}</span>
             </span>
             {archived.some((c) => c.unread) && <span className="grid h-5 min-w-5 place-items-center rounded-full bg-muted/40 px-1.5 text-xs font-bold text-ink">{archived.reduce((n, c) => n + c.unread, 0)}</span>}
@@ -1102,7 +1166,7 @@ function Sidebar({
         ))}
         {hits.length > 0 && (
           <>
-            <p className="px-3 pt-4 pb-1 text-sm font-semibold text-muted">Messages</p>
+            <p className="px-3 pt-4 pb-1 text-sm font-semibold text-muted">{tr('Messages')}</p>
             {hits.map(({ chat, m }) => (
               <button
                 key={m.id}
@@ -1120,7 +1184,7 @@ function Sidebar({
                     <span className="ml-auto shrink-0 text-xs text-muted">{fmtListTime(m.ts)}</span>
                   </div>
                   <p className="truncate text-[15px] text-muted">
-                    {m.mine ? 'You: ' : chat.group ? `${personName(m.from ?? '', people[m.from ?? ''])}: ` : ''}
+                    {m.mine ? `${tr('You')}: ` : chat.group ? `${personName(m.from ?? '', people[m.from ?? ''])}: ` : ''}
                     <Highlight text={m.text || m.poll?.q || m.link?.title || m.att?.name || ''} q={q} />
                   </p>
                 </div>
@@ -1128,25 +1192,25 @@ function Sidebar({
             ))}
           </>
         )}
-        {more > 0 && <p className="px-3 pt-2 pb-4 text-center text-sm text-muted">{more} older {more === 1 ? 'match' : 'matches'}. Add another word to narrow it down.</p>}
-        {q && !list.length && !hits.length && <p className="px-6 pt-12 text-center text-muted">No chats or messages match “{filter}”.</p>}
+        {more > 0 && <p className="px-3 pt-2 pb-4 text-center text-sm text-muted">{trn(more, '1 older match. Add another word to narrow it down.', '{n} older matches. Add another word to narrow it down.')}</p>}
+        {q && !list.length && !hits.length && <p className="px-6 pt-12 text-center text-muted">{tr('No chats or messages match “{filter}”.', { filter })}</p>}
         {!q && !list.length && !archived.length && !requests.length && (
           <div className="px-6 pt-16 text-center">
             <div className="mx-auto grid size-20 place-items-center rounded-full bg-raised text-muted">
               <Icon name="pencil" className="size-8" />
             </div>
-            <p className="mt-4 font-semibold">No chats yet</p>
-            <p className="mt-1 text-sm text-muted">Start a chat with someone's username or account ID.</p>
+            <p className="mt-4 font-semibold">{tr('No chats yet')}</p>
+            <p className="mt-1 text-sm text-muted">{tr("Start a chat with someone's username or account ID.")}</p>
             <Button className="mt-5" onClick={onNew}>
-              Start a chat
+              {tr('Start a chat')}
             </Button>
           </div>
         )}
       </nav>
       <button
         onClick={onNew}
-        aria-label="New chat"
-        title="New chat"
+        aria-label={tr('New chat')}
+        title={tr('New chat')}
         className="absolute right-5 bottom-[max(1.25rem,var(--safe-bottom))] grid size-14 place-items-center rounded-full bg-lamp text-lamp-ink shadow-lg shadow-black/25 transition hover:scale-105 active:scale-95"
       >
         <Icon name="pencil" />
@@ -1194,12 +1258,12 @@ function SidebarHandle({ aside, width, collapsed, onDrag }: { aside: React.RefOb
     <div
       role="separator"
       aria-orientation="vertical"
-      aria-label="Chat list width. Drag or use arrow keys to resize; Enter to collapse or expand."
+      aria-label={tr('Chat list width. Drag or use arrow keys to resize; Enter to collapse or expand.')}
       aria-valuenow={collapsed ? RAIL : width}
       aria-valuemin={RAIL}
       aria-valuemax={SB_MAX}
       tabIndex={0}
-      title="Drag to resize. Double-click to collapse."
+      title={tr('Drag to resize. Double-click to collapse.')}
       onPointerDown={(e) => {
         if (e.button !== 0) return
         e.preventDefault()
@@ -1256,13 +1320,13 @@ function ChatRow({ chat, active, compact }: { chat: Chat; active: boolean; compa
   const muted = mode === 'mute'
   const quiet = muted || (mode === 'mentions' && !chat.mentions)
   const [muteDialog, setMuteDialog] = useState(false)
-  const who = last && !last.sys && chat.group ? (last.mine ? 'You' : personName(last.from ?? '', people[last.from ?? ''])) : null
+  const who = last && !last.sys && chat.group ? (last.mine ? tr('You') : personName(last.from ?? '', people[last.from ?? ''])) : null
   if (compact)
     return (
       <button
         onClick={() => fog.openChat(chat.id)}
         title={title}
-        aria-label={`${title}${unread ? `, ${chat.unread || ''} unread` : ''}`}
+        aria-label={title + (chat.unread ? `, ${tr('{n} unread', { n: chat.unread })}` : unread ? `, ${tr('unread')}` : '')}
         className={`relative mx-auto grid size-[64px] place-items-center rounded-2xl transition ${active ? 'bg-lamp/20 dark:bg-lamp/[0.13]' : 'hover:bg-hover'}`}
       >
         <Avatar id={chat.id} name={title} src={chatAvatar(chat, person)} size={50} />
@@ -1296,10 +1360,10 @@ function ChatRow({ chat, active, compact }: { chat: Chat; active: boolean; compa
           <div className="mt-0.5 flex items-center gap-2">
             <span className={`truncate text-[15px] ${typing ? 'text-lamp' : 'text-muted'}`}>
               {typing ? (
-                chat.group ? `${personName(typing.by, people[typing.by])} is typing…` : 'typing…'
+                chat.group ? tr('{name} is typing…', { name: personName(typing.by, people[typing.by]) }) : tr('typing…')
               ) : chat.draft && !active ? (
                 <>
-                  <span className="text-danger">Draft: </span>
+                  <span className="text-danger">{tr('Draft:')}{' '}</span>
                   {chat.draft}
                 </>
               ) : last ? (
@@ -1308,7 +1372,7 @@ function ChatRow({ chat, active, compact }: { chat: Chat; active: boolean; compa
                   {snippet(last)}
                 </>
               ) : (
-                'No messages yet'
+                tr('No messages yet')
               )}
             </span>
             <span className="ml-auto flex shrink-0 items-center gap-1">
@@ -1323,11 +1387,11 @@ function ChatRow({ chat, active, compact }: { chat: Chat; active: boolean; compa
       </button>
       {menu && (
         <Menu at={menu} onClose={() => setMenu(null)}>
-          {!chat.archived && <MenuItem icon={chat.pinned ? 'unpin' : 'pin'} label={chat.pinned ? 'Unpin' : 'Pin to top'} onClick={() => (fog.pinChat(chat.id, !chat.pinned), setMenu(null))} />}
-          <MenuItem icon={unread ? 'check' : 'unread'} label={unread ? 'Mark as read' : 'Mark as unread'} onClick={() => (fog.markUnread(chat.id, !unread), setMenu(null))} />
-          {chat.group ? <MenuItem icon="bell" label="Notifications" onClick={() => (setMuteDialog(true), setMenu(null))} /> : chat.id !== SAVED && <MenuItem icon={muted ? 'bell' : 'bellOff'} label={muted ? 'Unmute' : 'Mute'} onClick={() => (muted ? fog.muteChat(chat.id, 0) : setMuteDialog(true), setMenu(null))} />}
-          <MenuItem icon="archive" label={chat.archived ? 'Unarchive' : 'Archive'} onClick={() => (fog.archiveChat(chat.id, !chat.archived), setMenu(null), fog.toast(chat.archived ? 'Chat unarchived' : 'Chat archived'))} />
-          <MenuItem icon="trash" label={chat.group && !chat.group.left ? 'Leave and delete' : 'Delete chat'} danger onClick={() => (setDel(true), setMenu(null))} />
+          {!chat.archived && <MenuItem icon={chat.pinned ? 'unpin' : 'pin'} label={chat.pinned ? tr('Unpin') : tr('Pin to top')} onClick={() => (fog.pinChat(chat.id, !chat.pinned), setMenu(null))} />}
+          <MenuItem icon={unread ? 'check' : 'unread'} label={unread ? tr('Mark as read') : tr('Mark as unread')} onClick={() => (fog.markUnread(chat.id, !unread), setMenu(null))} />
+          {chat.group ? <MenuItem icon="bell" label={tr('Notifications')} onClick={() => (setMuteDialog(true), setMenu(null))} /> : chat.id !== SAVED && <MenuItem icon={muted ? 'bell' : 'bellOff'} label={muted ? tr('Unmute') : tr('Mute')} onClick={() => (muted ? fog.muteChat(chat.id, 0) : setMuteDialog(true), setMenu(null))} />}
+          <MenuItem icon="archive" label={chat.archived ? tr('Unarchive') : tr('Archive')} onClick={() => (fog.archiveChat(chat.id, !chat.archived), setMenu(null), fog.toast(chat.archived ? tr('Chat unarchived') : tr('Chat archived')))} />
+          <MenuItem icon="trash" label={chat.group && !chat.group.left ? tr('Leave and delete') : tr('Delete chat')} danger onClick={() => (setDel(true), setMenu(null))} />
         </Menu>
       )}
       {del && <DeleteChatDialog chat={chat} onClose={() => setDel(false)} />}
@@ -1344,11 +1408,11 @@ function Archived({ onClose, requests }: { onClose: () => void; requests?: boole
     if (!list.length) onClose()
   }, [list.length])
   return (
-    <Drawer title={requests ? 'Message requests' : 'Archived chats'} onClose={onClose}>
+    <Drawer title={requests ? tr('Message requests') : tr('Archived chats')} onClose={onClose}>
       <p className="px-3 pb-2 text-sm text-muted">
         {requests
-          ? "People you haven't chatted with yet. They can't see that you've read their messages, and their calls don't ring, until you accept."
-          : 'Archived chats stay here until a new message arrives. Muted chats stay archived.'}
+          ? tr("People you haven't chatted with yet. They can't see that you've read their messages, and their calls don't ring, until you accept.")
+          : tr('Archived chats stay here until a new message arrives. Muted chats stay archived.')}
       </p>
       {list.map((c) => (
         <ChatRow key={c.id} chat={c} active={c.id === active} />
@@ -1359,7 +1423,7 @@ function Archived({ onClose, requests }: { onClose: () => void; requests?: boole
 
 function Choice<T>({ title, options, value, onPick, onClose, note }: { title: string; options: [T, string][]; value?: T; onPick: (v: T) => void; onClose: () => void; note?: string }) {
   return (
-    <Dialog title={title} onClose={onClose} actions={<Button kind="ghost" onClick={onClose}>Cancel</Button>}>
+    <Dialog title={title} onClose={onClose} actions={<Button kind="ghost" onClick={onClose}>{tr('Cancel')}</Button>}>
       {note && <p className="mb-2">{note}</p>}
       <div className="-mx-2" role="radiogroup">
         {options.map(([v, label]) => (
@@ -1383,26 +1447,26 @@ function MuteDialog({ id, onClose }: { id: string; onClose: () => void }) {
   const h = 3600_000
   return (
     <Choice
-      title="Mute notifications"
+      title={tr('Mute notifications')}
       options={[
-        [h, 'For 1 hour'],
-        [8 * h, 'For 8 hours'],
-        [168 * h, 'For 1 week'],
-        [-1, 'Until I turn it back on'],
+        [h, tr('For 1 hour')],
+        [8 * h, tr('For 8 hours')],
+        [168 * h, tr('For 1 week')],
+        [-1, tr('Until I turn it back on')],
       ]}
-      onPick={(d) => (fog.muteChat(id, d < 0 ? 8.64e15 : Date.now() + d), fog.toast('Notifications muted'))}
+      onPick={(d) => (fog.muteChat(id, d < 0 ? 8.64e15 : Date.now() + d), fog.toast(tr('Notifications muted')))}
       onClose={onClose}
-      note={fog.isGroup(id) ? 'Mentions will also be silent. Your previous alert setting resumes when the mute ends.' : undefined}
+      note={fog.isGroup(id) ? tr('Mentions will also be silent. Your previous alert setting resumes when the mute ends.') : undefined}
     />
   )
 }
 
-const muteLabel = (c: Chat) => c.muted! > 8e15 ? 'Muted' : `Muted until ${new Date(c.muted!).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}`
+const muteLabel = (c: Chat) => c.muted! > 8e15 ? tr('Muted') : tr('Muted until {date}', { date: new Date(c.muted!).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) })
 function alertLabel(c: Chat) {
   const mode = fog.alertMode(c)
   if (mode === 'mute') return muteLabel(c)
-  if (mode === 'mentions') return isMuted(c) && c.muted! < 8e15 ? muteLabel(c) + ' except mentions' : 'Mentions only'
-  return 'All messages'
+  if (mode === 'mentions') return isMuted(c) && c.muted! < 8e15 ? tr('{muted}, except mentions', { muted: muteLabel(c) }) : tr('Mentions only')
+  return tr('All messages')
 }
 
 function GroupNotifications({ chat, onClose }: { chat: Chat; onClose: () => void }) {
@@ -1410,13 +1474,13 @@ function GroupNotifications({ chat, onClose }: { chat: Chat; onClose: () => void
   const mode = fog.alertMode(chat)
   if (mute) return <MuteDialog id={chat.id} onClose={onClose} />
   const options = [
-    ['all', 'All messages', 'Get alerts for every new message.'],
-    ['mentions', 'Mentions only', 'Only when someone @mentions you.'],
-    ['mute', 'Mute messages', mode === 'mute' ? muteLabel(chat) : 'Silence all messages, including mentions.'],
+    ['all', tr('All messages'), tr('Get alerts for every new message.')],
+    ['mentions', tr('Mentions only'), tr('Only when someone @mentions you.')],
+    ['mute', tr('Mute messages'), mode === 'mute' ? muteLabel(chat) : tr('Silence all messages, including mentions.')],
   ] as const
   return (
-    <Dialog title="Group notifications" onClose={onClose} actions={<Button kind="ghost" onClick={onClose}>Cancel</Button>}>
-      <div className="-mx-2" role="radiogroup" aria-label="Message alerts">
+    <Dialog title={tr('Group notifications')} onClose={onClose} actions={<Button kind="ghost" onClick={onClose}>{tr('Cancel')}</Button>}>
+      <div className="-mx-2" role="radiogroup" aria-label={tr('Message alerts')}>
         {options.map(([value, name, hint]) => (
           <button key={value} role="radio" aria-checked={mode === value} aria-label={name} onClick={() => {
             if (value === 'mute') return setMute(true)
@@ -1430,9 +1494,9 @@ function GroupNotifications({ chat, onClose }: { chat: Chat; onClose: () => void
           </button>
         ))}
       </div>
-      <p className="mt-3 text-sm">Applies to this group on your linked devices. Calls are unchanged.</p>
+      <p className="mt-3 text-sm">{tr('Applies to this group on your linked devices. Calls are unchanged.')}</p>
       {fog.isDesktop && /Android|iPhone|iPad/i.test(navigator.userAgent) && (
-        <p className="mt-2 text-sm">While Fog is closed, your phone may still show a generic “New message” alert. Push notifications don’t identify the group.</p>
+        <p className="mt-2 text-sm">{tr('While Fog is closed, your phone may still show a generic “New message” alert. Push notifications don’t identify the group.')}</p>
       )}
     </Dialog>
   )
@@ -1443,10 +1507,10 @@ function GroupActivity({ chat, onClose }: { chat: Chat; onClose: () => void }) {
   const events = useMemo(() => fog.groupActivity(chat), [chat.messages])
   const [limit, setLimit] = useState(40)
   return (
-    <Dialog title="Group activity" onClose={onClose} actions={<Button onClick={onClose}>Done</Button>}>
-      <p className="text-sm">Changes in your chat history, newest first.</p>
+    <Dialog title={tr('Group activity')} onClose={onClose} actions={<Button onClick={onClose}>{tr('Done')}</Button>}>
+      <p className="text-sm">{tr('Changes in your chat history, newest first.')}</p>
       <div className="scroll-thin mt-3 max-h-[55dvh] overflow-y-auto">
-        {!events.length && <p className="py-4 text-center">No changes recorded yet.</p>}
+        {!events.length && <p className="py-4 text-center">{tr('No changes recorded yet.')}</p>}
         {events.slice(0, limit).map((m, i) => {
           const k = m.sys!.k
           const icon = k === 'transfer' ? 'key' : k === 'promote' || k === 'demote' ? 'shield' : k === 'rename' ? 'pencil' : k === 'photo' ? 'camera' : k === 'timer' ? 'timer' : k === 'fork' ? 'info' : 'users'
@@ -1463,7 +1527,7 @@ function GroupActivity({ chat, onClose }: { chat: Chat; onClose: () => void }) {
             </div>
           )
         })}
-        {events.length > limit && <Button kind="ghost" className="mt-2 w-full" onClick={() => setLimit((n) => n + 40)}>Show earlier activity</Button>}
+        {events.length > limit && <Button kind="ghost" className="mt-2 w-full" onClick={() => setLimit((n) => n + 40)}>{tr('Show earlier activity')}</Button>}
       </div>
     </Dialog>
   )
@@ -1472,8 +1536,8 @@ function GroupActivity({ chat, onClose }: { chat: Chat; onClose: () => void }) {
 function TimerDialog({ id, value, onClose }: { id: string; value: number; onClose: () => void }) {
   return (
     <Choice
-      title="Disappearing messages"
-      note="New messages vanish for everyone in this chat after they've been read. Existing messages aren't affected."
+      title={tr('Disappearing messages')}
+      note={tr("New messages vanish for everyone in this chat after they've been read. Existing messages aren't affected.")}
       options={TIMERS.map((t) => [t, timerLabel(t)] as [number, string])}
       value={value}
       onPick={(t) => t !== value && fog.setTimer(id, t)}
@@ -1487,27 +1551,27 @@ function DeleteChatDialog({ chat, onClose }: { chat: Chat; onClose: () => void }
   if (group && fog.needsTransfer(chat.group, fog.getState().me!.id)) return <ChooseSuccessor chat={chat} onClose={onClose} />
   return (
     <Dialog
-      title={group ? 'Leave group?' : 'Delete chat?'}
+      title={group ? tr('Leave group?') : tr('Delete chat?')}
       onClose={onClose}
       actions={
         <>
           <Button kind="ghost" onClick={onClose}>
-            Cancel
+            {tr('Cancel')}
           </Button>
           <Button kind="danger" onClick={() => {
             onClose()
             void fog.deleteChat(chat.id).then(() => {
-              if (!fog.getState().chats[chat.id]) fog.toast(group ? 'You left the group' : 'Chat deleted')
+              if (!fog.getState().chats[chat.id]) fog.toast(group ? tr('You left the group') : tr('Chat deleted'))
             }).catch(groupError)
           }}>
-            {group ? 'Leave and delete' : 'Delete chat'}
+            {group ? tr('Leave and delete') : tr('Delete chat')}
           </Button>
         </>
       }
     >
-      {group ? `You'll stop receiving messages from “${chatTitle(chat)}”, and the chat is deleted from this device.` : `This deletes your conversation with ${chatTitle(chat)} from this device. They keep their copy.`}
+      {group ? tr("You'll stop receiving messages from “{chat}”, and the chat is deleted from this device.", { chat: chatTitle(chat) }) : tr('This deletes your conversation with {chat} from this device. They keep their copy.', { chat: chatTitle(chat) })}
       {chat.group && chat.group.by === fog.getState().me?.id && chat.awaiting?.includes(chat.group.owner) && (
-        <p className="mt-3 font-medium text-ink">The new owner hasn’t confirmed the update yet. Keep this chat until they update Fog so they can recover ownership.</p>
+        <p className="mt-3 font-medium text-ink">{tr('The new owner hasn’t confirmed the update yet. Keep this chat until they update Fog so they can recover ownership.')}</p>
       )}
     </Dialog>
   )
@@ -1516,11 +1580,14 @@ function DeleteChatDialog({ chat, onClose }: { chat: Chat; onClose: () => void }
 // ---------- settings ----------
 function WhatsNew({ onClose }: { onClose: () => void }) {
   const updates = [
-    ['lock', 'Updated encryption', 'Fog now uses the latest version of libsignal, the open-source library that encrypts your messages.'],
-    ['shield', 'Maintenance under the hood', 'The other components Fog is built on are up to date too. Nothing changes in how you use Fog.'],
+    ['image', tr('Photo backup'), tr('Keep photos and voice messages in your backup, not just the last 45 days. On your main device, turn it on in Settings → Chat backup.')],
+    ['bell', tr('Notifications while Fog is closed'), tr("Using Fog in a browser? It can now tell you about new messages while it's closed. Turn it on in Settings → Notifications.")],
+    ['phone', tr('Calls that reconnect'), tr('If your connection drops or you switch networks, Fog tries to bring the call back instead of ending it.')],
+    ['text', tr('Fog in more languages'), tr('German, Spanish, French and Brazilian Portuguese. Choose yours in Settings → Appearance.')],
+    ['link', tr('Choose your server'), tr('In the desktop and phone apps, you can pick another Fog server before you create an account.')],
   ]
   return (
-    <Dialog title={`What’s new in Fog ${fog.RELEASE}`} onClose={onClose} actions={<Button onClick={onClose}>Got it</Button>}>
+    <Dialog title={tr('What’s new in Fog {version}', { version: fog.RELEASE })} onClose={onClose} actions={<Button onClick={onClose}>{tr('Got it')}</Button>}>
       <div className="mt-4 space-y-4">
         {updates.map(([icon, title, text]) => (
           <div key={icon} className="flex items-start gap-3">
@@ -1532,7 +1599,7 @@ function WhatsNew({ onClose }: { onClose: () => void }) {
           </div>
         ))}
       </div>
-      <p className="mt-4 rounded-2xl bg-raised px-3 py-2.5 text-sm">Update Fog on all your devices.</p>
+      <p className="mt-4 rounded-2xl bg-raised px-3 py-2.5 text-sm">{tr('Update Fog on all your devices.')}{' '}{tr('Photo backup and browser notifications are off until you turn them on. Our updated Privacy Policy explains what the server stores for each.')}{' '}<PolicyLink path="/privacy/">{tr('Privacy Policy')}</PolicyLink></p>
     </Dialog>
   )
 }
@@ -1544,13 +1611,15 @@ function DirectoryWarning({ compact = false }: { compact?: boolean }) {
   const [open, setOpen] = useState(false)
   if (!alerts.length) return null
   const say = (a: fog.DirectoryAlert) => {
-    if (a.k === 'name') return [`@${a.name} was given to another account`, `${SERVER.host} listed someone else as the owner of your username, so people looking for you may have reached them. Tell your contacts, and share your invite link or QR code: those can't be redirected.`]
-    if (a.k === 'log') return ['The list of usernames was rewritten', `${SERVER.host} changed entries it had already published, or removed some. That can happen if its owner restored an old backup, or if the server is lying about who has which username. Until you start over, Fog won't look up usernames. Invite links and QR codes still work.`]
-    if (a.k === 'blocked') return ["Your username can't be checked", `For over a day ${SERVER.host} hasn't let Fog confirm that your username is still yours.`]
+    if (a.k === 'name') return [tr('@{name} was given to another account', { name: a.name }), tr("{host} listed someone else as the owner of your username, so people looking for you may have reached them. Tell your contacts, and share your invite link or QR code: those can't be redirected.", { host: SERVER.host })]
+    if (a.k === 'log') return [tr('The list of usernames was rewritten'), tr("{host} changed entries it had already published, or removed some. That can happen if its owner restored an old backup, or if the server is lying about who has which username. Until you start over, Fog won't look up usernames. Invite links and QR codes still work.", { host: SERVER.host })]
+    if (a.k === 'blocked') return [tr("Your username can't be checked"), tr("For over a day {host} hasn't let Fog confirm that your username is still yours.", { host: SERVER.host })]
     const you = a.peer === fog.getState().me?.id
-    return [you ? 'Your devices see different username lists' : `You and ${personName(a.peer, people[a.peer])} see different username lists`, `Everyone on ${SERVER.host} should see the same list. Either the server shows some people a different one, or ${you ? 'one of your devices' : 'their app'} reported it wrong. Compare safety numbers with anyone you found by username.`]
+    return [you ? tr('Your devices see different username lists') : tr('You and {name} see different username lists', { name: personName(a.peer, people[a.peer]) }), you
+      ? tr('Everyone on {host} should see the same list. Either the server shows some people a different one, or one of your devices reported it wrong. Compare safety numbers with anyone you found by username.', { host: SERVER.host })
+      : tr('Everyone on {host} should see the same list. Either the server shows some people a different one, or their app reported it wrong. Compare safety numbers with anyone you found by username.', { host: SERVER.host })]
   }
-  const label = 'Problem with usernames'
+  const label = tr('Problem with usernames')
   return (
     <>
       {compact ? <IconButton icon="shield" className="mx-auto text-danger" label={label} onClick={() => setOpen(true)} /> : (
@@ -1569,9 +1638,9 @@ function DirectoryWarning({ compact = false }: { compact?: boolean }) {
           actions={
             <>
               <Button kind="ghost" onClick={() => setOpen(false)}>
-                Not now
+                {tr('Not now')}
               </Button>
-              <Button onClick={() => (setOpen(false), void fog.dismissDirectoryAlerts())}>{alerts.some((a) => a.k === 'log') ? 'Start over' : 'Dismiss'}</Button>
+              <Button onClick={() => (setOpen(false), void fog.dismissDirectoryAlerts())}>{alerts.some((a) => a.k === 'log') ? tr('Start over') : tr('Dismiss')}</Button>
             </>
           }
         >
@@ -1594,7 +1663,7 @@ function ReleaseHint({ compact = false }: { compact?: boolean }) {
   const [open, setOpen] = useState(false)
   const dismiss = () => { fog.updateSettings({ seenRelease: fog.RELEASE }); setOpen(false) }
   if (seen) return null
-  const label = `What’s new in Fog ${fog.RELEASE}`
+  const label = tr('What’s new in Fog {version}', { version: fog.RELEASE })
   return (
     <>
       {compact ? <IconButton icon="sparkle" className="mx-auto text-lamp" label={label} onClick={() => setOpen(true)} /> : (
@@ -1603,10 +1672,10 @@ function ReleaseHint({ compact = false }: { compact?: boolean }) {
             <Icon name="sparkle" className="size-5 shrink-0 text-lamp" />
             <span className="min-w-0">
               <span className="block truncate text-sm font-semibold">{label}</span>
-              <span className="block truncate text-sm text-muted">Checked usernames, sharing and more</span>
+              <span className="block truncate text-sm text-muted">{tr('Photo backup, more languages and more')}</span>
             </span>
           </button>
-          <IconButton icon="close" label="Dismiss release notes" onClick={dismiss} className="size-9 shrink-0" />
+          <IconButton icon="close" label={tr('Dismiss release notes')} onClick={dismiss} className="size-9 shrink-0" />
         </div>
       )}
       {open && <WhatsNew onClose={dismiss} />}
@@ -1631,11 +1700,11 @@ function Settings({ onClose }: { onClose: () => void }) {
   const [startOver, setStartOver] = useState(false)
   const file = useRef<HTMLInputElement>(null)
   const saveName = () => name.trim() !== profile.name && fog.setProfile({ name: name.trim() })
-  const display = profile.name || (me.username ? `@${me.username}` : 'You')
+  const display = profile.name || (me.username ? `@${me.username}` : tr('You'))
   return (
-    <Drawer title="Settings" onClose={onClose}>
+    <Drawer title={tr('Settings')} onClose={onClose}>
       <div className="flex flex-col items-center pt-2 pb-4 text-center">
-        <button onClick={() => file.current?.click()} className="group relative rounded-full" aria-label="Change profile photo">
+        <button onClick={() => file.current?.click()} className="group relative rounded-full" aria-label={tr('Change profile photo')}>
           <Avatar id={me.id} name={display} src={profile.avatar} size={104} />
           <span className="absolute inset-0 grid place-items-center rounded-full bg-black/40 text-white opacity-0 transition group-hover:opacity-100 group-focus-visible:opacity-100">
             <Icon name="camera" className="size-8" />
@@ -1657,15 +1726,15 @@ function Settings({ onClose }: { onClose: () => void }) {
         />
         {profile.avatar && (
           <button onClick={() => fog.setProfile({ avatar: undefined })} className="mt-2 text-sm text-muted hover:text-danger">
-            Remove photo
+            {tr('Remove photo')}
           </button>
         )}
       </div>
       <button onClick={() => (fog.openSaved(), onClose())} className="mb-3 flex w-full items-center gap-3 rounded-2xl bg-raised p-2.5 text-left transition hover:bg-hover">
         <Avatar id={SAVED} size={40} />
         <span className="min-w-0 flex-1">
-          <span className="block font-semibold">Saved Messages</span>
-          <span className="block text-sm text-muted">Notes and files for yourself</span>
+          <span className="block font-semibold">{tr('Saved Messages')}</span>
+          <span className="block text-sm text-muted">{tr('Notes and files for yourself')}</span>
         </span>
         <Icon name="next" className="size-5 text-muted" />
       </button>
@@ -1678,30 +1747,30 @@ function Settings({ onClose }: { onClose: () => void }) {
               onChange={(e) => setName(e.target.value.slice(0, 64))}
               onBlur={saveName}
               onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-              placeholder="Add your name"
+              placeholder={tr('Add your name')}
               className="w-full bg-transparent text-base text-ink outline-none placeholder:text-muted"
             />
-            <p className="text-sm text-muted">Name</p>
+            <p className="text-sm text-muted">{tr('Name')}</p>
           </div>
         </label>
-        <Row icon="at" title={me.username ? `@${me.username}` : 'Set a username'} sub="Username" onClick={() => setDialog('username')} />
-        <Row icon="key" title={<span className="font-mono text-sm">{shortId(me.id)}</span>} sub="Account ID. Tap to copy." onClick={() => copy(me.id, 'Account ID copied')} />
-        <Row icon="qr" title="QR code and invite link" sub="Let people add you in one tap" onClick={() => setDialog('share')} />
+        <Row icon="at" title={me.username ? `@${me.username}` : tr('Set a username')} sub={tr('Username')} onClick={() => setDialog('username')} />
+        <Row icon="key" title={<span className="font-mono text-sm">{shortId(me.id)}</span>} sub={tr('Account ID. Tap to copy.')} onClick={() => copy(me.id, tr('Account ID copied'))} />
+        <Row icon="qr" title={tr('QR code and invite link')} sub={tr('Let people add you in one tap')} onClick={() => setDialog('share')} />
       </div>
-      <p className="mt-2 px-3 text-sm text-muted">Your name and photo are end-to-end encrypted and only shared with people you message.</p>
+      <p className="mt-2 px-3 text-sm text-muted">{tr('Your name and photo are end-to-end encrypted and only shared with people you message.')}</p>
 
-      <Section title="Appearance">
+      <Section title={tr('Appearance')}>
         <div className="px-3 py-2">
-          <div className="grid grid-cols-3 gap-1 rounded-xl bg-raised p-1" role="radiogroup" aria-label="Theme">
+          <div className="grid grid-cols-3 gap-1 rounded-xl bg-raised p-1" role="radiogroup" aria-label={tr('Theme')}>
             {(['system', 'light', 'dark'] as const).map((t) => (
               <button
                 key={t}
                 role="radio"
                 aria-checked={settings.theme === t}
                 onClick={() => fog.updateSettings({ theme: t })}
-                className={`h-9 rounded-lg text-sm font-medium capitalize transition ${settings.theme === t ? 'bg-panel shadow-sm dark:bg-hover' : 'text-muted hover:text-ink'}`}
+                className={`h-9 rounded-lg text-sm font-medium transition ${settings.theme === t ? 'bg-panel shadow-sm dark:bg-hover' : 'text-muted hover:text-ink'}`}
               >
-                {t}
+                {{ system: tr('System'), light: tr('Light'), dark: tr('Dark') }[t]}
               </button>
             ))}
           </div>
@@ -1714,201 +1783,238 @@ function Settings({ onClose }: { onClose: () => void }) {
               value={settings.textSize}
               onChange={(e) => fog.updateSettings({ textSize: Number(e.target.value) })}
               className="flex-1 accent-[var(--lamp)]"
-              aria-label="Message text size"
+              aria-label={tr('Message text size')}
             />
             <span className="text-lg text-muted">A</span>
           </label>
           <div className="fogbank mt-3 flex flex-col gap-1.5 rounded-2xl px-5 py-3">
-            <span className="text-msg tail-in relative self-start rounded-[18px] rounded-bl-[4px] bg-in px-3 py-1.5">Is this text size comfortable?</span>
-            <span className="text-msg tail-out relative self-end rounded-[18px] rounded-br-[4px] bg-out px-3 py-1.5 text-out-ink">Just right 👌</span>
+            <span className="text-msg tail-in relative self-start rounded-[18px] rounded-bl-[4px] bg-in px-3 py-1.5">{tr('Is this text size comfortable?')}</span>
+            <span className="text-msg tail-out relative self-end rounded-[18px] rounded-br-[4px] bg-out px-3 py-1.5 text-out-ink">{tr('Just right 👌')}</span>
           </div>
         </div>
+        <label className="flex items-center gap-4 px-3 py-3">
+          <span className="flex-1">{tr('Language')}</span>
+          <select value={chosenLang() ?? ''} onChange={(e) => setLang((e.target.value || null) as Lang | null)} className="h-10 rounded-xl bg-raised px-3 text-sm font-medium outline-none">
+            <option value="">{tr('System')}</option>
+            {Object.entries(LANGUAGES).map(([code, name]) => (
+              <option key={code} value={code}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
       </Section>
 
-      <Section title="Notifications">
+      <Section title={tr('Notifications')}>
         {fog.isDesktop ? (
           <Row
             icon="bell"
-            title="Notifications"
-            sub="Pop up when a message arrives and Fog isn't in front"
-            right={<Toggle label="Notifications" on={settings.notifications !== false} onChange={(v) => fog.updateSettings({ notifications: v })} />}
+            title={tr('Notifications')}
+            sub={tr("Pop up when a message arrives and Fog isn't in front")}
+            right={<Toggle label={tr('Notifications')} on={settings.notifications !== false} onChange={(v) => fog.updateSettings({ notifications: v })} />}
           />
         ) : (
           <Row
             icon="bell"
-            title="Desktop notifications"
-            sub={notif === 'granted' ? 'On while Fog is in the background' : notif === 'denied' ? 'Blocked in your browser settings' : 'Off'}
+            title={tr('Desktop notifications')}
+            sub={notif === 'granted' ? tr('On while Fog is in the background') : notif === 'denied' ? tr('Blocked in your browser settings') : tr('Off')}
             onClick={notif === 'default' ? () => Notification.requestPermission().then(setNotif) : undefined}
-            right={notif === 'default' ? <span className="text-sm font-semibold text-lamp">Turn on</span> : undefined}
+            right={notif === 'default' ? <span className="text-sm font-semibold text-lamp">{tr('Turn on')}</span> : undefined}
+          />
+        )}
+        {fog.canWebPush() && notif !== 'denied' && (
+          <Row
+            icon="bell"
+            title={tr('When Fog is closed')}
+            sub={tr("Notify me too. Your browser's push service (run by Google, Apple, Mozilla or Microsoft) learns that something arrived and when, not what or from whom.")}
+            right={<Toggle label={tr('Notify me when Fog is closed')} on={!!settings.webPush} onChange={(v) => void fog.setWebPush(v).then(() => setNotif(Notification.permission))} />}
           />
         )}
         <Row
           icon="eye"
-          title="Message previews"
-          sub="Show who it's from and what they said. Off: just “New message”."
-          right={<Toggle label="Message previews" on={settings.previews !== false} onChange={(v) => fog.updateSettings({ previews: v })} />}
+          title={tr('Message previews')}
+          sub={tr("Show who it's from and what they said. Off: just “New message”.")}
+          right={<Toggle label={tr('Message previews')} on={settings.previews !== false} onChange={(v) => fog.updateSettings({ previews: v })} />}
         />
-        <Row icon="volume" title="Sounds" sub="Play a sound for new messages" right={<Toggle label="Sounds" on={settings.sounds} onChange={(v) => fog.updateSettings({ sounds: v })} />} />
+        <Row icon="volume" title={tr('Sounds')} sub={tr('Play a sound for new messages')} right={<Toggle label={tr('Sounds')} on={settings.sounds} onChange={(v) => fog.updateSettings({ sounds: v })} />} />
       </Section>
 
-      <Section title="Privacy">
-        <Row icon="check" title="Read receipts" sub="Let people see when you've read their messages" right={<Toggle label="Read receipts" on={settings.readReceipts} onChange={(v) => fog.updateSettings({ readReceipts: v })} />} />
-        <Row icon="pencil" title="Typing indicators" sub="Show when you're typing" right={<Toggle label="Typing indicators" on={settings.typing} onChange={(v) => fog.updateSettings({ typing: v })} />} />
-        <Row icon="shield" title="Username checks" sub={directory.alerts.length ? 'Something is wrong: see the warning above your chats' : directory.size ? `Checked against the public list of ${directory.size.toLocaleString()} ${directory.size === 1 ? 'change' : 'changes'}` : 'Not checked yet'} />
-        <Row icon="lockOn" title="App lock" sub={lockOn ? 'On: unlock required to open Fog' : 'Off'} onClick={() => setDialog('lock')} />
-        <Row icon="block" title="Blocked accounts" sub={blocked.length ? `${blocked.length} blocked` : 'None'} onClick={() => setDialog('blocked')} />
+      <Section title={tr('Privacy')}>
+        <Row icon="check" title={tr('Read receipts')} sub={tr("Let people see when you've read their messages")} right={<Toggle label={tr('Read receipts')} on={settings.readReceipts} onChange={(v) => fog.updateSettings({ readReceipts: v })} />} />
+        <Row icon="pencil" title={tr('Typing indicators')} sub={tr("Show when you're typing")} right={<Toggle label={tr('Typing indicators')} on={settings.typing} onChange={(v) => fog.updateSettings({ typing: v })} />} />
+        <Row icon="shield" title={tr('Username checks')} sub={directory.alerts.length ? tr('Something is wrong: see the warning above your chats') : directory.size ? trn(directory.size, 'Checked against the public list of 1 change', 'Checked against the public list of {count} changes', { count: directory.size.toLocaleString() }) : tr('Not checked yet')} />
+        <Row icon="lockOn" title={tr('App lock')} sub={lockOn ? tr('On: unlock required to open Fog') : tr('Off')} onClick={() => setDialog('lock')} />
+        <Row icon="block" title={tr('Blocked accounts')} sub={blocked.length ? tr('{n} blocked', { n: blocked.length }) : tr('None')} onClick={() => setDialog('blocked')} />
         <Row
           icon="link"
-          title="Link previews"
-          sub="When you type a link, your Fog server fetches its preview. Recipients get it inside the encrypted message."
-          right={<Toggle label="Link previews" on={settings.linkPreviews} onChange={(v) => fog.updateSettings({ linkPreviews: v })} />}
+          title={tr('Link previews')}
+          sub={tr('When you type a link, your Fog server fetches its preview. Recipients get it inside the encrypted message.')}
+          right={<Toggle label={tr('Link previews')} on={settings.linkPreviews} onChange={(v) => fog.updateSettings({ linkPreviews: v })} />}
         />
         <Row
           icon="phone"
-          title="Relay all calls"
-          sub="Route calls through your Fog server so the other person never sees your IP address. Calls may be slightly slower."
-          right={<Toggle label="Relay all calls" on={settings.relayCalls} onChange={(v) => fog.updateSettings({ relayCalls: v })} />}
+          title={tr('Relay all calls')}
+          sub={tr('Route calls through your Fog server so the other person never sees your IP address. Calls may be slightly slower.')}
+          right={<Toggle label={tr('Relay all calls')} on={settings.relayCalls} onChange={(v) => fog.updateSettings({ relayCalls: v })} />}
         />
       </Section>
 
-      <Section title="Devices">
+      <Section title={tr('Devices')}>
         <Row
           icon="laptop"
-          title="Devices"
-          sub={me.main ? (devices.length > 1 ? `${devices.length} devices` : 'Use Fog on your computer too') : 'This device is linked to your main device'}
+          title={tr('Devices')}
+          sub={me.main ? (devices.length > 1 ? tr('{count} devices', { count: devices.length }) : tr('Use Fog on your computer too')) : tr('This device is linked to your main device')}
           onClick={() => setDialog('devices')}
         />
       </Section>
 
-      <Section title="Chat backup">
+      <Section title={tr('Chat backup')}>
         {me.main ? (
           <>
             <Row
               icon="archive"
-              title="Back up chats"
+              title={tr('Back up chats')}
               sub={
                 settings.backup === false
-                  ? 'Off. Losing this device means losing your chats.'
+                  ? tr('Off. Losing this device means losing your chats.')
                   : backup.busy
-                    ? 'Backing up…'
+                    ? tr('Backing up…')
                     : backup.at
-                      ? `Last backup ${new Date(backup.at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`
-                      : 'Daily, encrypted with your recovery phrase'
+                      ? tr('Last backup {date}', { date: new Date(backup.at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) })
+                      : tr('Daily, encrypted with your recovery phrase')
               }
-              right={<Toggle label="Back up chats" on={settings.backup !== false} onChange={(v) => fog.updateSettings({ backup: v })} />}
+              right={<Toggle label={tr('Back up chats')} on={settings.backup !== false} onChange={(v) => fog.updateSettings({ backup: v })} />}
             />
             {backup.restoreFailed && (
               <div className="mx-1 my-2 rounded-2xl bg-danger/10 p-3 text-sm">
-                <p className="font-semibold">Your chat backup couldn't be restored</p>
-                <p className="mt-1 text-muted">Fog keeps your old backup and won't make a new one until it's restored, so those chats aren't lost. Check your connection and try again.</p>
+                <p className="font-semibold">{tr("Your chat backup couldn't be restored")}</p>
+                <p className="mt-1 text-muted">{tr("Fog keeps your old backup and won't make a new one until it's restored, so those chats aren't lost. Check your connection and try again.")}</p>
                 <div className="mt-3 flex flex-wrap gap-2">
                   <Button className="h-9 px-3 text-sm" onClick={() => void fog.retryRestore()}>
-                    Try again
+                    {tr('Try again')}
                   </Button>
                   <Button kind="ghost" className="h-9 px-3 text-sm" onClick={() => setStartOver(true)}>
-                    Start over without them
+                    {tr('Start over without them')}
                   </Button>
                 </div>
               </div>
             )}
             {startOver && (
               <Dialog
-                title="Start over without your old chats?"
+                title={tr('Start over without your old chats?')}
                 onClose={() => setStartOver(false)}
                 actions={
                   <>
                     <Button kind="ghost" onClick={() => setStartOver(false)}>
-                      Cancel
+                      {tr('Cancel')}
                     </Button>
                     <Button kind="danger" onClick={() => (setStartOver(false), void fog.skipRestore())}>
-                      Replace the backup
+                      {tr('Replace the backup')}
                     </Button>
                   </>
                 }
               >
-                <p className="text-[15px] text-muted">Your next backup replaces the old one on the server, and the chats in it can't be brought back after that.</p>
+                <p className="text-[15px] text-muted">{tr("Your next backup replaces the old one on the server, and the chats in it can't be brought back after that.")}</p>
               </Dialog>
             )}
-            {settings.backup !== false && !backup.restoreFailed && <Row icon="upload" title="Back up now" onClick={() => void fog.backupNow(true)} />}
+            {settings.backup !== false && (!!backup.limit || settings.backupMedia) && (
+              <Row
+                icon="image"
+                title={tr('Back up photos')}
+                sub={
+                  !settings.backupMedia
+                    ? tr('Off. With it on, up to {size} of photos and voice messages come back whenever you restore, not just the last 45 days.', { size: fmtSize(backup.limit ?? 0) })
+                    : backup.full
+                      ? tr("Full: {size} used. New photos aren't being backed up.", { size: fmtSize(backup.used ?? 0) })
+                      : backup.mediaBusy
+                        ? tr('Backing up… {used} of {limit} used', { used: fmtSize(backup.used ?? 0), limit: fmtSize(backup.limit ?? 0) })
+                        : tr('{used} of {limit} used', { used: fmtSize(backup.used ?? 0), limit: fmtSize(backup.limit ?? 0) })
+                }
+                right={<Toggle label={tr('Back up photos and voice messages')} on={!!settings.backupMedia} onChange={(v) => fog.updateSettings({ backupMedia: v })} />}
+              />
+            )}
+            {settings.backup !== false && !backup.restoreFailed && <Row icon="upload" title={tr('Back up now')} onClick={() => void fog.backupNow(true)} />}
             <p className="px-3 pt-1 text-sm text-muted">
-              Your messages, contacts and groups, encrypted on this device with a key from your recovery phrase. The server keeps only the latest copy and can't read it. Restore your account with the phrase on a new phone and your chats come back. Photos and files come back for as long as the server keeps them (45 days).
+              {tr("Your messages, contacts and groups, encrypted on this device with a key from your recovery phrase. The server keeps only the latest copy and can't read it. Restore your account with the phrase on a new phone and your chats come back.")}{' '}{settings.backupMedia
+                ? tr('So do your photos, voice messages, stickers and GIFs. Videos and other files come back for as long as the server keeps them (45 days).')
+                : tr('Photos and files come back for as long as the server keeps them (45 days).')}
             </p>
           </>
         ) : (
-          <p className="px-3 text-sm text-muted">Backups are made by your main device, the one with your recovery phrase.</p>
+          <p className="px-3 text-sm text-muted">{tr('Backups are made by your main device, the one with your recovery phrase.')}</p>
         )}
       </Section>
 
       {me.main ? (
-      <Section title="Recovery phrase">
-        <p className="px-3 text-sm text-muted">The only way back into your account on a new device. Never share it.</p>
+      <Section title={tr('Recovery phrase')}>
+        <p className="px-3 text-sm text-muted">{tr('The only way back into your account on a new device. Never share it.')}</p>
         <div className="relative mx-3 mt-3">
           <p className={`rounded-2xl bg-raised p-4 text-[15px] leading-relaxed ${showPhrase ? '' : 'fogged'}`}>{fog.phrase()}</p>
           {!showPhrase && (
             <button onClick={() => setShowPhrase(true)} className="absolute inset-0 grid place-items-center font-semibold">
               <span className="flex items-center gap-2 rounded-full bg-panel px-4 py-2 shadow">
-                <Icon name="eye" className="size-5" /> Show phrase
+                <Icon name="eye" className="size-5" />{' '}{tr('Show phrase')}
               </span>
             </button>
           )}
         </div>
       </Section>
       ) : (
-        <Section title="Recovery phrase">
-          <p className="px-3 text-sm text-muted">Your recovery phrase is on your main device. Linked devices never receive it.</p>
+        <Section title={tr('Recovery phrase')}>
+          <p className="px-3 text-sm text-muted">{tr('Your recovery phrase is on your main device. Linked devices never receive it.')}</p>
         </Section>
       )}
 
-      <Section title="Help">
-        <Row icon="sparkle" title="What’s new" sub={`Fog ${fog.RELEASE}`} onClick={() => setDialog('news')} />
-        <Row icon="info" title="Fog guide" sub="Tips and answers, in a chat on this device" onClick={() => (onClose(), fog.openGuide())} />
-        <Row icon="info" title="Privacy policy" onClick={() => fog.openExternal('https://getfog.org/privacy/')} />
-        <Row icon="info" title="Terms of use" onClick={() => fog.openExternal('https://getfog.org/terms/')} />
+      <Section title={tr('Help')}>
+        <Row icon="sparkle" title={tr('What’s new')} sub={tr('Fog {version}', { version: fog.RELEASE })} onClick={() => setDialog('news')} />
+        <Row icon="info" title={tr('Fog guide')} sub={tr('Tips and answers, in a chat on this device')} onClick={() => (onClose(), fog.openGuide())} />
+        <Row icon="info" title={tr('Privacy policy')} onClick={() => fog.openExternal('https://getfog.org/privacy/')} />
+        <Row icon="info" title={tr('Terms of use')} onClick={() => fog.openExternal('https://getfog.org/terms/')} />
       </Section>
 
       <div className="mt-6">
-        <Row icon="out" title={<span className="text-danger">Log out</span>} onClick={() => setDialog('logout')} />
-        {me.main && <Row icon="out" title={<span className="text-danger">Delete account</span>} onClick={() => setDialog('delete')} />}
+        <Row icon="out" title={<span className="text-danger">{tr('Log out')}</span>} onClick={() => setDialog('logout')} />
+        {me.main && <Row icon="out" title={<span className="text-danger">{tr('Delete account')}</span>} onClick={() => setDialog('delete')} />}
       </div>
 
       {dialog === 'news' && <WhatsNew onClose={() => (fog.updateSettings({ seenRelease: fog.RELEASE }), setDialog('none'))} />}
       {dialog === 'delete' && (
         <Dialog
-          title="Delete your Fog account?"
+          title={tr('Delete your Fog account?')}
           onClose={() => setDialog('none')}
           actions={
             <>
               <Button kind="ghost" onClick={() => setDialog('none')}>
-                Cancel
+                {tr('Cancel')}
               </Button>
-              <Button kind="danger" onClick={() => fog.deleteAccount().catch(() => fog.toast("Couldn't delete your account. Check your connection."))}>
-                Delete account
+              <Button kind="danger" onClick={() => fog.deleteAccount().catch(() => fog.toast(tr("Couldn't delete your account. Check your connection.")))}>
+                {tr('Delete account')}
               </Button>
             </>
           }
         >
-          This permanently removes your account and current chat backup, frees your username, revokes linked devices and clears this device. Recipients can keep their copies.
+          {tr('This permanently removes your account and current chat backup, frees your username, revokes linked devices and clears this device. Recipients can keep their copies.')}
         </Dialog>
       )}
 
       {dialog === 'logout' && (
         <Dialog
-          title="Log out of Fog?"
+          title={tr('Log out of Fog?')}
           onClose={() => setDialog('none')}
           actions={
             <>
               <Button kind="ghost" onClick={() => setDialog('none')}>
-                Cancel
+                {tr('Cancel')}
               </Button>
               <Button kind="danger" onClick={fog.logout}>
-                Log out
+                {tr('Log out')}
               </Button>
             </>
           }
         >
           {me.main
-            ? 'This erases your keys and messages from this device. You need your recovery phrase to log back in.'
-            : 'This unlinks this device from your account and erases its keys and messages. Your other devices keep working.'}
+            ? tr('This erases your keys and messages from this device. You need your recovery phrase to log back in.')
+            : tr('This unlinks this device from your account and erases its keys and messages. Your other devices keep working.')}
         </Dialog>
       )}
       {dialog === 'devices' && <DevicesDialog onClose={() => setDialog('none')} />}
@@ -1916,11 +2022,11 @@ function Settings({ onClose }: { onClose: () => void }) {
       {dialog === 'share' && <ShareDialog onClose={() => setDialog('none')} />}
       {dialog === 'lock' && <AppLockDialog onClose={() => setDialog('none')} />}
       {dialog === 'blocked' && (
-        <Dialog title="Blocked accounts" onClose={() => setDialog('none')} actions={<Button onClick={() => setDialog('none')}>Done</Button>}>
+        <Dialog title={tr('Blocked accounts')} onClose={() => setDialog('none')} actions={<Button onClick={() => setDialog('none')}>{tr('Done')}</Button>}>
           {blocked.length ? (
             <div className="-mx-2 mt-1">
               {blocked.map((id) => (
-                <PersonRow key={id} id={id} right={<Button kind="soft" className="h-9 px-3 text-sm" onClick={() => fog.unblock(id)}>Unblock</Button>} />
+                <PersonRow key={id} id={id} right={<Button kind="soft" className="h-9 px-3 text-sm" onClick={() => fog.unblock(id)}>{tr('Unblock')}</Button>} />
               ))}
             </div>
           ) : (
@@ -1934,9 +2040,9 @@ function Settings({ onClose }: { onClose: () => void }) {
 
 const ago = (t: number) => {
   const m = Math.round((Date.now() - t) / 60_000)
-  return m < 2 ? 'Active now' : m < 60 ? `Active ${m} minutes ago` : m < 1440 ? `Active ${Math.round(m / 60)} hours ago` : `Active ${Math.round(m / 1440)} days ago`
+  return m < 2 ? tr('Active now') : m < 60 ? tr('Active {n} minutes ago', { n: m }) : m < 1440 ? trn(Math.round(m / 60), 'Active 1 hour ago', 'Active {n} hours ago') : trn(Math.round(m / 1440), 'Active 1 day ago', 'Active {n} days ago')
 }
-const deviceLabel = (d: fog.DeviceInfo) => d.name || (d.main ? 'Main device' : `Device ${d.id}`)
+const deviceLabel = (d: fog.DeviceInfo) => d.name || (d.main ? tr('Main device') : tr('Device {id}', { id: d.id }))
 
 function DevicesDialog({ onClose }: { onClose: () => void }) {
   const me = useFog((s) => s.me)!
@@ -1950,34 +2056,34 @@ function DevicesDialog({ onClose }: { onClose: () => void }) {
   if (unlink)
     return (
       <Dialog
-        title={unlink.id === me.device ? 'Unlink this device?' : `Unlink ${deviceLabel(unlink)}?`}
+        title={unlink.id === me.device ? tr('Unlink this device?') : tr('Unlink {device}?', { device: deviceLabel(unlink) })}
         onClose={() => setUnlink(null)}
         actions={
           <>
             <Button kind="ghost" onClick={() => setUnlink(null)}>
-              Cancel
+              {tr('Cancel')}
             </Button>
-            <Button kind="danger" onClick={() => fog.unlinkDevice(unlink.id).then(() => setUnlink(null), () => fog.toast("Couldn't unlink. Check your connection."))}>
-              Unlink
+            <Button kind="danger" onClick={() => fog.unlinkDevice(unlink.id).then(() => setUnlink(null), () => fog.toast(tr("Couldn't unlink. Check your connection.")))}>
+              {tr('Unlink')}
             </Button>
           </>
         }
       >
-        {unlink.id === me.device ? 'This device is signed out and everything Fog stored on it is erased.' : "It's signed out right away and can't get back in without being linked again."}
+        {unlink.id === me.device ? tr('This device is signed out and everything Fog stored on it is erased.') : tr("It's signed out right away and can't get back in without being linked again.")}
       </Dialog>
     )
   const canAdd = me.main && devices.length < 5
   return (
     <Dialog
-      title="Devices"
+      title={tr('Devices')}
       onClose={onClose}
       actions={
         <>
           <Button kind="ghost" onClick={onClose}>
-            Done
+            {tr('Done')}
           </Button>
-          {canAdd && <Button onClick={() => setLinking(true)}>Link a device</Button>}
-          {!me.main && <Button onClick={() => setTaking(true)}>Make this main</Button>}
+          {canAdd && <Button onClick={() => setLinking(true)}>{tr('Link a device')}</Button>}
+          {!me.main && <Button onClick={() => setTaking(true)}>{tr('Make this main')}</Button>}
         </>
       }
     >
@@ -1990,13 +2096,13 @@ function DevicesDialog({ onClose }: { onClose: () => void }) {
             <div className="min-w-0 flex-1">
               <p className="truncate font-medium text-ink">
                 {deviceLabel(d)}
-                {d.main && <span className="ml-2 rounded-full bg-lamp/20 px-2 py-0.5 text-xs font-semibold text-out-accent">Main</span>}
+                {d.main && <span className="ml-2 rounded-full bg-lamp/20 px-2 py-0.5 text-xs font-semibold text-out-accent">{tr('Main')}</span>}
               </p>
-              <p className="text-sm">{d.id === me.device ? 'This device' : !d.ready ? 'Setting up…' : ago(d.seen)}</p>
+              <p className="text-sm">{d.id === me.device ? tr('This device') : !d.ready ? tr('Setting up…') : ago(d.seen)}</p>
             </div>
             {!d.main && (me.main || d.id === me.device) && (
               <Button kind="soft" className="h-9 px-3 text-sm" onClick={() => setUnlink(d)}>
-                Unlink
+                {tr('Unlink')}
               </Button>
             )}
           </div>
@@ -2004,8 +2110,8 @@ function DevicesDialog({ onClose }: { onClose: () => void }) {
       </div>
       <p className="mt-3 text-sm">
         {me.main
-          ? 'Link a browser or the desktop app. Each device gets your chat history and its own encryption keys, and works even when this one is offline. To make another device the main one, open Devices in its settings.'
-          : 'Only your main device, the one with your recovery phrase, can link or unlink other devices.'}
+          ? tr('Link a browser or the desktop app. Each device gets your chat history and its own encryption keys, and works even when this one is offline. To make another device the main one, open Devices in its settings.')
+          : tr('Only your main device, the one with your recovery phrase, can link or unlink other devices.')}
       </p>
     </Dialog>
   )
@@ -2022,34 +2128,33 @@ function MainDeviceDialog({ onClose }: { onClose: () => void }) {
     setErr('')
     try {
       await fog.becomeMain(text.toLowerCase())
-      fog.toast('This is your main device now.')
+      fog.toast(tr('This is your main device now.'))
       onClose()
     } catch (e) {
       setErr(
-        { wrong_phrase: 'Those words belong to a different account.', old_server: 'This Fog server needs updating before you can change your main device.' }[(e as Error).message] ??
-          "Couldn't change your main device. Check your connection and try again.",
+        { wrong_phrase: tr('Those words belong to a different account.'), old_server: tr('This Fog server needs updating before you can change your main device.') }[(e as Error).message] ??
+          tr("Couldn't change your main device. Check your connection and try again."),
       )
       setBusy(false)
     }
   }
   return (
     <Dialog
-      title="Make this your main device?"
+      title={tr('Make this your main device?')}
       onClose={onClose}
       actions={
         <>
           <Button kind="ghost" onClick={onClose}>
-            Cancel
+            {tr('Cancel')}
           </Button>
           <Button disabled={busy || !fog.validPhrase(text.toLowerCase())} onClick={() => void submit()}>
-            {busy ? 'Changing…' : 'Make main'}
+            {busy ? tr('Changing…') : tr('Make main')}
           </Button>
         </>
       }
     >
       <p>
-        Enter your 24-word recovery phrase. {old ? deviceLabel(old) : 'Your main device'} shows it in Settings. It isn't sent anywhere. From then on this device links and unlinks the others and makes your chat backups; the next one replaces your last.{' '}
-        {old ? deviceLabel(old) : 'The old one'} stays linked, but forgets the phrase.
+        {tr("Enter your 24-word recovery phrase. Your main device shows it in Settings. It isn't sent anywhere. From then on this device links and unlinks the others and makes your chat backups; the next one replaces your last. The old main device stays linked, but forgets the phrase.")}
       </p>
       <PhraseInput value={text} onChange={setText} />
       {err && (
@@ -2063,16 +2168,16 @@ function MainDeviceDialog({ onClose }: { onClose: () => void }) {
 
 const linkError = (e: string) =>
   ({
-    too_many_devices: "You've linked as many devices as you can (5). Unlink one first.",
-    gone: 'That code expired. Show a new one on the other device.',
-    timeout: "The other device didn't finish setting up. Check it's online and try again.",
-    main_only: 'Only your main device can link devices.',
-    bad_code: "That isn't a Fog link code.",
-    old_code: 'Update Fog on the new device, then show a new code.',
-    old_server: 'This Fog server needs updating before it can link devices.',
-    bad_kem: "That code doesn't match what the server passed on. Nothing was sent. Show a new code and try again.",
-    cancelled: 'Linking cancelled. Nothing was sent.',
-  })[e] ?? "Couldn't link that device. Check your connection and try again."
+    too_many_devices: tr("You've linked as many devices as you can (5). Unlink one first."),
+    gone: tr('That code expired. Show a new one on the other device.'),
+    timeout: tr("The other device didn't finish setting up. Check it's online and try again."),
+    main_only: tr('Only your main device can link devices.'),
+    bad_code: tr("That isn't a Fog link code."),
+    old_code: tr('Update Fog on the new device, then show a new code.'),
+    old_server: tr('This Fog server needs updating before it can link devices.'),
+    bad_kem: tr("That code doesn't match what the server passed on. Nothing was sent. Show a new code and try again."),
+    cancelled: tr('Linking cancelled. Nothing was sent.'),
+  })[e] ?? tr("Couldn't link that device. Check your connection and try again.")
 
 /** Main device: scan (or paste) the new device's code, send it the account and chat history. */
 function LinkDeviceDialog({ onClose }: { onClose: () => void }) {
@@ -2108,55 +2213,55 @@ function LinkDeviceDialog({ onClose }: { onClose: () => void }) {
   if (step === 'check' && check)
     return (
       <Dialog
-        title="Check the code"
+        title={tr('Check the code')}
         onClose={() => check.answer(false)}
         actions={
           <>
             <Button kind="ghost" onClick={() => check.answer(false)}>
-              It doesn't match
+              {tr("It doesn't match")}
             </Button>
-            <Button onClick={() => check.answer(true)}>It matches</Button>
+            <Button onClick={() => check.answer(true)}>{tr('It matches')}</Button>
           </>
         }
       >
-        <p>The new device should be showing this code. Only continue if it's on a device in front of you. Nothing has been sent yet.</p>
+        <p>{tr("The new device should be showing this code. Only continue if it's on a device in front of you. Nothing has been sent yet.")}</p>
         <p className="mt-4 text-center font-mono text-3xl font-semibold tracking-wider text-ink tabular-nums">{check.code}</p>
       </Dialog>
     )
   if (step === 'confirm')
     return (
       <Dialog
-        title="Link this device?"
+        title={tr('Link this device?')}
         onClose={onClose}
         actions={
           <>
             <Button kind="ghost" onClick={onClose}>
-              Cancel
+              {tr('Cancel')}
             </Button>
-            <Button onClick={() => void run(pending)}>Link device</Button>
+            <Button onClick={() => void run(pending)}>{tr('Link device')}</Button>
           </>
         }
       >
-        It will be able to read all your messages, including your chat history, and send messages as you. Only link a device you own and can see right now. If someone sent you this code, don't continue.
+        {tr("It will be able to read all your messages, including your chat history, and send messages as you. Only link a device you own and can see right now. If someone sent you this code, don't continue.")}
       </Dialog>
     )
   return (
     <Dialog
-      title={step === 'done' ? 'Device linked' : 'Link a device'}
+      title={step === 'done' ? tr('Device linked') : tr('Link a device')}
       onClose={busy ? () => {} : onClose}
       actions={
         step === 'done' ? (
-          <Button onClick={onClose}>Done</Button>
+          <Button onClick={onClose}>{tr('Done')}</Button>
         ) : (
           <Button kind="ghost" onClick={onClose} disabled={busy}>
-            Cancel
+            {tr('Cancel')}
           </Button>
         )
       }
     >
       {step === 'scan' && (
         <>
-          <p>On the new device, choose “Link to an existing account” and scan the code it shows.</p>
+          <p>{tr('On the new device, choose “Link to an existing account” and scan the code it shows.')}</p>
           {/* Typing the code instead: the camera makes way for the keyboard (and stays away while
               there's a code in the box, so the Link button doesn't jump as the keyboard closes). */}
           {canScan && !typing && !paste && <QrScanner onCode={scanned} />}
@@ -2172,12 +2277,12 @@ function LinkDeviceDialog({ onClose }: { onClose: () => void }) {
               onChange={(e) => setPaste(e.target.value)}
               onFocus={() => setTyping(true)}
               onBlur={() => setTyping(false)}
-              placeholder={canScan ? 'Or paste the code' : 'Paste the code from the new device'}
-              aria-label="Link code"
+              placeholder={canScan ? tr('Or paste the code') : tr('Paste the code from the new device')}
+              aria-label={tr('Link code')}
               className="min-w-0 flex-1 rounded-xl border border-line bg-raised px-3 py-2 text-base text-ink outline-none focus:border-lamp"
             />
             <Button disabled={!paste.trim()} className="h-10 px-4">
-              Link
+              {tr('Link')}
             </Button>
           </form>
           {err && (
@@ -2191,11 +2296,11 @@ function LinkDeviceDialog({ onClose }: { onClose: () => void }) {
         <div className="flex flex-col items-center py-8 text-center">
           <Spinner />
           <p role="status" className="mt-4 font-medium text-ink">
-            {step === 'hello' ? 'Connecting to the new device…' : step === 'sending' ? 'Sending your chats, end-to-end encrypted…' : 'Finishing up on the new device…'}
+            {step === 'hello' ? tr('Connecting to the new device…') : step === 'sending' ? tr('Sending your chats, end-to-end encrypted…') : tr('Finishing up on the new device…')}
           </p>
         </div>
       )}
-      {step === 'done' && <p>Your new device is ready. Messages now arrive on all your devices.</p>}
+      {step === 'done' && <p>{tr('Your new device is ready. Messages now arrive on all your devices.')}</p>}
     </Dialog>
   )
 }
@@ -2207,7 +2312,7 @@ function UsernameDialog({ current, onClose }: { current: string; onClose: () => 
     setBusy(true)
     try {
       await fog.claimUsername(u.name)
-      fog.toast(`You're now @${u.name}`)
+      fog.toast(tr("You're now @{name}", { name: u.name }))
       onClose()
     } catch {
       u.setStatus('taken')
@@ -2216,15 +2321,15 @@ function UsernameDialog({ current, onClose }: { current: string; onClose: () => 
   }
   return (
     <Dialog
-      title="Username"
+      title={tr('Username')}
       onClose={onClose}
       actions={
         <>
           <Button kind="ghost" onClick={onClose}>
-            Cancel
+            {tr('Cancel')}
           </Button>
           <Button onClick={save} disabled={u.status !== 'available' || busy}>
-            Save
+            {tr('Save')}
           </Button>
         </>
       }
@@ -2235,7 +2340,7 @@ function UsernameDialog({ current, onClose }: { current: string; onClose: () => 
 }
 
 // ---------- new chat / group ----------
-const UNPROVEN = "Fog couldn't confirm whose username this is, so it isn't showing anyone. Ask them for their invite link or QR code instead."
+const UNPROVEN = tr("Fog couldn't confirm whose username this is, so it isn't showing anyone. Ask them for their invite link or QR code instead.")
 /** Look someone up by @username or account id as you type. */
 function usePeerSearch(q: string) {
   const [res, setRes] = useState<{ id: string; username: string | null } | 'none' | 'unproven' | 'loading' | null>(null)
@@ -2269,7 +2374,7 @@ function NewChat({ onClose, onGroup }: { onClose: () => void; onGroup: () => voi
   const [dialog, setDialog] = useState<'none' | 'scan' | 'share'>('none')
   const res = usePeerSearch(q)
   return (
-    <Drawer title="New chat" onClose={onClose}>
+    <Drawer title={tr('New chat')} onClose={onClose}>
       {(close) => {
         const found = typeof res === 'object' && res ? res : null
         return (
@@ -2283,7 +2388,7 @@ function NewChat({ onClose, onGroup }: { onClose: () => void; onGroup: () => voi
                   autoFocus
                   spellCheck={false}
                   autoCapitalize="none"
-                  placeholder="Username or account ID"
+                  placeholder={tr('Username or account ID')}
                   className="w-full bg-transparent text-base text-ink outline-none placeholder:text-muted"
                 />
               </div>
@@ -2291,20 +2396,20 @@ function NewChat({ onClose, onGroup }: { onClose: () => void; onGroup: () => voi
             <div className="mt-3">
               {res === 'loading' && (
                 <p className="flex items-center gap-2 px-3 text-sm text-muted">
-                  <Spinner /> Searching
+                  <Spinner />{' '}{tr('Searching')}
                 </p>
               )}
               {res === 'unproven' && <p className="px-3 text-sm text-danger">{UNPROVEN}</p>}
-              {res === 'none' && <p className="px-3 text-sm text-muted">Nobody found with that username or account ID.</p>}
-              {found && (found.id === me.id ? <p className="px-3 text-sm text-muted">That's your own account.</p> : <PersonRow id={found.id} onClick={() => (fog.startChat(found.id), close())} />)}
+              {res === 'none' && <p className="px-3 text-sm text-muted">{tr('Nobody found with that username or account ID.')}</p>}
+              {found && (found.id === me.id ? <p className="px-3 text-sm text-muted">{tr("That's your own account.")}</p> : <PersonRow id={found.id} onClick={() => (fog.startChat(found.id), close())} />)}
             </div>
             {res === null && (
               <>
                 {(
                   [
-                    ['users', 'New group', onGroup],
-                    ...(canScan ? [['qr', 'Scan a QR code', () => setDialog('scan')]] : []),
-                    ['link', 'Share my invite link', () => setDialog('share')],
+                    ['users', tr('New group'), onGroup],
+                    ...(canScan ? [['qr', tr('Scan a QR code'), () => setDialog('scan')]] : []),
+                    ['link', tr('Share my invite link'), () => setDialog('share')],
                   ] as [string, string, () => void][]
                 ).map(([icon, label, fn]) => (
                   <button key={label} onClick={fn} className="mt-1 flex w-full items-center gap-4 rounded-2xl p-2.5 text-left transition hover:bg-hover">
@@ -2315,10 +2420,10 @@ function NewChat({ onClose, onGroup }: { onClose: () => void; onGroup: () => voi
                   </button>
                 ))}
                 <div className="mt-4 rounded-2xl bg-raised p-4">
-                  <p className="font-semibold">Invite someone</p>
-                  <p className="mt-1 text-sm text-muted">Share your {me.username ? 'username' : 'account ID'} so people can start a chat with you.</p>
+                  <p className="font-semibold">{tr('Invite someone')}</p>
+                  <p className="mt-1 text-sm text-muted">{me.username ? tr('Share your username so people can start a chat with you.') : tr('Share your account ID so people can start a chat with you.')}</p>
                   <button
-                    onClick={() => copy(me.username ? `@${me.username}` : me.id, me.username ? 'Username copied' : 'Account ID copied')}
+                    onClick={() => copy(me.username ? `@${me.username}` : me.id, me.username ? tr('Username copied') : tr('Account ID copied'))}
                     className="mt-3 flex w-full items-center gap-2 rounded-xl bg-panel px-3 py-2.5 text-left transition hover:bg-hover"
                   >
                     <span className="min-w-0 flex-1 truncate font-medium">{me.username ? `@${me.username}` : me.id}</span>
@@ -2332,14 +2437,14 @@ function NewChat({ onClose, onGroup }: { onClose: () => void; onGroup: () => voi
                 onClose={() => setDialog('none')}
                 onCode={async (raw) => {
                   const id = /#add=([A-Za-z0-9_-]{43})/.exec(raw)?.[1]
-                  if (!id) return "That isn't a Fog invite code."
+                  if (!id) return tr("That isn't a Fog invite code.")
                   try {
                     await fog.findPeer(id)
                     fog.startChat(id)
                     close()
                     return null
                   } catch {
-                    return "That code doesn't match any Fog account."
+                    return tr("That code doesn't match any Fog account.")
                   }
                 }}
               />
@@ -2363,43 +2468,43 @@ function ShareDialog({ onClose }: { onClose: () => void }) {
   const qr = useMemo(() => `data:image/svg+xml;utf8,${encodeURIComponent(renderSVG(link, { ecc: 'H', border: 2, blackColor: '#15202b', whiteColor: '#ffffff' }))}`, [link])
   return (
     <Dialog
-      title="Add me on Fog"
+      title={tr('Add me on Fog')}
       onClose={onClose}
       actions={
         <>
           {navigator.share && (
-            <Button kind="ghost" onClick={() => navigator.share({ title: 'Add me on Fog', url: link }).catch(() => {})}>
-              Share
+            <Button kind="ghost" onClick={() => navigator.share({ title: tr('Add me on Fog'), url: link }).catch(() => {})}>
+              {tr('Share')}
             </Button>
           )}
-          <Button onClick={() => copy(link, 'Invite link copied')}>Copy link</Button>
+          <Button onClick={() => copy(link, tr('Invite link copied'))}>{tr('Copy link')}</Button>
         </>
       }
     >
       <div className="mt-2 flex flex-col items-center">
         <div className="relative rounded-3xl bg-white p-3 shadow-inner">
-          <img src={qr} alt="QR code for your invite link" className="size-56" />
+          <img src={qr} alt={tr('QR code for your invite link')} className="size-56" />
           <img src="/icon.svg" alt="" className="absolute top-1/2 left-1/2 size-12 -translate-x-1/2 -translate-y-1/2 rounded-xl ring-4 ring-white" />
         </div>
         <p className="mt-3 font-semibold text-ink">{profile.name || (me.username ? `@${me.username}` : shortId(me.id))}</p>
         {me.username && profile.name && <p className="text-sm">@{me.username}</p>}
-        <p className="mt-2 text-center text-sm">Scanning this opens a chat with you. It only contains your public account ID.</p>
+        <p className="mt-2 text-center text-sm">{tr('Scanning this opens a chat with you. It only contains your public account ID.')}</p>
       </div>
     </Dialog>
   )
 }
 
 /** Camera QR scanner. `onCode` returns an error to show, or null when the code was handled. */
-function ScanDialog({ onClose, onCode, title = 'Scan a QR code', hint = 'Point your camera at a Fog QR code.' }: { onClose: () => void; onCode: (raw: string) => Promise<string | null>; title?: string; hint?: string }) {
+function ScanDialog({ onClose, onCode, title = tr('Scan a QR code'), hint = tr('Point your camera at a Fog QR code.') }: { onClose: () => void; onCode: (raw: string) => Promise<string | null>; title?: string; hint?: string }) {
   return (
-    <Dialog title={title} onClose={onClose} actions={<Button kind="ghost" onClick={onClose}>Cancel</Button>}>
+    <Dialog title={title} onClose={onClose} actions={<Button kind="ghost" onClick={onClose}>{tr('Cancel')}</Button>}>
       <QrScanner onCode={onCode} hint={hint} />
     </Dialog>
   )
 }
 
 /** Live camera QR scanner. `onCode` returns an error to show (and keeps scanning), or null when done. */
-function QrScanner({ onCode, hint = 'Point your camera at the code.' }: { onCode: (raw: string) => Promise<string | null>; hint?: string }) {
+function QrScanner({ onCode, hint = tr('Point your camera at the code.') }: { onCode: (raw: string) => Promise<string | null>; hint?: string }) {
   const video = useRef<HTMLVideoElement>(null)
   const [err, setErr] = useState<string | null>(null)
   useEffect(() => {
@@ -2424,7 +2529,7 @@ function QrScanner({ onCode, hint = 'Point your camera at the code.' }: { onCode
           await new Promise((r) => setTimeout(r, 250))
         }
       } catch {
-        setErr('Fog needs camera access to scan a code.')
+        setErr(tr('Fog needs camera access to scan a code.'))
       }
     })()
     return () => {
@@ -2480,7 +2585,7 @@ function PeoplePicker({ picked, setPicked, exclude = [] }: { picked: string[]; s
   const found = typeof res === 'object' && res && res.id !== me.id && !fog.isBlocked(res.id) && !exclude.includes(res.id) && !contacts.includes(res.id) ? res.id : null
   const room = fog.MAX_GROUP - (exclude.length || 1)
   const toggle = (id: string) => {
-    if (!picked.includes(id) && picked.length >= room) return fog.toast(`Groups can have up to ${fog.MAX_GROUP} members`)
+    if (!picked.includes(id) && picked.length >= room) return fog.toast(tr('Groups can have up to {max} members', { max: fog.MAX_GROUP }))
     setPicked((p) => p.includes(id) ? p.filter((x) => x !== id) : [...p, id])
   }
   const check = (id: string) => (
@@ -2489,13 +2594,13 @@ function PeoplePicker({ picked, setPicked, exclude = [] }: { picked: string[]; s
   return (
     <>
       <div className="mb-2 flex items-center justify-between px-1 text-sm text-muted" role="status">
-        <span>{picked.length} selected</span>
-        <span>{Math.max(0, room - picked.length)} places left</span>
+        <span>{tr('{n} selected', { n: picked.length })}</span>
+        <span>{trn(Math.max(0, room - picked.length), '1 place left', '{n} places left')}</span>
       </div>
       {picked.length > 0 && (
         <div className="scroll-thin mb-2 flex max-h-32 flex-wrap gap-1.5 overflow-y-auto">
           {picked.map((id) => (
-            <button key={id} onClick={() => toggle(id)} className="pop flex items-center gap-1.5 rounded-full bg-lamp/20 py-1 pr-2.5 pl-1 text-sm font-medium" aria-label={`Remove ${personName(id, people[id])}`}>
+            <button key={id} onClick={() => toggle(id)} className="pop flex items-center gap-1.5 rounded-full bg-lamp/20 py-1 pr-2.5 pl-1 text-sm font-medium" aria-label={tr('Remove {name}', { name: personName(id, people[id]) })}>
               <Avatar id={id} name={personName(id, people[id])} src={people[id]?.avatar} size={22} />
               {personName(id, people[id])}
               <Icon name="close" className="size-3.5 text-muted" />
@@ -2505,20 +2610,20 @@ function PeoplePicker({ picked, setPicked, exclude = [] }: { picked: string[]; s
       )}
       <div className="flex h-12 items-center gap-2 rounded-xl border border-line bg-raised px-3 focus-within:border-lamp">
         <Icon name="search" className="size-5 text-muted" />
-        <input value={q} onChange={(e) => setQ(e.target.value)} autoFocus spellCheck={false} autoCapitalize="none" placeholder="Search contacts or a username" className="w-full bg-transparent text-base text-ink outline-none placeholder:text-muted" />
+        <input value={q} onChange={(e) => setQ(e.target.value)} autoFocus spellCheck={false} autoCapitalize="none" placeholder={tr('Search contacts or a username')} className="w-full bg-transparent text-base text-ink outline-none placeholder:text-muted" />
       </div>
       <div className="mt-2">
         {found && <PersonRow id={found} onClick={() => (toggle(found), setQ(''))} right={check(found)} />}
         {contacts.map((id) => (
           <PersonRow key={id} id={id} onClick={() => toggle(id)} right={check(id)} />
         ))}
-        {!contacts.length && !found && <p className="px-3 py-4 text-sm text-muted">{res === 'loading' ? 'Searching…' : res === 'unproven' ? UNPROVEN : 'Type a username or paste an account ID to add someone.'}</p>}
+        {!contacts.length && !found && <p className="px-3 py-4 text-sm text-muted">{res === 'loading' ? tr('Searching…') : res === 'unproven' ? UNPROVEN : tr('Type a username or paste an account ID to add someone.')}</p>}
       </div>
     </>
   )
 }
 
-const groupError = (e: unknown) => fog.toast(e instanceof db.StorageError ? "Couldn't save the group. Check your device storage." : e instanceof Error ? e.message : "Couldn't update this group")
+const groupError = (e: unknown) => fog.toast(e instanceof db.StorageError ? tr("Couldn't save the group. Check your device storage.") : e instanceof Error ? e.message : tr("Couldn't update this group"))
 
 function NewGroup({ onClose }: { onClose: () => void }) {
   const [picked, setPicked] = useState<string[]>([])
@@ -2540,12 +2645,12 @@ function NewGroup({ onClose }: { onClose: () => void }) {
   }
   return (
     <Drawer
-      title={step === 1 ? 'Add members' : 'New group'}
+      title={step === 1 ? tr('Add members') : tr('New group')}
       onClose={onClose}
       actions={
         step === 1 && (
           <Button className="h-9 px-4 text-sm" disabled={!picked.length} onClick={() => setStep(2)}>
-            Next
+            {tr('Next')}
           </Button>
         )
       }
@@ -2556,7 +2661,7 @@ function NewGroup({ onClose }: { onClose: () => void }) {
         ) : (
           <div className="fade-in">
             <div className="flex items-center gap-4 py-2">
-              <button onClick={() => file.current?.click()} aria-label="Group photo" className="relative grid size-20 shrink-0 place-items-center overflow-hidden rounded-full bg-lamp/20 text-lamp">
+              <button onClick={() => file.current?.click()} aria-label={tr('Group photo')} className="relative grid size-20 shrink-0 place-items-center overflow-hidden rounded-full bg-lamp/20 text-lamp">
                 {avatar ? <img src={avatar} alt="" className="size-full object-cover" /> : <Icon name="camera" className="size-8" />}
               </button>
               <input ref={file} type="file" accept="image/*" hidden onChange={async (e) => e.target.files?.[0] && setAvatar(await avatarFrom(e.target.files[0]))} />
@@ -2564,16 +2669,16 @@ function NewGroup({ onClose }: { onClose: () => void }) {
                 value={name}
                 onChange={(e) => setName(e.target.value.slice(0, 64))}
                 autoFocus
-                placeholder="Group name"
+                placeholder={tr('Group name')}
                 onKeyDown={(e) => e.key === 'Enter' && void create(close)}
                 className="h-12 min-w-0 flex-1 border-b-2 border-line bg-transparent text-lg text-ink outline-none focus:border-lamp"
               />
             </div>
             <Button className="mt-5 w-full" disabled={!name.trim() || creating} onClick={() => void create(close)}>
-              {creating ? 'Creating…' : 'Create group'}
+              {creating ? tr('Creating…') : tr('Create group')}
             </Button>
-            <p className="mt-3 text-center text-xs text-muted">Messages are end-to-end encrypted.{picked.length + 1 > fog.PAIRWISE_LIMIT && ' Everyone needs Fog 0.7 or later to join a large group.'}</p>
-            <p className="mt-4 px-1 text-sm font-semibold text-lamp">{picked.length + 1} members</p>
+            <p className="mt-3 text-center text-xs text-muted">{tr('Messages are end-to-end encrypted.')}{picked.length + 1 > fog.PAIRWISE_LIMIT && ' ' + tr('Everyone needs Fog 0.7 or later to join a large group.')}</p>
+            <p className="mt-4 px-1 text-sm font-semibold text-lamp">{tr('{n} members', { n: picked.length + 1 })}</p>
             {picked.map((id) => (
               <PersonRow key={id} id={id} />
             ))}
@@ -2590,10 +2695,10 @@ function MemberDialog({ chat, member, action, onClose }: { chat: Chat; member: s
   const person = useFog((s) => s.people[member])
   const name = personName(member, person)
   const [title, text, label] = {
-    promote: ['Make admin?', `${name} will be able to add and remove members and change the group name and photo. Only the owner can change roles.`, 'Make admin'],
-    demote: ['Remove admin privileges?', `${name} will stay in the group as a member.`, 'Make member'],
-    transfer: ['Transfer ownership?', `${name} will become the owner of “${chatTitle(chat)}”. You’ll stay as a regular member. Only the new owner can transfer it back.`, 'Transfer'],
-    remove: ['Remove from group?', `${name} will keep their chat history and stop receiving messages once everyone has the new member list.`, 'Remove'],
+    promote: [tr('Make admin?'), tr('{name} will be able to add and remove members and change the group name and photo. Only the owner can change roles.', { name }), tr('Make admin')],
+    demote: [tr('Remove admin privileges?'), tr('{name} will stay in the group as a member.', { name }), tr('Make member')],
+    transfer: [tr('Transfer ownership?'), tr('{name} will become the owner of “{chat}”. You’ll stay as a regular member. Only the new owner can transfer it back.', { name, chat: chatTitle(chat) }), tr('Transfer')],
+    remove: [tr('Remove from group?'), tr('{name} will keep their chat history and stop receiving messages once everyone has the new member list.', { name }), tr('Remove')],
   }[action]
   const change = () => {
     const patch = action === 'remove' ? { remove: [member] } : { [action]: member }
@@ -2603,7 +2708,7 @@ function MemberDialog({ chat, member, action, onClose }: { chat: Chat; member: s
   return (
     <Dialog title={title} onClose={onClose} actions={
       <>
-        <Button kind="ghost" onClick={onClose}>Cancel</Button>
+        <Button kind="ghost" onClick={onClose}>{tr('Cancel')}</Button>
         <Button kind={action === 'promote' ? 'primary' : 'danger'} onClick={change}>{label}</Button>
       </>
     }>
@@ -2616,7 +2721,7 @@ function MemberDialog({ chat, member, action, onClose }: { chat: Chat; member: s
       </div>
       {text}
       {!chat.group?.grant && (action === 'transfer' || action === 'promote') && (
-        <p className="mt-3 text-sm">This upgrades the group to Fog 0.7. Older apps may show a removal notice. Members should keep the chat and update Fog to restore access.</p>
+        <p className="mt-3 text-sm">{tr('This upgrades the group to Fog 0.7. Older apps may show a removal notice. Members should keep the chat and update Fog to restore access.')}</p>
       )}
     </Dialog>
   )
@@ -2646,12 +2751,12 @@ function MemberSearch({ value, set }: { value: string; set: (s: string) => void 
     <div className="mt-3 mb-2 flex h-11 items-center gap-2 rounded-xl bg-raised px-3 focus-within:ring-1 focus-within:ring-lamp">
       <Icon name="search" className="size-4 shrink-0 text-muted" />
       <input type="search" autoComplete="off" autoCapitalize="none" value={value} onChange={(e) => set(e.target.value)}
-        aria-label="Search members" placeholder="Search members" className="min-w-0 flex-1 bg-transparent text-base text-ink outline-none placeholder:text-muted" />
+        aria-label={tr('Search members')} placeholder={tr('Search members')} className="min-w-0 flex-1 bg-transparent text-base text-ink outline-none placeholder:text-muted" />
     </div>
   )
 }
 
-const emptyMembers = <p role="status" className="p-4 text-center text-sm text-muted">No matching members</p>
+const emptyMembers = <p role="status" className="p-4 text-center text-sm text-muted">{tr('No matching members')}</p>
 
 /** Leaving and deleting both need a successor. The transfer never deletes history or leaves for you. */
 function ChooseSuccessor({ chat, onClose }: { chat: Chat; onClose: () => void }) {
@@ -2660,12 +2765,12 @@ function ChooseSuccessor({ chat, onClose }: { chat: Chat; onClose: () => void })
   const { all, matches } = useMembers(chat, q, true)
   if (target && all.includes(target)) return <MemberDialog chat={chat} member={target} action="transfer" onClose={onClose} />
   return (
-    <Dialog title="Choose a new owner" onClose={onClose} actions={<Button kind="ghost" onClick={onClose}>Cancel</Button>}>
-      Transfer ownership before leaving. You’ll stay in the group until you choose to leave.
+    <Dialog title={tr('Choose a new owner')} onClose={onClose} actions={<Button kind="ghost" onClick={onClose}>{tr('Cancel')}</Button>}>
+      {tr('Transfer ownership before leaving. You’ll stay in the group until you choose to leave.')}
       <MemberSearch value={q} set={setQ} />
       <div className="scroll-thin max-h-[42dvh] overflow-y-auto text-ink">
         {!matches.length && emptyMembers}
-        {matches.map((m) => <PersonRow key={m} id={m} sub={chat.group?.admins?.includes(m) ? 'Admin' : undefined} onClick={() => setTarget(m)} />)}
+        {matches.map((m) => <PersonRow key={m} id={m} sub={chat.group?.admins?.includes(m) ? tr('Admin') : undefined} onClick={() => setTarget(m)} />)}
       </div>
     </Dialog>
   )
@@ -2690,11 +2795,11 @@ function GroupMembers({ chat, add, onClose }: { chat: Chat; add: () => void; onC
   const rows = matches.map((m) => (
     <div key={m} className="flex items-center text-ink">
       <div className="min-w-0 flex-1">
-        <PersonRow id={m} sub={[m === g.owner ? 'Owner' : g.admins?.includes(m) ? 'Admin' : m === me ? 'Member' : '', chat.awaiting?.includes(m) && 'Waiting for update'].filter(Boolean).join(' · ') || undefined}
+        <PersonRow id={m} sub={[m === g.owner ? tr('Owner') : g.admins?.includes(m) ? tr('Admin') : m === me ? tr('Member') : '', chat.awaiting?.includes(m) && tr('Waiting for update')].filter(Boolean).join(' · ') || undefined}
           onClick={m === me ? undefined : () => (fog.startChat(m), onClose())} />
       </div>
       {manage && fog.canRemove(g, me, m) && (
-        <IconButton icon="more" label={`Options for ${personName(m)}`} onClick={(e) => {
+        <IconButton icon="more" label={tr('Options for {name}', { name: personName(m) })} onClick={(e) => {
           const box = e.currentTarget.getBoundingClientRect()
           setMenu({ at: { x: box.right, y: box.bottom }, id: m })
         }} />
@@ -2703,42 +2808,42 @@ function GroupMembers({ chat, add, onClose }: { chat: Chat; add: () => void; onC
   ))
   const closeMembers = () => { setExpanded(false); setQ(''); setMenu(null) }
   return (
-    <Section title={`Members · ${all.length} of ${fog.MAX_GROUP}`}>
+    <Section title={tr('Members · {n} of {max}', { n: all.length, max: fog.MAX_GROUP })}>
       {pending > 0 && (
-        <Row icon="timer" title="Changes syncing" sub={`Waiting to reach ${pending} ${pending === 1 ? 'account' : 'accounts'}. Tap to retry.`} onClick={() => void fog.retryGroupChanges(chat.id)} />
+        <Row icon="timer" title={tr('Changes syncing')} sub={trn(pending, 'Waiting to reach 1 account. Tap to retry.', 'Waiting to reach {n} accounts. Tap to retry.')} onClick={() => void fog.retryGroupChanges(chat.id)} />
       )}
       {manage && (g.members.length < fog.MAX_GROUP ? (
         <button onClick={add} className="flex w-full items-center gap-3 rounded-2xl p-2.5 text-left text-lamp transition hover:bg-hover">
           <span className="grid size-[46px] place-items-center rounded-full bg-lamp/15"><Icon name="plus" /></span>
-          <span className="font-semibold">Add members</span>
+          <span className="font-semibold">{tr('Add members')}</span>
         </button>
-      ) : <p className="px-3 py-2 text-sm text-muted">This group is full.</p>)}
+      ) : <p className="px-3 py-2 text-sm text-muted">{tr('This group is full.')}</p>)}
       {all.length <= 4 && !expanded ? rows : (
         <button onClick={() => setExpanded(true)} aria-haspopup="dialog" className="flex w-full items-center gap-3 rounded-2xl p-2.5 text-left transition hover:bg-hover">
           <span className="flex shrink-0 -space-x-3" aria-hidden>
             {all.slice(0, 3).map((m) => <span key={m} className="rounded-full ring-2 ring-panel"><Avatar id={m} name={personName(m, people[m])} src={people[m]?.avatar} size={32} /></span>)}
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block font-semibold">View all members</span>
-            <span className="block truncate text-sm text-muted">{g.owner === me ? 'You own this group' : `Owner · ${personName(g.owner)}`}</span>
+            <span className="block font-semibold">{tr('View all members')}</span>
+            <span className="block truncate text-sm text-muted">{g.owner === me ? tr('You own this group') : tr('Owner · {name}', { name: personName(g.owner) })}</span>
           </span>
           <Icon name="next" className="size-5 shrink-0 text-muted" />
         </button>
       )}
       {expanded && !action && (
-        <Dialog title={`Members · ${all.length}`} onClose={closeMembers} actions={<Button onClick={closeMembers}>Done</Button>}>
+        <Dialog title={tr('Members · {n}', { n: all.length })} onClose={closeMembers} actions={<Button onClick={closeMembers}>{tr('Done')}</Button>}>
           <MemberSearch value={q} set={setQ} />
           <div className="scroll-thin -mx-1 max-h-[52dvh] overflow-y-auto">{rows.length ? rows : emptyMembers}</div>
         </Dialog>
       )}
       {menu && manage && fog.canRemove(g, me, menu.id) && (
         <Menu at={menu.at} onClose={() => setMenu(null)}>
-          <MenuItem icon="send" label="Message" onClick={() => (fog.startChat(menu.id), setMenu(null), onClose())} />
+          <MenuItem icon="send" label={tr('Message')} onClick={() => (fog.startChat(menu.id), setMenu(null), onClose())} />
           {owner && (g.admins?.includes(menu.id)
-            ? <MenuItem icon="user" label="Remove admin rights" onClick={() => choose('demote')} />
-            : <MenuItem icon="shield" label="Make admin" onClick={() => choose('promote')} />)}
-          {owner && <MenuItem icon="key" label="Transfer ownership" onClick={() => choose('transfer')} />}
-          <MenuItem icon="trash" label="Remove from group" danger onClick={() => choose('remove')} />
+            ? <MenuItem icon="user" label={tr('Remove admin rights')} onClick={() => choose('demote')} />
+            : <MenuItem icon="shield" label={tr('Make admin')} onClick={() => choose('promote')} />)}
+          {owner && <MenuItem icon="key" label={tr('Transfer ownership')} onClick={() => choose('transfer')} />}
+          <MenuItem icon="trash" label={tr('Remove from group')} danger onClick={() => choose('remove')} />
         </Menu>
       )}
       {action && <MemberDialog chat={chat} {...action} onClose={() => setAction(null)} />}
@@ -2766,9 +2871,9 @@ function ChatInfo({ id, onClose }: { id: string; onClose: () => void }) {
   const saved = fog.isLocalChat(id)
   const sn = g || saved ? [] : (fog.safetyNumber(id).match(/.{5}/g) ?? [])
   return (
-    <Drawer title={g ? 'Group info' : 'Info'} onClose={onClose} side="right">
+    <Drawer title={g ? tr('Group info') : tr('Info')} onClose={onClose} side="right">
       <div className="flex flex-col items-center pt-2 pb-6 text-center">
-        <button onClick={() => manage && file.current?.click()} className={`group relative rounded-full ${manage ? '' : 'cursor-default'}`} aria-label={manage ? 'Change group photo' : undefined} tabIndex={manage ? 0 : -1}>
+        <button onClick={() => manage && file.current?.click()} className={`group relative rounded-full ${manage ? '' : 'cursor-default'}`} aria-label={manage ? tr('Change group photo') : undefined} tabIndex={manage ? 0 : -1}>
           <Avatar id={id} name={title} src={chatAvatar(chat, person)} size={104} />
           {manage && (
             <span className="absolute inset-0 grid place-items-center rounded-full bg-black/40 text-white opacity-0 transition group-hover:opacity-100">
@@ -2783,7 +2888,7 @@ function ChatInfo({ id, onClose }: { id: string; onClose: () => void }) {
             onChange={(e) => setName(e.target.value.slice(0, 64))}
             onBlur={() => name.trim() && name.trim() !== chat.name && fog.updateGroup(id, { name: name.trim() }).catch(groupError)}
             onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-            aria-label="Group name"
+            aria-label={tr('Group name')}
             className="mt-3 w-full rounded-lg bg-transparent text-center text-xl font-semibold outline-none hover:bg-hover focus:bg-raised"
           />
         ) : (
@@ -2792,38 +2897,38 @@ function ChatInfo({ id, onClose }: { id: string; onClose: () => void }) {
             {person?.verified && <Icon name="shield" className="size-5 text-emerald-500" />}
           </p>
         )}
-        <p className="text-muted">{chat.recovering ? 'Restoring group access…' : g ? `${count} ${count === 1 ? 'member' : 'members'}` : person?.name && person.username ? `@${person.username}` : ''}</p>
+        <p className="text-muted">{chat.recovering ? tr('Restoring group access…') : g ? trn(count, '1 member', '{n} members') : person?.name && person.username ? `@${person.username}` : ''}</p>
       </div>
 
       {!saved && (!g || !g.left) && (
         <div className="mb-3 rounded-2xl bg-raised p-1">
           {g ? (
-            <Row icon={fog.alertMode(chat) === 'mute' ? 'bellOff' : 'bell'} title="Notifications" sub={alertLabel(chat)}
+            <Row icon={fog.alertMode(chat) === 'mute' ? 'bellOff' : 'bell'} title={tr('Notifications')} sub={alertLabel(chat)}
               onClick={() => setDialog('mute')} right={<Icon name="next" className="size-5 text-muted" />} />
           ) : <Row
             icon={isMuted(chat) ? 'bellOff' : 'bell'}
-            title="Notifications"
-            sub={isMuted(chat) ? muteLabel(chat) : 'On'}
-            right={<Toggle label="Notifications" on={!isMuted(chat)} onChange={(on) => (on ? fog.muteChat(id, 0) : setDialog('mute'))} />}
+            title={tr('Notifications')}
+            sub={isMuted(chat) ? muteLabel(chat) : tr('On')}
+            right={<Toggle label={tr('Notifications')} on={!isMuted(chat)} onChange={(on) => (on ? fog.muteChat(id, 0) : setDialog('mute'))} />}
           />}
-          <Row icon="timer" title="Disappearing messages" sub={timerLabel(chat.timer)} onClick={() => setDialog('timer')} />
-          {g && <Row icon="history" title="Group activity" onClick={() => setDialog('activity')} right={<Icon name="next" className="size-5 text-muted" />} />}
+          <Row icon="timer" title={tr('Disappearing messages')} sub={timerLabel(chat.timer)} onClick={() => setDialog('timer')} />
+          {g && <Row icon="history" title={tr('Group activity')} onClick={() => setDialog('activity')} right={<Icon name="next" className="size-5 text-muted" />} />}
         </div>
       )}
       {!g && !saved && (
         <div className="rounded-2xl bg-raised p-1">
-          {person?.username && <Row icon="at" title={`@${person.username}`} sub="Username. Tap to copy." onClick={() => copy(`@${person.username}`, 'Username copied')} />}
-          <Row icon="key" title={<span className="font-mono text-sm">{shortId(id)}</span>} sub="Account ID. Tap to copy." onClick={() => copy(id, 'Account ID copied')} />
+          {person?.username && <Row icon="at" title={`@${person.username}`} sub={tr('Username. Tap to copy.')} onClick={() => copy(`@${person.username}`, tr('Username copied'))} />}
+          <Row icon="key" title={<span className="font-mono text-sm">{shortId(id)}</span>} sub={tr('Account ID. Tap to copy.')} onClick={() => copy(id, tr('Account ID copied'))} />
         </div>
       )}
 
-      {g?.left && <Row icon="history" title="Group activity" onClick={() => setDialog('activity')} />}
+      {g?.left && <Row icon="history" title={tr('Group activity')} onClick={() => setDialog('activity')} />}
       {g && !chat.recovering && <GroupMembers chat={chat} add={() => setDialog('add')} onClose={onClose} />}
 
-      {g && !g.left && !chat.request && <div className="mt-2"><Row icon="out" title={<span className="text-danger">Leave group</span>} onClick={() => setDialog('leave')} /></div>}
+      {g && !g.left && !chat.request && <div className="mt-2"><Row icon="out" title={<span className="text-danger">{tr('Leave group')}</span>} onClick={() => setDialog('leave')} /></div>}
 
       {media.length > 0 && (
-        <Section title="Photos and videos">
+        <Section title={tr('Photos and videos')}>
           <div className="grid grid-cols-3 gap-1 overflow-hidden rounded-2xl">
             {media.slice(0, 15).map((m) => (
               <Thumb key={m.id} m={m} />
@@ -2832,7 +2937,7 @@ function ChatInfo({ id, onClose }: { id: string; onClose: () => void }) {
         </Section>
       )}
       {docs.length > 0 && (
-        <Section title="Files">
+        <Section title={tr('Files')}>
           {docs.slice(0, 20).map((m) => (
             <button key={m.id} onClick={() => fog.jumpTo(m.id)} className="flex w-full items-center gap-3 rounded-xl px-2 py-2 text-left transition hover:bg-hover">
               <span className="grid size-10 place-items-center rounded-lg bg-slate-500 text-white">
@@ -2848,39 +2953,39 @@ function ChatInfo({ id, onClose }: { id: string; onClose: () => void }) {
       )}
 
       {!g && !saved && (
-        <Section title="Safety number">
+        <Section title={tr('Safety number')}>
           <p className="px-3 text-sm text-muted">
             {person?.verified
-              ? "You've verified that this is really them. Their keys can't change without this chat becoming a different account."
-              : 'Scan their code, or compare the numbers in person or on a call. A match proves nobody is impersonating them.'}
+              ? tr("You've verified that this is really them. Their keys can't change without this chat becoming a different account.")
+              : tr('Scan their code, or compare the numbers in person or on a call. A match proves nobody is impersonating them.')}
           </p>
           <div className="mx-3 mt-3 flex items-center gap-4 rounded-2xl bg-raised p-4">
-            <img src={`data:image/svg+xml;utf8,${encodeURIComponent(renderSVG(fog.safetyQr(id), { border: 1, blackColor: '#15202b', whiteColor: '#ffffff' }))}`} alt="Your safety code for this chat" className="size-28 shrink-0 rounded-lg bg-white p-1" />
+            <img src={`data:image/svg+xml;utf8,${encodeURIComponent(renderSVG(fog.safetyQr(id), { border: 1, blackColor: '#15202b', whiteColor: '#ffffff' }))}`} alt={tr('Your safety code for this chat')} className="size-28 shrink-0 rounded-lg bg-white p-1" />
             <div className="grid flex-1 grid-cols-3 gap-x-2 gap-y-1 font-mono text-sm tabular-nums">
               {sn.map((s, i) => (
                 <span key={i}>{s}</span>
               ))}
             </div>
           </div>
-          {canScan && <Row icon="qr" title="Scan their code" onClick={() => setDialog('scan')} />}
+          {canScan && <Row icon="qr" title={tr('Scan their code')} onClick={() => setDialog('scan')} />}
           <Row
             icon="shield"
-            title={person?.verified ? 'Clear verification' : 'Mark as verified'}
-            sub={person?.verified ? 'Verified' : 'Only after comparing the numbers'}
+            title={person?.verified ? tr('Clear verification') : tr('Mark as verified')}
+            sub={person?.verified ? tr('Verified') : tr('Only after comparing the numbers')}
             onClick={() => fog.setVerified(id, !person?.verified)}
           />
         </Section>
       )}
 
       <div className="mt-6">
-        <Row icon={chat.pinned ? 'unpin' : 'pin'} title={chat.pinned ? 'Unpin chat' : 'Pin chat'} onClick={() => fog.pinChat(id, !chat.pinned)} />
+        <Row icon={chat.pinned ? 'unpin' : 'pin'} title={chat.pinned ? tr('Unpin chat') : tr('Pin chat')} onClick={() => fog.pinChat(id, !chat.pinned)} />
         {!g && !saved && (
           <>
-            <Row icon="block" title={<span className="text-danger">{fog.isBlocked(id) ? 'Unblock' : 'Block'}</span>} onClick={() => (fog.isBlocked(id) ? fog.unblock(id) : setDialog('block'))} />
-            <Row icon="flag" title={<span className="text-danger">Report and block</span>} onClick={() => setDialog('report')} />
+            <Row icon="block" title={<span className="text-danger">{fog.isBlocked(id) ? tr('Unblock') : tr('Block')}</span>} onClick={() => (fog.isBlocked(id) ? fog.unblock(id) : setDialog('block'))} />
+            <Row icon="flag" title={<span className="text-danger">{tr('Report and block')}</span>} onClick={() => setDialog('report')} />
           </>
         )}
-        <Row icon="trash" title={<span className="text-danger">Delete chat</span>} onClick={() => setDialog('delete')} />
+        <Row icon="trash" title={<span className="text-danger">{tr('Delete chat')}</span>} onClick={() => setDialog('delete')} />
       </div>
 
       {dialog === 'delete' && <DeleteChatDialog chat={chat} onClose={() => setDialog('none')} />}
@@ -2888,57 +2993,57 @@ function ChatInfo({ id, onClose }: { id: string; onClose: () => void }) {
       {dialog === 'activity' && <GroupActivity chat={chat} onClose={() => setDialog('none')} />}
       {dialog === 'scan' && (
         <ScanDialog
-          title="Scan their safety code"
-          hint="Ask them to open this chat's info and show you their code."
+          title={tr('Scan their safety code')}
+          hint={tr("Ask them to open this chat's info and show you their code.")}
           onClose={() => setDialog('none')}
           onCode={async (raw) => {
             if (fog.verifySafetyCode(id, raw)) {
-              fog.toast(`${title} is verified`)
+              fog.toast(tr('{title} is verified', { title }))
               setDialog('none')
               return null
             }
-            return "Codes don't match. You may not be talking to who you think, or they scanned a different chat."
+            return tr("Codes don't match. You may not be talking to who you think, or they scanned a different chat.")
           }}
         />
       )}
       {(dialog === 'block' || dialog === 'report') && (
         <Dialog
-          title={dialog === 'block' ? `Block ${title}?` : `Report ${title}?`}
+          title={dialog === 'block' ? tr('Block {title}?', { title }) : tr('Report {title}?', { title })}
           onClose={() => setDialog('none')}
           actions={
             <>
               <Button kind="ghost" onClick={() => setDialog('none')}>
-                Cancel
+                {tr('Cancel')}
               </Button>
               <Button kind="danger" onClick={() => (dialog === 'block' ? fog.block(id) : fog.report(id), setDialog('none'))}>
-                {dialog === 'block' ? 'Block' : 'Report and block'}
+                {dialog === 'block' ? tr('Block') : tr('Report and block')}
               </Button>
             </>
           }
         >
           {dialog === 'block'
-            ? "They won't be able to message or call you, and they won't be told you blocked them."
-            : 'Fog is told this account is sending spam or abuse. Your messages stay end-to-end encrypted, so nothing you wrote is shared. They are also blocked.'}
+            ? tr("They won't be able to message or call you, and they won't be told you blocked them.")
+            : tr('Fog is told this account is sending spam or abuse. Your messages stay end-to-end encrypted, so nothing you wrote is shared. They are also blocked.')}
         </Dialog>
       )}
       {dialog === 'timer' && <TimerDialog id={id} value={chat.timer ?? 0} onClose={() => setDialog('none')} />}
       {dialog === 'leave' && fog.needsTransfer(g, me.id) && <ChooseSuccessor chat={chat} onClose={() => setDialog('none')} />}
       {dialog === 'leave' && !fog.needsTransfer(g, me.id) && (
         <Dialog
-          title="Leave group?"
+          title={tr('Leave group?')}
           onClose={() => setDialog('none')}
           actions={
             <>
               <Button kind="ghost" onClick={() => setDialog('none')}>
-                Cancel
+                {tr('Cancel')}
               </Button>
               <Button kind="danger" onClick={() => (void fog.leaveGroup(id).catch(groupError), setDialog('none'))}>
-                Leave
+                {tr('Leave')}
               </Button>
             </>
           }
         >
-          You'll stop receiving messages from “{title}”. The chat history stays on this device.
+          {tr("You'll stop receiving messages from “{title}”. The chat history stays on this device.", { title })}
         </Dialog>
       )}
       {dialog === 'add' && g && <AddMembers id={id} exclude={g.members} onClose={() => setDialog('none')} />}
@@ -2950,22 +3055,22 @@ function AddMembers({ id, exclude, onClose }: { id: string; exclude: string[]; o
   const [picked, setPicked] = useState<string[]>([])
   return (
     <Dialog
-      title="Add members"
+      title={tr('Add members')}
       onClose={onClose}
       actions={
         <>
           <Button kind="ghost" onClick={onClose}>
-            Cancel
+            {tr('Cancel')}
           </Button>
           <Button disabled={!picked.length || picked.length + exclude.length > fog.MAX_GROUP} onClick={() => (void fog.updateGroup(id, { add: picked }).catch(groupError), onClose())}>
-            Add{picked.length > 1 ? ` ${picked.length}` : ''}
+            {picked.length > 1 ? tr('Add {n}', { n: picked.length }) : tr('Add')}
           </Button>
         </>
       }
     >
       <div className="scroll-thin mt-2 max-h-[55vh] overflow-y-auto text-ink">
         {exclude.length <= fog.PAIRWISE_LIMIT && exclude.length + picked.length > fog.PAIRWISE_LIMIT && (
-          <p className="mb-3 text-sm text-muted">Everyone will need Fog 0.7 or later. If an older app shows a removal notice, keep the chat and update Fog.</p>
+          <p className="mb-3 text-sm text-muted">{tr('Everyone will need Fog 0.7 or later. If an older app shows a removal notice, keep the chat and update Fog.')}</p>
         )}
         <PeoplePicker picked={picked} setPicked={setPicked} exclude={exclude} />
       </div>
@@ -2980,7 +3085,7 @@ function Thumb({ m }: { m: Msg }) {
     if (a.kind === 'photo' && !url) download(a)
   }, [a.lid])
   return (
-    <button onClick={() => fog.jumpTo(m.id)} className="relative aspect-square overflow-hidden bg-black/10" aria-label="Show in chat">
+    <button onClick={() => fog.jumpTo(m.id)} className="relative aspect-square overflow-hidden bg-black/10" aria-label={tr('Show in chat')}>
       {a.thumb && <img src={a.thumb} alt="" className="absolute inset-0 size-full object-cover" />}
       {url && a.kind === 'photo' && <img src={url} alt="" className="fade-in absolute inset-0 size-full object-cover" />}
       {a.kind === 'video' && (

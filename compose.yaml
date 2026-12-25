@@ -4,6 +4,7 @@ services:
   fog:
     build: .
     restart: unless-stopped
+    init: true # passes on Docker's stop signal, so a deploy doesn't wait 10 seconds to kill it
     environment:
       FOG_ICE_HOST: ${FOG_DOMAIN:?set FOG_DOMAIN in .env}
       # Logins are bound to this name; WebSocket requests for any other Host are refused.
@@ -11,6 +12,8 @@ services:
       FOG_TURN_SECRET: ${FOG_TURN_SECRET:?set FOG_TURN_SECRET in .env}
       # Caddy forwards the real client IP; rate limits and signup caps key on it.
       FOG_TRUST_PROXY: "1"
+      # How much each account may keep in its media backup (0: none).
+      FOG_MEDIA_BACKUP_MB: ${FOG_MEDIA_BACKUP_MB:-1024}
       # Push notifications for the phone apps (optional, see README). Key files go in ./push/.
       FOG_APNS_KEY: ${FOG_APNS_KEY:-}
       FOG_APNS_KEY_ID: ${FOG_APNS_KEY_ID:-}
@@ -60,6 +63,22 @@ services:
         exec turnserver -c /tmp/turnserver.conf
     volumes:
       - ./deploy/turnserver.conf:/etc/coturn/turnserver.conf:ro
+
+  # Optional: a continuous copy of the database somewhere else (README: Backing up the server).
+  # Off unless .env sets COMPOSE_PROFILES=backup.
+  backup:
+    image: litestream/litestream:0.5.21
+    profiles: [backup]
+    restart: unless-stopped
+    depends_on: [fog] # which creates the volume, owned by the user below
+    user: "10001"
+    command: ["replicate", "/data/fog.db", "${FOG_BACKUP_URL:-}"]
+    environment:
+      FOG_BACKUP_URL: ${FOG_BACKUP_URL:-}
+      LITESTREAM_ACCESS_KEY_ID: ${FOG_BACKUP_KEY_ID:-}
+      LITESTREAM_SECRET_ACCESS_KEY: ${FOG_BACKUP_SECRET:-}
+    volumes:
+      - fog-data:/data
 
 volumes:
   fog-data:

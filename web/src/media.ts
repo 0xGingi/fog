@@ -1,10 +1,13 @@
 // Attachments: encrypt in the browser, upload ciphertext, put {id, key} inside the E2EE message.
 // Also: photo/video processing, voice recording, a single shared audio player, and the message chime.
+import { tr } from './i18n'
 import { useSyncExternalStore } from 'react'
 import { kv } from './db'
 
-/** Fog server. The page's own origin on the web; native builds set VITE_FOG_SERVER (e.g. https://getfog.org). */
-export const SERVER = new URL(import.meta.env.VITE_FOG_SERVER || location.origin)
+/** The native apps' server unless you pick another one (e.g. https://getfog.org). */
+export const DEFAULT_SERVER = import.meta.env.VITE_FOG_SERVER as string | undefined
+/** Fog server. The page's own origin on the web; in the native apps, the one you chose (see fog.ts, useServer). */
+export const SERVER = new URL(('__TAURI_INTERNALS__' in globalThis && globalThis.localStorage?.getItem('fog-server')) || DEFAULT_SERVER || location.origin)
 
 export type Kind = 'photo' | 'video' | 'audio' | 'voice' | 'file' | 'sticker' | 'videonote'
 /** `lid` keys the local plaintext copy; `id`/`key` exist once uploaded. */
@@ -40,7 +43,7 @@ const b64 = (u: Uint8Array) => {
 const unb64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
 
 // ---------- transfer progress (shared by every view of the same attachment) ----------
-export type Transfer = { p: number; dir: 'up' | 'down'; err?: boolean }
+export type Transfer = { p: number; dir: 'up' | 'down'; err?: boolean; /** The server no longer has it: one of our other devices was asked for it, or there's nobody to ask. */ gone?: 'asked' | 'lost' }
 const transfers = new Map<string, Transfer>()
 const tl = new Set<() => void>()
 function setT(lid: string, t: Transfer | null) {
@@ -48,6 +51,9 @@ function setT(lid: string, t: Transfer | null) {
   else transfers.delete(lid)
   tl.forEach((l) => l())
 }
+export const clearTransfer = (lid: string) => setT(lid, null)
+/** What to say about a file the server has deleted. */
+export const goneText = (t?: Transfer) => (t?.gone === 'asked' ? tr('Expired. Open Fog on your other device to get it back') : t?.gone ? tr('Expired and no longer available') : undefined)
 export const useTransfer = (lid: string) =>
   useSyncExternalStore(
     (l) => (tl.add(l), () => tl.delete(l)),
@@ -108,7 +114,7 @@ async function encrypt(data: ArrayBuffer) {
 }
 async function decrypt(data: Uint8Array<ArrayBuffer>, key: string) {
   const k = await crypto.subtle.importKey('raw', unb64(key), 'AES-GCM', false, ['decrypt'])
-  return crypto.subtle.decrypt({ name: "AES-GCM", iv: data.subarray(0, 12) }, k, data.subarray(12))
+  return crypto.subtle.decrypt({ name: 'AES-GCM', iv: data.subarray(0, 12) }, k, data.subarray(12))
 }
 
 /**
@@ -218,6 +224,31 @@ export async function upload(att: Att, reserve: (size: number) => Promise<string
   }
 }
 
+/** Has the server deleted this upload? Only a clear "not found" counts, not being offline. */
+export async function expired(att: Att) {
+  // Not from the browser's cache: downloads are kept there for a year.
+  const r = await fetch(`${SERVER.origin}/blob/${att.id}`, { method: 'HEAD', cache: 'no-store' }).catch(() => undefined)
+  return r?.status === 404
+}
+type Copy = Pick<Att, 'id' | 'key'>
+let askDevices: (att: Att) => boolean = () => false
+let backedUp: (att: Att) => Copy | undefined = () => undefined
+/** fog.ts, for a file the server no longer has: its copy in our media backup, and asking our other devices for it (false if there are none). */
+export const onExpired = (copy: typeof backedUp, ask: typeof askDevices) => void ((backedUp = copy), (askDevices = ask))
+
+/** Whole files only go into the media backup, so nothing above this. */
+export const MAX_COPY = CHUNKED_ABOVE
+/** A second upload of a file for our media backup, under its own key and id, so the server can't tell it's
+ *  the same file someone sent. Null if the file isn't on this device. */
+export async function uploadCopy(att: Att, reserve: (size: number) => Promise<string>): Promise<Copy | null> {
+  const blob = await localBlob(att.lid)
+  if (!blob || blob.size > MAX_COPY) return null
+  const { out, key } = await encrypt(await blob.arrayBuffer())
+  const id = await reserve(out.length)
+  await put(`${SERVER.origin}/blob/${id}`, out, () => {})
+  return { id, key }
+}
+
 const inflight = new Map<string, Promise<string | null>>()
 /** Fetch, verify (AES-GCM tag) and cache an attachment. Resolves to an object URL. */
 export function download(att: Att): Promise<string | null> {
@@ -228,7 +259,16 @@ export function download(att: Att): Promise<string | null> {
     if (have || !att.id || !att.key) return have
     setT(att.lid, { p: 0, dir: 'down' })
     try {
-      const r = await fetch(`${SERVER.origin}/blob/${att.id}`)
+      let r = await fetch(`${SERVER.origin}/blob/${att.id}`)
+      const copy = r.status === 404 && backedUp(att)
+      if (copy) {
+        att = { ...att, ...copy, ch: undefined }
+        r = await fetch(`${SERVER.origin}/blob/${att.id}`)
+      }
+      if (r.status === 404) {
+        setT(att.lid, { p: 0, dir: 'down', err: true, gone: askDevices(att) ? 'asked' : 'lost' })
+        return null
+      }
       if (!r.ok || !r.body) throw new Error(`download ${r.status}`)
       if (att.ch) {
         await storeLocal(att.lid, await decryptChunked(r.body, att))
@@ -254,7 +294,7 @@ export function download(att: Att): Promise<string | null> {
       const data = new Uint8Array(got)
       let o = 0
       for (const part of parts) (data.set(part, o), (o += part.length))
-      const plain = await decrypt(data, att.key)
+      const plain = await decrypt(data, att.key!)
       // The real size travels inside the encrypted message; drop the bucket padding.
       const exact = att.size > 0 && att.size <= plain.byteLength ? plain.slice(0, att.size) : plain
       await storeLocal(att.lid, new Blob([exact], { type: safeType(att.mime) }))
@@ -679,7 +719,8 @@ export async function togglePlay(att: Att) {
   audio.pause()
   setP({ lid: att.lid, loading: true, t: 0, dur: att.dur ?? 0, playing: false })
   const url = await download(att)
-  if (!url || ps.lid !== att.lid) return setP({ loading: false })
+  if (ps.lid !== att.lid) return
+  if (!url) return setP({ lid: null, loading: false }) // so the next tap tries again
   audio.src = url
   audio.playbackRate = ps.rate
   setP({ loading: false })
@@ -718,5 +759,5 @@ export function chime() {
 }
 
 export const fmtSize = (n: number) =>
-  n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1048576).toFixed(n < 10485760 ? 1 : 0)} MB`
+  n < 1024 ? `${n} B` : n < 1048576 ? tr('{value} KB', { value: (n / 1024).toFixed(n < 10240 ? 1 : 0) }) : n < 1073741824 ? tr('{value} MB', { value: (n / 1048576).toFixed(n < 10485760 ? 1 : 0) }) : tr('{value} GB', { value: +(n / 1073741824).toFixed(1) })
 export const fmtDur = (s = 0) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`

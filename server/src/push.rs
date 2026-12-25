@@ -1,6 +1,7 @@
 //! Push notifications for phones that are asleep: a fixed "New message" through Apple (APNs) or
 //! Google (FCM). No content, sender or chat goes into a push, so Apple and Google learn only that a
-//! device got a message, and when.
+//! device got a message, and when. Browsers that ask for it get the same through their maker's push
+//! service (Web Push), as an empty push: the text is in web/public/app/sw.js.
 
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
 use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
 
 const TEXT: &str = "New message";
@@ -19,6 +20,15 @@ pub struct Pusher {
     http: reqwest::Client,
     apns: Option<Apns>,
     fcm: Option<Fcm>,
+    web: Web,
+}
+
+/// Web Push (RFC 8292): the key browsers tie a subscription to, so only this server can use it.
+struct Web {
+    key: EcdsaKeyPair,
+    public: String,
+    /// Who's sending, for the push service's operators: our site.
+    contact: String,
 }
 
 struct Apns {
@@ -55,11 +65,26 @@ fn jwt(header: Value, claims: Value, sign: impl Fn(&[u8]) -> Option<Vec<u8>>) ->
     Some(format!("{msg}.{}", B64URL.encode(sig)))
 }
 
+/// A new Web Push key (kept in the database).
+pub fn new_web_key() -> Vec<u8> {
+    EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new()).expect("web push key").as_ref().to_vec()
+}
+
+/// A browser's push address is a URL we'll post to, so only the real push services get through:
+/// otherwise anyone could aim this server at a host of their choosing.
+fn web_endpoint(token: &str) -> Option<reqwest::Url> {
+    let u = reqwest::Url::parse(token).ok().filter(|u| token.len() <= 1024 && u.scheme() == "https" && u.port().is_none() && u.username().is_empty() && u.password().is_none())?;
+    let host = u.host_str()?;
+    let known = matches!(host, "fcm.googleapis.com" | "web.push.apple.com") || host.ends_with(".push.services.mozilla.com") || host.ends_with(".notify.windows.com");
+    known.then_some(u)
+}
+
 /// Tokens go into URLs and headers, so only their real alphabets get through.
 pub fn valid_token(kind: &str, token: &str) -> bool {
     match kind {
         "apns" | "apns-dev" => (64..=200).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit()),
         "fcm" => (20..=4096).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b)),
+        "web" => web_endpoint(token).is_some(),
         _ => false,
     }
 }
@@ -67,7 +92,7 @@ pub fn valid_token(kind: &str, token: &str) -> bool {
 impl Pusher {
     /// APNs: FOG_APNS_KEY (path to the .p8), FOG_APNS_KEY_ID, FOG_APNS_TEAM, FOG_APNS_TOPIC (bundle id).
     /// FCM: FOG_FCM_ACCOUNT (path to the Firebase service account .json). Either may be left unset.
-    pub fn from_env() -> Pusher {
+    pub fn from_env(web_key: &[u8]) -> Pusher {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let need = |k: &str| env(k).unwrap_or_else(|| panic!("fog-server: FOG_APNS_KEY is set, so set {k} too"));
         let apns = env("FOG_APNS_KEY").map(|path| {
@@ -84,12 +109,16 @@ impl Pusher {
             let key = pem_der(&field("private_key")).and_then(|der| RsaKeyPair::from_pkcs8(&der).ok()).expect("FOG_FCM_ACCOUNT: bad private_key");
             Fcm { key, email: field("client_email"), project: field("project_id"), token: Mutex::default() }
         });
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("http client");
-        Pusher { http, apns, fcm }
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build().expect("http client");
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, web_key, &SystemRandom::new()).expect("web push key");
+        let public = B64URL.encode(key.public_key().as_ref());
+        let web = Web { key, public, contact: format!("https://{}", env("FOG_HOST").unwrap_or("localhost".into())) };
+        Pusher { http, apns, fcm, web }
     }
 
-    pub fn enabled(&self) -> bool {
-        self.apns.is_some() || self.fcm.is_some()
+    /// What a browser needs to subscribe.
+    pub fn web_key(&self) -> &str {
+        &self.web.public
     }
 
     /// Wake one device. Failures other than a dead token are logged and dropped: the message is
@@ -98,12 +127,13 @@ impl Pusher {
         let sent = match kind {
             "apns" | "apns-dev" => self.apns(kind == "apns-dev", token, call).await,
             "fcm" => self.fcm(token, call).await,
+            "web" => self.web(token, call).await,
             _ => return Err(Gone),
         };
         match sent {
             Some((status, _)) if status < 300 => Ok(()),
             // APNs: 410 unregistered, 400 BadDeviceToken / DeviceTokenNotForTopic. FCM: 404 UNREGISTERED,
-            // 400 INVALID_ARGUMENT. The payload is fixed, so a 400 is about the token.
+            // 400 INVALID_ARGUMENT. Web Push: 404 or 410. The payload is fixed, so a 400 is about the token.
             Some((400 | 404 | 410, _)) => Err(Gone),
             Some((status, body)) => {
                 eprintln!("push ({kind}): {status} {}", body.chars().take(200).collect::<String>());
@@ -147,6 +177,32 @@ impl Pusher {
             .send()
             .await
             .inspect_err(|e| eprintln!("push (apns): {e}"))
+            .ok()?;
+        Some((r.status().as_u16(), r.text().await.unwrap_or_default()))
+    }
+
+    /// The signed header that says a push is from this server (RFC 8292).
+    fn web_auth(&self, to: &reqwest::Url) -> Option<String> {
+        let claims = json!({"aud": to.origin().ascii_serialization(), "exp": now() + 12 * 3600, "sub": self.web.contact});
+        let t = jwt(json!({"typ": "JWT", "alg": "ES256"}), claims, |m| self.web.key.sign(&SystemRandom::new(), m).ok().map(|s| s.as_ref().to_vec()))?;
+        Some(format!("vapid t={t}, k={}", self.web.public))
+    }
+
+    // ponytail: no payload, so a call looks like a message. Telling them apart takes RFC 8291 encryption.
+    async fn web(&self, token: &str, call: bool) -> Option<(u16, String)> {
+        let url = web_endpoint(token)?;
+        let r = self
+            .http
+            .post(url.clone())
+            .header("authorization", self.web_auth(&url)?)
+            .header("ttl", if call { "45" } else { "2419200" })
+            .header("urgency", "high")
+            // Later pushes replace one that's still waiting.
+            .header("topic", "fog")
+            .header("content-length", "0")
+            .send()
+            .await
+            .map_err(|e| eprintln!("push (web): {}", e.without_url())) // the URL is their token
             .ok()?;
         Some((r.status().as_u16(), r.text().await.unwrap_or_default()))
     }
@@ -227,6 +283,25 @@ mod tests {
         assert!(valid_token("fcm", "dGVzdA:APA91bH-x_y.z0123456789"));
         assert!(!valid_token("fcm", "abc def ghi jkl mno pqr"));
         assert!(!valid_token("webpush", &"a".repeat(64)));
+    }
+
+    #[test]
+    fn browsers_get_pushes_only_through_real_push_services() {
+        for ok in ["https://fcm.googleapis.com/fcm/send/abc:def", "https://updates.push.services.mozilla.com/wpush/v2/x", "https://web.push.apple.com/Qabc", "https://db5p.notify.windows.com/w/?token=x"] {
+            assert!(valid_token("web", ok), "{ok}");
+        }
+        for bad in ["http://fcm.googleapis.com/x", "https://localhost/x", "https://169.254.169.254/latest", "https://fcm.googleapis.com.evil.org/x", "https://evilpush.services.mozilla.com.evil.org/", "https://fcm.googleapis.com:8443/x", "https://a@fcm.googleapis.com/x", "https://notify.windows.com.evil.org/"] {
+            assert!(!valid_token("web", bad), "{bad}");
+        }
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let p = Pusher::from_env(&new_web_key());
+        let auth = p.web_auth(&web_endpoint("https://fcm.googleapis.com/fcm/send/abc").unwrap()).unwrap();
+        let (t, k) = auth.strip_prefix("vapid t=").unwrap().split_once(", k=").unwrap();
+        let parts: Vec<&str> = t.split('.').collect();
+        let claims: Value = serde_json::from_slice(&B64URL.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(claims["aud"], "https://fcm.googleapis.com");
+        let pk = ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, B64URL.decode(k).unwrap());
+        assert!(pk.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &B64URL.decode(parts[2]).unwrap()).is_ok());
     }
 
     #[test]

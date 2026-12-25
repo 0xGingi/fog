@@ -1,5 +1,6 @@
 // The group id fixes the founder. A transfer is a signed delegation, not a rename of
 // the group. A newcomer can check the chain without receiving any old member lists.
+import { tr } from './i18n'
 import { verify, type Account } from './core/fog_core.js'
 
 export class GroupError extends Error {}
@@ -89,7 +90,7 @@ async function canonical(p: GroupPacket) {
 }
 
 function assertRoster(owner: string, members: string[], admins: string[]) {
-  if (members.length > MAX_GROUP) throw new GroupError(`Groups can have up to ${MAX_GROUP} members`)
+  if (members.length > MAX_GROUP) throw new GroupError(tr('Groups can have up to {max} members', { max: MAX_GROUP }))
   if (!list(members) || !members.includes(owner) || !list(admins) || admins.some((m) => m === owner || !members.includes(m))) throw new GroupError('Invalid group members')
 }
 
@@ -97,23 +98,23 @@ function assertRoster(owner: string, members: string[], admins: string[]) {
 export async function signGroup(acct: Account, id: string, current: { group?: Group; name?: string; avatar?: string }, patch: GroupPatch) {
   const prev = current.group
   const me = acct.id
-  if (!GID_RE.test(id) || (prev ? !manages(prev, me) : id.slice(2, 45) !== me)) throw new GroupError('Only an admin can change this group')
+  if (!GID_RE.test(id) || (prev ? !manages(prev, me) : id.slice(2, 45) !== me)) throw new GroupError(tr('Only an admin can change this group'))
   const name = (patch.name ?? current.name ?? '').trim().slice(0, 64)
-  if (!name) throw new GroupError('Enter a group name')
+  if (!name) throw new GroupError(tr('Enter a group name'))
   const avatar = patch.avatar === null ? undefined : (patch.avatar ?? current.avatar)
-  if (avatar && !validPhoto(avatar)) throw new GroupError('Choose a smaller group photo')
+  if (avatar && !validPhoto(avatar)) throw new GroupError(tr('Choose a smaller group photo'))
   const v = (prev?.v ?? 0) + 1
   if (!version(v)) throw new GroupError('Invalid group version')
   const owner = prev?.owner ?? me
   const remove = patch.remove ?? []
-  if (remove.some((m) => !prev || !canRemove(prev, me, m))) throw new GroupError('You cannot remove this member')
+  if (remove.some((m) => !prev || !canRemove(prev, me, m))) throw new GroupError(tr('You cannot remove this member'))
   const members = [...new Set([...(prev?.members ?? [me]).filter((m) => !remove.includes(m)), ...(patch.add ?? [])])]
   let admins = (prev?.admins ?? []).filter((m) => members.includes(m))
   const roles = [patch.promote, patch.demote, patch.transfer].filter((m) => m !== undefined)
   if (roles.length) {
-    if (roles.length !== 1 || me !== owner || !prev) throw new GroupError('Only the owner can change roles')
+    if (roles.length !== 1 || me !== owner || !prev) throw new GroupError(tr('Only the owner can change roles'))
     const who = roles[0]
-    if (who === owner || !prev.members.includes(who) || prev.gone?.includes(who) || !members.includes(who)) throw new GroupError('Choose a current group member')
+    if (who === owner || !prev.members.includes(who) || prev.gone?.includes(who) || !members.includes(who)) throw new GroupError(tr('Choose a current group member'))
     if (patch.promote && !admins.includes(who)) admins = [...admins, who]
     if (patch.demote || patch.transfer) admins = admins.filter((m) => m !== who)
   }
@@ -123,13 +124,13 @@ export async function signGroup(acct: Account, id: string, current: { group?: Gr
     p.admins = admins
     p.transfers = prev?.transfers ?? []
     if (patch.transfer) {
-      if (p.transfers.length >= MAX_TRANSFERS) throw new GroupError('This group has reached its ownership transfer limit')
+      if (p.transfers.length >= MAX_TRANSFERS) throw new GroupError(tr('This group has reached its ownership transfer limit'))
       const t = { to: patch.transfer, at: v, roles: await hash(ids(admins)) }
       const sig = sign(acct, handoff(id, tip(p), t))
       p.transfers = [...p.transfers, { ...t, sig }]
       p.grant = { at: v, sig }
     } else if (!prev?.grant || ids(admins) !== ids(prev.admins ?? []) || (me === owner && prev.forkedAt)) {
-      if (me !== owner) throw new GroupError('Only the owner can change roles')
+      if (me !== owner) throw new GroupError(tr('Only the owner can change roles'))
       p.grant = { at: v, sig: sign(acct, grantText(id, p, owner, v)) }
     } else p.grant = prev.grant
   }
