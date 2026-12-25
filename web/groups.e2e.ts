@@ -352,6 +352,9 @@ async function expiredFiles(dir: string, launch: (name: string) => Promise<any>,
     await phone.call(again, alice, alice)
     await until(async () => (await a.call('files', erin)) > n, again + ' of an expired file')
     assert.equal((await a.call('file', erin, -1, true)).text, 'holiday', again)
+    // The laptop fetches it too. Let it finish, or it may still be saving the file when we wipe it below.
+    const sent = await phone.call('files', alice)
+    await until(async () => (await laptop.call('files', alice)) === sent && (await laptop.call('file', alice)).text === 'holiday', again + ' on the other device')
   }
   // Nobody has it any more: no answer, and no upload.
   expire()
