@@ -1,4 +1,4 @@
-// bun groups.e2e.ts (and: bun groups.e2e.ts links) after building the release relay and WASM. The relay, accounts and
+// bun groups.e2e.ts (and: bun groups.e2e.ts links, bun groups.e2e.ts extras) after building the release relay and WASM. The relay, accounts and
 // SQLite stores are disposable. Every client runs the app engine in its own process.
 import assert from 'node:assert/strict'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
@@ -181,6 +181,38 @@ async function client(dir: string) {
       const url = open ? await fog.openOnce(id, m.id) : null
       return { opened: m.once === true, att: !!m.att, text: m.text, stored: !!file, shows: url && await (await fetch(url)).text() }
     },
+    async sendAlbum(id: string, n: number) {
+      const album = crypto.randomUUID()
+      for (let i = 0; i < n; i++) {
+        await media.storeLocal(album + i, new Blob([album + i]))
+        await fog.sendMessage(id, i ? '' : 'The trip', { alb: { id: album, i }, att: { lid: album + i, kind: 'photo', size: 37, mime: 'image/webp', name: 'a.webp' } })
+      }
+    },
+    albums: (id: string) => fog.getState().chats[id]?.messages.flatMap((m) => (m.alb ? [[m.alb.id, m.alb.i]] : [])) ?? [],
+    /** Stickers are saved from photos sent to `via`, since making one needs a canvas. */
+    async makePack(name: string, n: number, via: string) {
+      for (let i = 0; i < n; i++) {
+        const lid = name + i
+        await media.storeLocal(lid, new Blob([lid]))
+        const mid = await fog.sendMessage(via, '', { att: { lid, kind: 'photo', size: lid.length, mime: 'image/webp', name: 'a.webp' } })
+        const sent = () => fog.getState().chats[via].messages.find((m) => m.id === mid)?.att
+        await until(async () => sent()?.id, 'an upload')
+        fog.saveSticker(sent()!)
+      }
+      fog.makePack(name, fog.getState().stickers.map((s) => s.lid))
+    },
+    sendPack: (id: string, name: string) => fog.sendPack(id, name),
+    pack: (id: string) => fog.getState().chats[id]?.messages.findLast((m) => m.pack)?.pack,
+    async addPack(id: string) { fog.addPack(fog.getState().chats[id].messages.findLast((m) => m.pack)!.pack!) },
+    stickers: () => Promise.all(fog.getState().stickers.map(async (s) => [s.pack, await (await media.localBlob(s.lid))?.text()])),
+    star: (id: string, text: string, on: boolean) => fog.star(id, fog.getState().chats[id].messages.filter((m) => m.text === text).map((m) => m.id), on),
+    starred: () => fog.starred().map((s) => s.m.text),
+    note: fog.setNote,
+    person: (id: string) => { const p = fog.getState().people[id]; return { nick: p?.nick, note: p?.note, shown: fog.personName(id) } },
+    storage: fog.storageUse,
+    /** Like an app that has never heard of the rule. */
+    ignoreLock(id: string) { delete fog.getState().chats[id].group!.info },
+    clear: fog.clearStored,
     linkCode: () => new Promise<string>((resolve, reject) => {
       linked = fog.linkThisDevice(resolve, () => {}, new AbortController().signal, async () => true)
       linked.catch(reject)
@@ -388,6 +420,95 @@ async function expiredFiles(dir: string, launch: (name: string) => Promise<any>,
   await a.call('remove', erin)
   await Promise.all([phone, laptop].map((p) => p.stop()))
   console.log('ok  files the server deleted come back from another device, and are uploaded again when reused')
+}
+
+// Albums, sticker packs, storage, stars, notes, and groups only admins write in.
+async function extraFeatures(launch: (name: string) => Promise<any>) {
+  const [phone, bob, carol] = await Promise.all(['ana', 'bob', 'carol'].map(launch))
+  const [me, b, c] = await Promise.all([phone, bob, carol].map((p) => p.call('register')))
+  const laptop = await launch('anas-laptop')
+  await phone.call('link', await laptop.call('linkCode'))
+  await laptop.call('linked')
+  await phone.call('chat', b)
+  await phone.call('say', b, 'Hi')
+  await bob.wait(me, 'first message', (s: any) => s.texts?.includes('Hi'))
+  await bob.call('accept', me)
+
+  await phone.call('sendAlbum', b, 3)
+  const album = await phone.call('albums', b)
+  assert.deepEqual(album.map((x: any) => x[1]), [0, 1, 2])
+  for (const [p, id] of [[bob, me], [laptop, b]]) await until(async () => JSON.stringify(await p.call('albums', id)) === JSON.stringify(album), 'the album')
+  await phone.call('forward', b, b)
+  await until(async () => (await bob.call('albums', me)).length === 4, 'the forwarded photo')
+  assert.notEqual((await bob.call('albums', me))[3][0], album[0][0])
+  console.log('ok  photos sent together are one album on every device')
+
+  await phone.call('makePack', 'Cats', 3, c)
+  await phone.call('sendPack', b, 'Cats')
+  await until(() => bob.call('pack', me), 'the sticker pack')
+  assert.equal((await bob.call('pack', me)).s.length, 3)
+  await bob.call('addPack', me)
+  await until(async () => (await bob.call('stickers')).filter(([p, text]: any) => p === 'Cats' && /^Cats[012]$/.test(text)).length === 3, 'its stickers')
+  await until(async () => (await laptop.call('pack', b))?.name === 'Cats', 'the pack on the other device')
+  console.log('ok  a sticker pack can be sent and added')
+
+  // Everything this chat stores is cleared, except our stickers. A tap brings a photo back.
+  assert.equal(await (await bob.call('file', me, 0, true)).text, album[0][0] + '0')
+  const before = await bob.call('storage')
+  assert.ok(before.chats[me].photo >= 37)
+  await bob.call('clear', me, ['video'])
+  assert.deepEqual((await bob.call('storage')).chats, before.chats)
+  await bob.call('clear', me, ['photo'])
+  const after = await bob.call('storage')
+  assert.deepEqual(after.chats, {})
+  assert.equal(after.total, before.library)
+  assert.equal((await bob.call('stickers')).filter((s: any) => s[1]).length, 3)
+  assert.equal((await bob.call('file', me, 0)).text, undefined)
+  assert.equal((await bob.call('file', me, 0, true)).text, album[0][0] + '0')
+  console.log('ok  clearing a chat’s files leaves its messages and our stickers, and they can be fetched again')
+
+  await phone.call('star', b, 'Hi', true)
+  await until(async () => (await laptop.call('starred')).includes('Hi'), 'the star on the other device')
+  await laptop.call('star', b, 'Hi', false)
+  await until(async () => !(await phone.call('starred')).length, 'the star removed')
+  await laptop.call('note', b, 'Bobby', 'Met in Lisbon')
+  await until(async () => (await phone.call('person', b)).shown === 'Bobby', 'the nickname on the other device')
+  assert.equal((await phone.call('person', b)).note, 'Met in Lisbon')
+  await phone.call('say', b, 'Later')
+  await bob.wait(me, 'a later message', (s: any) => s.texts.includes('Later'))
+  assert.deepEqual([(await bob.call('starred')).length, (await bob.call('person', b)).nick], [0, undefined])
+  await phone.call('note', b, '', '')
+  await until(async () => !(await laptop.call('person', b)).nick, 'the nickname removed')
+  console.log('ok  stars, nicknames and notes reach our own devices and nobody else')
+
+  const g = await phone.call('create', 'News', [b, c])
+  for (const p of [bob, carol]) {
+    await p.wait(g, 'invitation', (s: any) => s.group)
+    await p.call('accept', g)
+  }
+  await phone.call('change', g, { desc: 'What is on', lock: true })
+  for (const p of [bob, carol, laptop]) await p.wait(g, 'the rule', (s: any) => s.group.info?.lock && s.group.info.desc === 'What is on')
+  await bob.call('say', g, 'Me too')
+  await phone.call('say', g, 'Welcome')
+  await laptop.wait(g, 'the message', (s: any) => s.texts.includes('Welcome'))
+  await laptop.call('say', g, 'From here too')
+  for (const p of [bob, carol]) await p.wait(g, 'what the admin wrote', (s: any) => s.texts.includes('Welcome') && s.texts.includes('From here too'))
+  // An app that doesn't know the rule sends anyway. The others don't show it.
+  await bob.call('ignoreLock', g)
+  await bob.call('say', g, 'Buy this')
+  await phone.call('change', g, { promote: c })
+  await carol.wait(g, 'being an admin', (s: any) => s.group.admins?.includes(c))
+  await carol.call('say', g, 'Hello all')
+  for (const p of [phone, laptop]) {
+    await p.wait(g, 'the new admin', (s: any) => s.texts.includes('Hello all'))
+    assert.ok(!(await p.info(g)).texts.some((t: string) => t === 'Buy this' || t === 'Me too'))
+  }
+  await carol.call('change', g, { lock: false })
+  await bob.wait(g, 'the rule being lifted', (s: any) => !s.group.info?.lock)
+  await bob.call('say', g, 'Finally')
+  for (const p of [phone, laptop, carol]) await p.wait(g, 'the member', (s: any) => s.texts.includes('Finally'))
+  assert.equal((await phone.info(g)).group.info.desc, 'What is on')
+  console.log('ok  only admins write in a group that is set so, whatever a member’s app does')
 }
 
 // Links into a group are checked by the admin's own devices, whichever is on.
@@ -633,6 +754,7 @@ async function suite() {
     let server = await relay()
     // A run of its own: the relay limits how many accounts one address may create at a time.
     if (process.argv[2] === 'links') return await inviteLinks(launch)
+    if (process.argv[2] === 'extras') return await extraFeatures(launch)
     let a = await launch('alice')
     const b = await launch('bob')
     let c = await launch('carol')

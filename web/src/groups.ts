@@ -24,6 +24,10 @@ const version = (v: number) => Number.isSafeInteger(v) && v >= 1
 const list = (xs: string[]) => Array.isArray(xs) && xs.length <= MAX_GROUP && new Set(xs).size === xs.length && xs.every((x) => typeof x === 'string' && ID_RE.test(x))
 
 type Transfer = { to: string; at: number; roles: string; sig: string }
+/** The description, and whether only admins may write. The snapshot's signer signs it apart from the
+ * snapshot: apps before 0.11 check the snapshot's exact text, and would refuse one with new fields in it. */
+export type GroupInfo = { desc?: string; lock?: boolean; /** Missing: carried over from an earlier snapshot. */ sig?: string }
+export const MAX_DESC = 500
 type Roles = {
   admins?: string[]
   /** Owner-signed authorization to manage ordinary members, name and photo. */
@@ -46,8 +50,12 @@ export type Group = Roles & {
   /** Version of the most recent invitation we witnessed for each current member. */
   joined?: Record<string, number>
   forkedAt?: number
+  info?: GroupInfo
+  /** Since when only admins may write: that snapshot's version, and when it got here. */
+  locked?: { v: number; at: number }
 }
 export type GroupPacket = Roles & {
+  info?: GroupInfo
   t: 'group'
   g: string
   name: string
@@ -59,11 +67,21 @@ export type GroupPacket = Roles & {
   /** When upgrading a v1 group the outer packet retires the old roster on older clients. */
   next?: GroupPacket
 }
-export type GroupPatch = { name?: string; avatar?: string | null; add?: string[]; remove?: string[]; promote?: string; demote?: string; transfer?: string }
+export type GroupPatch = { name?: string; avatar?: string | null; add?: string[]; remove?: string[]; promote?: string; demote?: string; transfer?: string; desc?: string; lock?: boolean }
 export const activeMembers = (g: Group) => g.members.filter((m) => !g.gone?.includes(m))
 export const manages = (g: Group | undefined, id: string) => !!g && !g.left && !g.gone?.includes(id) && (g.owner === id || !!g.admins?.includes(id))
 export const canRemove = (g: Group, actor: string, id: string) => manages(g, actor) && id !== g.owner && id !== actor && g.members.includes(id) && (actor === g.owner || !g.admins?.includes(id))
 export const needsTransfer = (g: Group | undefined, me: string) => !!g && !g.left && g.owner === me && g.members.some((m) => m !== me && !g.gone?.includes(m))
+
+/** May `who` write here? Someone's message that was already on its way when an admin turned this on (it names an older
+ * version, and got to the server by a minute later) still counts. */
+export function canPost(g: Group | undefined, who: string, sent?: { v?: number; ts: number }) {
+  if (!g?.info?.lock || manages(g, who)) return true
+  return !!sent && !!g.locked && (sent.v ?? g.locked.v) < g.locked.v && sent.ts < g.locked.at + 60_000
+}
+export function noteLock(prev: Group | undefined, next: Group, ts: number) {
+  if (next.info?.lock) next.locked = prev?.info?.lock ? prev.locked : prev && { v: next.v!, at: ts }
+}
 
 /** Carry local facts forward without changing the signed snapshot. An old leave
  * delayed in transit must not cancel a later invitation. */
@@ -75,6 +93,8 @@ export function carryMembership(prev: Group, next: Group) {
     if (v) joined[m] = v
   }
   if (Object.keys(joined).length) next.joined = joined
+  // An admin on an app from before 0.11 made this change, and left the description out.
+  if (!next.info && prev.info) next.info = { ...prev.info, sig: undefined }
 }
 export function currentLeave(g: Group, who: string, v?: number) {
   return g.members.includes(who) && !g.gone?.includes(who) && (v === undefined || (version(v) && v >= (g.joined?.[who] ?? 1)))
@@ -88,6 +108,8 @@ async function canonical(p: GroupPacket) {
   if (!p.grant) return ['fog-group-v1', p.g, p.v, p.owner, p.name, av, ids(p.members)].join('\n')
   return JSON.stringify(['fog-group-v2', p.g, p.v, p.owner, tip(p), p.grant.at, ids(p.admins!), p.name, av, ids(p.members)])
 }
+
+const infoText = (snapshot: string, i: GroupInfo) => JSON.stringify(['fog-group-info-v1', snapshot, i.desc ?? '', i.lock ? 1 : 0])
 
 function assertRoster(owner: string, members: string[], admins: string[]) {
   if (members.length > MAX_GROUP) throw new GroupError(tr('Groups can have up to {max} members', { max: MAX_GROUP }))
@@ -136,6 +158,10 @@ export async function signGroup(acct: Account, id: string, current: { group?: Gr
   }
   const text = await canonical(p)
   p.sig = sign(acct, text)
+  if (prev?.info || patch.desc !== undefined || patch.lock !== undefined) {
+    const info: GroupInfo = { desc: (patch.desc ?? prev?.info?.desc ?? '').trim().slice(0, MAX_DESC) || undefined, lock: (patch.lock ?? prev?.info?.lock) || undefined }
+    p.info = { ...info, sig: sign(acct, infoText(text, info)) }
+  }
   const group = asGroup(p, me, await hash(text))
   if (prev) carryMembership(prev, group)
   let notice = p
@@ -163,7 +189,7 @@ export function canRepeatHandoff(g: Group, me: string, peer: string, v?: number)
  * device verifies this proof just as it would an update from the signer itself. */
 export function signedSnapshot(id: string, name: string, avatar: string | undefined, group: Group): GroupPacket {
   const { owner, members, admins, grant, transfers, v, sig } = group
-  return { t: 'group', g: id, name, avatar, owner, members, admins, grant, transfers, v: v!, sig: sig! }
+  return { t: 'group', g: id, name, avatar, owner, members, admins, grant, transfers, v: v!, sig: sig!, info: group.info?.sig ? group.info : undefined }
 }
 
 /** Older clients saved only the outer, owner-signed retirement notice. A normal
@@ -181,7 +207,7 @@ function asGroup(p: GroupPacket, by: string, hash: string): Group {
   // Only retain fields covered by the signatures. These proofs are forwarded on later edits.
   const grant = p.grant && { at: p.grant.at, sig: p.grant.sig }
   const transfers = p.transfers?.map(({ to, at, roles, sig }) => ({ to, at, roles, sig }))
-  return { owner: p.owner, members: p.members, admins: p.admins, grant, transfers, v: p.v, sig: p.sig, by, hash }
+  return { owner: p.owner, members: p.members, admins: p.admins, grant, transfers, v: p.v, sig: p.sig, by, hash, info: p.info }
 }
 
 /** Authenticate the snapshot independently of local history (including on a brand new invite).
@@ -221,7 +247,11 @@ export async function readGroup(from: string, packet: GroupPacket) {
   }
   const text = await canonical(p)
   if (!check(from, text, p.sig)) return
-  return { group: asGroup(p, from, await hash(text)), name: p.name, avatar: p.avatar }
+  const i = p.info
+  const desc = typeof i?.desc === 'string' && i.desc ? i.desc : undefined
+  const info: GroupInfo | undefined = i && typeof i === 'object' ? { desc, lock: i.lock === true || undefined, sig: i.sig } : undefined
+  const known = info && (desc?.length ?? 0) <= MAX_DESC && check(from, infoText(text, info), info.sig!)
+  return { group: { ...asGroup(p, from, await hash(text)), info: known ? info : undefined }, name: p.name, avatar: p.avatar }
 }
 
 /** A former owner or revoked admin can't regain authority by signing a higher version.

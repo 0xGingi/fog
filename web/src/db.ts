@@ -200,6 +200,8 @@ export async function kvClear() {
   })
 }
 
+/** The ids of the attachments stored here. */
+export const storedFiles = async () => new Set((await allKeys()).filter((k) => k.startsWith('att:')).map((k) => k.slice(4)))
 async function allKeys(): Promise<string[]> {
   if (store) return (await store.keys()).filter((k) => k !== LOCK && k !== MIG)
   const db = await idb()

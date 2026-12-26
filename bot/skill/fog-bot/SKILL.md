@@ -177,7 +177,7 @@ A picked command arrives as an ordinary message (`/effort high`). For `autocompl
 **Files.** Upload first, then send: `POST /v1/files?name=report.pdf&kind=file` with the raw bytes and the
 right `Content-Type` → `{file: {file_id}}`, then `POST …/messages {text, file_id}`. `kind` is `photo`,
 `video`, `audio`, `voice` (a voice note; add `&duration=3.2`), `file`, `sticker` or `videonote`; it
-defaults from the content type. One file per message (`file_ids` sends several messages). Up to 2 GB.
+defaults from the content type. One file per message (`file_ids` sends several messages; up to ten photos and videos show as an album). Up to 2 GB.
 Download any attachment with `GET /v1/files/{file_id}`. Voice notes from the apps arrive as `audio/webm`
 or `audio/mp4` (Opus or AAC), which speech-to-text services accept.
 
@@ -191,7 +191,7 @@ Use it for "that button isn't yours" style answers.
 
 **More:** history `GET /v1/chats/{chat}/messages?limit=50&before=id`; chat info and members
 `GET /v1/chats/{chat}`; pins `PUT|DELETE /v1/chats/{chat}/pins/{id}`; groups
-`POST /v1/groups {name, members}`, `PATCH /v1/chats/{chat} {name, add, remove}` for owners and admins. Owners can also pass a single account ID or @username as `promote`, `demote` or `transfer`. Transfer ownership before leaving a group with other members. Groups can have up to 100 members including the owner. For polls, use
+`POST /v1/groups {name, members}`, `PATCH /v1/chats/{chat} {name, description, admins_only, add, remove}` for owners and admins (`admins_only`: nobody else can write there, and sending returns `403 admins_only`). Owners can also pass a single account ID or @username as `promote`, `demote` or `transfer`. Transfer ownership before leaving a group with other members. Groups can have up to 100 members including the owner. For polls, use
 `{poll: {question, options, multiple}}` on a send; `GET /v1/users/@name`.
 
 ## 5. Errors

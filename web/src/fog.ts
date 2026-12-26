@@ -4,8 +4,8 @@ import { tr, trn } from './i18n'
 import { useSyncExternalStore } from 'react'
 import init, { Account, link_agree, link_kem_decap, link_kem_encap, link_kem_keypair, link_keypair, new_mnemonic, solve_pow, valid_mnemonic } from './core/fog_core.js'
 import { InboxBuffer, PAGE_SIZE, queuedBeforeResume, Receipts, type Arrival, type Envelope, type Receipt, type SyncProgress } from './inbox'
-import { isUnlocked, kv, kvBatch, kvClear, lockEnabled, lockPrivacy, StorageError } from './db'
-import { chime, DEFAULT_SERVER, dropLocal, MAX_FILE, SERVER, prepare, prepareSticker, upload, download, clearTransfer, expired, localBlob, MAX_COPY, onExpired, uploadCopy, type Att, type Kind } from './media'
+import { isUnlocked, kv, kvBatch, kvClear, lockEnabled, lockPrivacy, storedFiles, StorageError } from './db'
+import { chime, DEFAULT_SERVER, dropLocal, MAX_FILE, SERVER, prepare, prepareSticker, upload, download, clearTransfer, expired, justStored, localBlob, localUrl, MAX_COPY, onExpired, uploadCopy, type Att, type Kind } from './media'
 
 import { alertMode, badgeCount, messageAlert, readFolders, type Folder, type GroupAlerts } from './chatPreferences'
 export { alertMode, badgeCount, groupActivity, isMuted, MAX_FOLDERS, type Folder, type GroupAlerts } from './chatPreferences'
@@ -13,8 +13,8 @@ import { audience, checkpoint, eligible, outstanding, receipt as recordReceipt, 
 export { audience, canRetry, deliveryCount, msgStatus, outstanding, recipients, recipientStatus } from './delivery'
 import { GroupOutbox, type GroupNotice } from './groupOutbox'
 import { ciphertextRef, confirmKey, decryptGroup, dropGroupKeys, dropSendingKey, encryptGroup, hasKey, rememberBroadcast } from './senderKeys'
-import { activeMembers, canRepeatHandoff, carryMembership, compareGroup, currentLeave, GID_RE, GroupError, ID_RE, manages, MAX_GROUP, needsTransfer, PAIRWISE_LIMIT, readGroup, retirement, signedSnapshot, signGroup, type Group, type GroupPacket, type GroupPatch } from './groups'
-export { activeMembers, canRemove, GroupError, manages, MAX_GROUP, needsTransfer, PAIRWISE_LIMIT, type Group, type GroupPatch } from './groups'
+import { activeMembers, canPost, canRepeatHandoff, carryMembership, compareGroup, currentLeave, GID_RE, GroupError, ID_RE, manages, MAX_GROUP, needsTransfer, noteLock, PAIRWISE_LIMIT, readGroup, retirement, signedSnapshot, signGroup, type Group, type GroupPacket, type GroupPatch } from './groups'
+export { activeMembers, canPost, canRemove, GroupError, manages, MAX_DESC, MAX_GROUP, needsTransfer, PAIRWISE_LIMIT, type Group, type GroupPatch } from './groups'
 import { joinUrl, linkWorks, MAX_ASKS, MAX_LINKS, mergeLinks, readJoins, readJoinUrl, tidy, type Ask, type GroupLink, type Join, type JoinLink } from './groupLinks'
 export { linkWorks, MAX_LINKS, readJoinUrl, type GroupLink } from './groupLinks'
 import { hostedService, TERMS_VERSION } from './hostedTerms'
@@ -25,10 +25,15 @@ export { new_mnemonic as newPhrase, valid_mnemonic as validPhrase }
 
 export type Status = 'sending' | 'sent' | 'delivered' | 'read' | 'failed'
 export type CallRecord = { out: boolean; video: boolean; dur?: number; missed?: boolean; declined?: boolean; group?: boolean }
-export type Sys = { k: 'create' | 'add' | 'remove' | 'promote' | 'demote' | 'transfer' | 'leave' | 'rename' | 'photo' | 'upgrade' | 'decrypt' | 'timer' | 'pin' | 'call' | 'fork' | 'thread'; by: string; who?: string[]; name?: string; secs?: number; call?: CallRecord; /** k 'thread': which one. */ th?: string }
+export type Sys = { k: 'create' | 'add' | 'remove' | 'promote' | 'demote' | 'transfer' | 'leave' | 'rename' | 'photo' | 'upgrade' | 'decrypt' | 'timer' | 'pin' | 'call' | 'fork' | 'thread' | 'desc' | 'lock'; by: string; who?: string[]; name?: string; secs?: number; /** k 'lock': turned on. */ on?: boolean; call?: CallRecord; /** k 'thread': which one. */ th?: string }
 /** A side conversation in a chat: started from a message (`root`), or on its own (like a topic). */
 export type Thread = { id: string; name: string; root?: string; by: string; ts: number; v: number }
 export type Poll = { q: string; o: string[]; multi?: boolean }
+/** Several photos and videos sent together: which album, and the place in it. Each is still its own message. */
+export type Album = { id: string; i: number }
+export type StickerPack = { name: string; s: Att[] }
+export const MAX_ALBUM = 10
+export const MAX_PACK = 60
 export type LinkPreview = { url: string; title?: string; desc?: string; site?: string; img?: string }
 // ---------- bots ----------
 /** A button under a bot's message: `d` goes back to the bot when tapped; `u` opens a link instead. */
@@ -97,6 +102,10 @@ export type Msg = {
   /** View-once photo: the file, until it's opened (then `true`, and the file and its key are gone). Kept apart
    *  from `att`, so nothing that saves, forwards, backs up or lists files can touch it. */
   once?: Att | true
+  alb?: Album
+  pack?: StickerPack
+  /** Starred by us (only our devices know). */
+  star?: true
 }
 /** A message to send later. It waits here, on the device it was written on. */
 export type Later = { id: string; at: number; text: string; opts: SendOpts }
@@ -137,9 +146,9 @@ export type Chat = {
   links?: GroupLink[]
   asks?: Ask[]
 }
-export type Person = { username?: string | null; name?: string; avatar?: string; sent?: number; /** Their sealed-sender access key. */ ak?: string; /** Their sealed-sender wrap key (never sent to the server), and which of their devices open wrapped messages. */ wk?: string; wd?: number[]; /** Devices that understand upgraded groups. */ gd?: number[]; /** Safety number confirmed in person. */ verified?: boolean; /** A bot, and what it offers. */ bot?: BotInfo; /** Their devices the server says were unlinked (ids aren't reused): sealed messages from one are refused. */ gone?: number[] }
+export type Person = { username?: string | null; name?: string; /** Our own name for them, and a note: only our devices know. */ nick?: string; note?: string; noted?: number; avatar?: string; sent?: number; /** Their sealed-sender access key. */ ak?: string; /** Their sealed-sender wrap key (never sent to the server), and which of their devices open wrapped messages. */ wk?: string; wd?: number[]; /** Devices that understand upgraded groups. */ gd?: number[]; /** Safety number confirmed in person. */ verified?: boolean; /** A bot, and what it offers. */ bot?: BotInfo; /** Their devices the server says were unlinked (ids aren't reused): sealed messages from one are refused. */ gone?: number[] }
 export type Profile = { name: string; avatar?: string; v: number; bot?: BotInfo }
-export const RELEASE = '0.10.0'
+export const RELEASE = '0.11.0'
 export type Settings = { seenRelease?: string; readReceipts: boolean; typing: boolean; sounds: boolean; theme: 'system' | 'light' | 'dark'; textSize: number; linkPreviews: boolean; relayCalls: boolean; autoLock: number; lockPrompted?: boolean; /** Encrypted chat backup to the server (main device; on unless turned off). */ backup?: boolean; /** With it, a copy of photos, voice messages, stickers and GIFs (off unless turned on). */ backupMedia?: boolean; /** Web: notifications through the browser's push service while Fog is closed (off unless turned on). */ webPush?: boolean; /** Desktop app: native notifications. */ notifications?: boolean; /** Show the sender and text in notifications (off: just "New message"). */ previews?: boolean; /** Desktop layout: chat list width, or folded to an avatar rail. */ sidebar?: number; sidebarCollapsed?: boolean }
 export type State = {
   localDeletionFailed?: boolean
@@ -183,10 +192,10 @@ export type Shared = { id: number; text?: string | null; files: { name: string; 
 export type DeviceInfo = { id: number; name: string | null; created: number; seen: number; ready: boolean; /** Has the recovery phrase and manages the others. */ main: boolean }
 
 // Wire form of an attachment pointer (inside the encryption).
-type WireAtt = Omit<Att, 'lid'>
+type WireAtt = Omit<Att, 'lid' | 'off' | 'pack'>
 // Payloads inside the encryption. The server never sees these. `g` scopes a payload to a group.
 type Payload = (
-  | { t: 'text'; id: string; text: string; ts: number; reply?: string; att?: WireAtt; /** A view-once photo. Older apps only show `text`, which says so. */ once?: WireAtt; fwd?: boolean; ttl?: number; men?: string[]; poll?: Poll; link?: LinkPreview; md?: 1; kb?: Row[]; card?: Card; live?: 1; quiet?: 1; /** Sent to one group member only (to our devices: which one). */ only?: 1 | string; th?: string }
+  | { t: 'text'; id: string; text: string; ts: number; reply?: string; att?: WireAtt; /** A view-once photo. Older apps only show `text`, which says so. */ once?: WireAtt; alb?: Album; /** A sticker pack. Older apps only show `text`. */ pack?: { name: string; s: WireAtt[] }; fwd?: boolean; ttl?: number; men?: string[]; poll?: Poll; link?: LinkPreview; md?: 1; kb?: Row[]; card?: Card; live?: 1; quiet?: 1; /** Sent to one group member only (to our devices: which one). */ only?: 1 | string; th?: string }
   | { t: 'vote'; id: string; c: number[] }
   /** `to`: only that device of the recipient acts on it. 'elsewhere': answered or declined on another of our devices. */
   /** 'screen': the sender started (`on`) or stopped sharing their screen, so the other side shows it whole.
@@ -242,6 +251,9 @@ type Payload = (
   | { t: 'links'; chat: string; links: GroupLink[]; done?: string }
   | { t: 'joins'; joins: Join[] }
   | { t: 'folders'; folders: Folder[]; at: number }
+  | { t: 'star'; chat: string; id: string; on: boolean }
+  /** Our own name for someone and our note about them. */
+  | { t: 'note'; id: string; nick?: string; note?: string; at: number }
   | { t: 'chatmeta'; chat: string; pinned?: boolean; muted?: number; alerts?: GroupAlerts; archived?: boolean; accepted?: boolean; deleted?: boolean }
 ) & { /** The sender's copy of the username log (directory.ts). */ kt?: KtHead; g?: string; /** Sender's view of the group: version + fingerprint. */ gv?: number; gh?: string }
 
@@ -253,7 +265,7 @@ export const searchTerms = (q: string) => fold(q).split(/\s+/).filter(Boolean)
 /** Does a message match? Looks at its text, file name, link title and poll. */
 export function msgMatches(m: Msg, terms: string[]) {
   if (m.sys || !terms.length) return false
-  const hay = fold([m.text, m.att?.name, m.link?.title, m.link?.site, m.poll?.q, ...(m.poll?.o ?? [])].filter(Boolean).join(' '))
+  const hay = fold([m.text, m.att?.name, m.pack?.name, m.link?.title, m.link?.site, m.poll?.q, ...(m.poll?.o ?? [])].filter(Boolean).join(' '))
   return terms.every((t) => hay.includes(t))
 }
 
@@ -329,8 +341,8 @@ export const TIMERS = [0, 30, 300, 3600, 86400, 604800]
 export const timerLabel = (s = 0) => (!s ? tr('Off') : s < 60 ? tr('{n} seconds', { n: s }) : s < 3600 ? trn(s / 60, '1 minute', '{n} minutes') : s < 86400 ? trn(s / 3600, '1 hour', '{n} hours') : s < 604800 ? trn(s / 86400, '1 day', '{n} days') : tr('1 week'))
 
 export const shortId = (id: string) => `${id.slice(0, 6)}…${id.slice(-4)}`
-/** Display name for a person: their shared name, else @username, else a short id. */
-export const personName = (id: string, p = state.people[id]) => (id === state.me?.id ? tr('You') : p?.name || (p?.username ? `@${p.username}` : shortId(id)))
+/** Display name for a person: our own name for them, else their shared name, else @username, else a short id. */
+export const personName = (id: string, p = state.people[id]) => (id === state.me?.id ? tr('You') : p?.nick || p?.name || (p?.username ? `@${p.username}` : shortId(id)))
 export const chatTitle = (c: Chat, p?: Person) => (c.id === SAVED ? tr('Saved Messages') : c.id === GUIDE ? tr('Fog Guide') : c.recovering ? tr('Updating group') : c.group ? c.name || tr('Group') : personName(c.id, p ?? state.people[c.id]))
 export const chatAvatar = (c: Chat, p?: Person) => (c.id === GUIDE ? GUIDE_AVATAR : c.group ? c.avatar : (p ?? state.people[c.id])?.avatar)
 export const others = (c: Chat) => (isLocalChat(c.id) ? [] : c.group ? activeMembers(c.group).filter((m) => m !== state.me?.id) : [c.id])
@@ -1500,6 +1512,7 @@ type Archive = { v: 1; chats: Record<string, Chat>; people: Record<string, Perso
 const pipe = async (data: Uint8Array, t: CompressionStream | DecompressionStream) => new Uint8Array(await new Response(new Blob([bytes(data)]).stream().pipeThrough(t)).arrayBuffer())
 
 /** A copy of the history never holds the way to a view-once photo. */
+const forCopy = (m: Msg): Msg => withoutOnce(m.att?.off ? { ...m, att: { ...m.att, off: undefined } } : m)
 const withoutOnce = (m: Msg): Msg => (!m.once || m.once === true ? m : { ...m, once: m.mine ? { ...m.once, id: undefined, key: undefined } : true })
 
 /** Our chat history as JSON (gzipped where the browser can). */
@@ -1507,7 +1520,7 @@ async function packArchive(withProfile = false) {
   // Attachments travel as their encrypted pointers (re-downloaded while the server keeps them);
   // unsent messages stay behind so the new device doesn't send them a second time.
   const chats = Object.fromEntries(
-    Object.entries(state.chats).map(([id, c]) => [id, { ...c, typing: undefined, draft: undefined, later: undefined, messages: c.messages.filter((m) => !(m.mine && (m.status === 'sending' || m.status === 'failed'))).map(withoutOnce) }]),
+    Object.entries(state.chats).map(([id, c]) => [id, { ...c, typing: undefined, draft: undefined, later: undefined, messages: c.messages.filter((m) => !(m.mine && (m.status === 'sending' || m.status === 'failed'))).map(forCopy) }]),
   )
   const archive: Archive = { v: 1, chats, people: state.people, stickers: state.stickers, gifs: state.gifs, blocked: state.blocked, profile: withProfile ? state.profile : undefined, kept: Object.keys(kept).length ? kept : undefined, folders: state.folders.length ? state.folders : undefined }
   const json = te.encode(JSON.stringify(archive))
@@ -1745,6 +1758,9 @@ async function restoreBackup() {
   toast(trn(n, 'Restored 1 chat from your backup', 'Restored {n} chats from your backup'))
 }
 
+/** What this device knows wins, except that our own names and notes may only be in the copy. */
+const mergePeople = (old: State['people'], here: State['people']) =>
+  ({ ...old, ...Object.fromEntries(Object.entries(here).map(([id, p]) => [id, (p.noted ?? 0) >= (old[id]?.noted ?? 0) ? p : { ...p, nick: old[id].nick, note: old[id].note, noted: old[id].noted }])) })
 async function mergeArchive(a: Archive) {
   // Anything that arrived here while the history was on its way wins.
   const chats = { ...a.chats }
@@ -1754,7 +1770,7 @@ async function mergeArchive(a: Archive) {
   }
   Object.keys(chats).forEach((id) => dirty.add(id))
   if (a.kept) await kv('kept', (kept = { ...a.kept, ...kept }))
-  set({ chats, people: { ...a.people, ...state.people }, stickers: a.stickers ?? [], gifs: a.gifs ?? [], blocked: a.blocked ?? [] })
+  set({ chats, people: mergePeople(a.people, state.people), stickers: a.stickers ?? [], gifs: a.gifs ?? [], blocked: a.blocked ?? [] })
   if (a.folders && !state.folders.length) await keepFolders(readFolders(a.folders), Date.now())
   await findRetiredGroups()
   recoverGroups()
@@ -2220,7 +2236,8 @@ async function shareProfile(peer: string, openOk = false) {
   return send
 }
 
-const wire = ({ lid: _, ...a }: Att): WireAtt => a
+const wire = ({ lid: _, off: _o, pack: _p, ...a }: Att): WireAtt => a
+const wirePack = (p?: StickerPack) => p && { name: p.name, s: p.s.map(wire) }
 
 // ---------- files the server has deleted (45 days after upload) ----------
 /** Point everything here that uses this file at a newer upload of it. */
@@ -2292,9 +2309,13 @@ function answerNeed(r: MediaRef) {
   }).catch((e) => console.warn("couldn't send a file to our other device", e))
 }
 
-export type SendOpts = { reply?: string; att?: Att; fwd?: boolean; men?: string[]; poll?: Poll; link?: LinkPreview; md?: boolean; kb?: Row[]; card?: Card; live?: boolean; quiet?: boolean; only?: string; th?: string; /** `att` is a photo to be seen once. */ once?: boolean }
+export type SendOpts = { reply?: string; att?: Att; fwd?: boolean; men?: string[]; poll?: Poll; link?: LinkPreview; md?: boolean; kb?: Row[]; card?: Card; live?: boolean; quiet?: boolean; only?: string; th?: string; /** `att` is a photo to be seen once. */ once?: boolean; alb?: Album; pack?: StickerPack }
+const inAlbum = (a?: Att) => a?.kind === 'photo' || a?.kind === 'video'
+/** Whether we may write in this chat (some groups are for admins only). */
+export const canWrite = (chat: string) => canPost(state.chats[chat]?.group, state.me!.id)
 /** Send a message. Resolves (with its id) once it's sent, or has failed: see its status. */
 export async function sendMessage(chat: string, text: string, opts: SendOpts = {}) {
+  if (!canWrite(chat)) return toast(tr('Only admins can write in this group')), ''
   const ttl = state.chats[chat]?.timer || undefined
   const now = Date.now()
   const m: Msg = { id: msgId(), mine: true, text, ts: now, status: 'sending', reply: opts.reply, att: opts.once ? undefined : opts.att, once: opts.once ? opts.att : undefined, fwd: opts.fwd, ttl, exp: ttl ? now + ttl * 1000 : undefined, men: opts.men?.length ? opts.men : undefined, poll: opts.poll, link: opts.link }
@@ -2304,7 +2325,7 @@ export async function sendMessage(chat: string, text: string, opts: SendOpts = {
     m.pending = m.audience
     m.groupVersion = c.group.v
   }
-  for (const k of ['md', 'kb', 'card', 'live', 'quiet', 'only', 'th'] as const) if (opts[k]) Object.assign(m, { [k]: opts[k] })
+  for (const k of ['md', 'kb', 'card', 'live', 'quiet', 'only', 'th', 'alb', 'pack'] as const) if (opts[k]) Object.assign(m, { [k]: opts[k] })
   setChat(chat, (c) => ({ ...c, request: undefined, messages: [...c.messages, m] }))
   saveChatsSoon()
   await push(chat, m)
@@ -2313,8 +2334,11 @@ export async function sendMessage(chat: string, text: string, opts: SendOpts = {
 /** The bot fields of a message, as they go on the wire. */
 const botWire = (m: Msg) => ({ md: m.md ? 1 : undefined, kb: m.kb, card: m.card, live: m.live ? 1 : undefined, quiet: m.quiet ? 1 : undefined, th: m.th }) as const
 
-/** Attach files: each becomes its own message (caption goes on the first). */
+/** Attach files: each becomes its own message (caption goes on the first). Photos and videos show together, up to ten in an album. */
 export async function sendFiles(chat: string, files: File[], opts: { caption?: string; reply?: string; asFile?: boolean; th?: string; quiet?: boolean; once?: boolean; /** Send it then instead. */ at?: number } = {}) {
+  const visual = files.filter((f) => /^(image|video)\//.test(f.type)).length > 1 && !opts.asFile && !opts.once
+  const albums = files.map(() => crypto.randomUUID())
+  let nth = 0
   for (const [i, f] of files.entries()) {
     if (f.size > MAX_FILE) {
       toast(tr('{name} is over 2 GB', { name: f.name }))
@@ -2322,12 +2346,13 @@ export async function sendFiles(chat: string, files: File[], opts: { caption?: s
     }
     try {
       const att = await prepare(f, opts.asFile)
+      const alb = visual && inAlbum(att) ? { id: albums[Math.floor(nth / MAX_ALBUM)], i: nth++ % MAX_ALBUM } : undefined
       if (opts.once) {
         if (att.kind !== 'photo') throw (dropLocal(att.lid), new Error('not a photo'))
         Object.assign(att, { thumb: undefined, name: 'photo' })
       }
       const text = i === 0 ? opts.caption ?? '' : ''
-      const o: SendOpts = { att, reply: i === 0 ? opts.reply : undefined, th: opts.th, quiet: opts.quiet, once: opts.once }
+      const o: SendOpts = { att, alb, reply: i === 0 ? opts.reply : undefined, th: opts.th, quiet: opts.quiet, once: opts.once }
       // Don't wait for the upload: every file shows up immediately with its own progress.
       if (opts.at) sendLater(chat, text, opts.at, o)
       else void sendMessage(chat, text, o)
@@ -2359,6 +2384,7 @@ export function moveLater(chat: string, id: string, at: number) {
   if (l) sendLater(chat, l.text, at, l.opts)
 }
 export function sendLaterNow(chat: string, id: string) {
+  if (!canWrite(chat)) return toast(tr('Only admins can write in this group')) // it stays in the list
   const l = takeLater(chat, id)
   // Taken from the list and added to the chat before anything is saved: never lost, never sent twice.
   if (l) void sendMessage(chat, l.text, l.opts)
@@ -2370,7 +2396,7 @@ export function dropLater(chat: string, id: string) {
 function sendDue() {
   if (state.conn !== 'online' || state.phase !== 'app' || state.sync || unlinkedNow) return
   for (const c of Object.values(state.chats)) {
-    if (!c.later || c.request || c.recovering || c.group?.left || isBlocked(c.id)) continue
+    if (!c.later || c.request || c.recovering || c.group?.left || isBlocked(c.id) || !canWrite(c.id)) continue
     for (const l of c.later) if (l.at <= Date.now()) sendLaterNow(c.id, l.id)
   }
 }
@@ -2396,7 +2422,7 @@ export async function openOnce(chat: string, id: string): Promise<string | null>
 }
 
 function textPayload(m: Msg, att = m.att): Extract<Payload, { t: 'text' }> {
-  return { t: 'text', id: m.id, text: m.once ? tr('View-once photo. Update Fog to see it.') : m.text, once: m.once && m.once !== true ? wire(m.once) : undefined, ts: m.ts, reply: m.reply, fwd: m.fwd, att: att && wire(att), ttl: m.ttl, men: m.men, poll: m.poll, link: m.link, ...botWire(m) }
+  return { t: 'text', id: m.id, text: m.once ? tr('View-once photo. Update Fog to see it.') : m.pack ? tr('Sticker pack “{name}”. Update Fog to add it.', { name: m.pack.name }) : m.text, alb: m.alb, pack: wirePack(m.pack), once: m.once && m.once !== true ? wire(m.once) : undefined, ts: m.ts, reply: m.reply, fwd: m.fwd, att: att && wire(att), ttl: m.ttl, men: m.men, poll: m.poll, link: m.link, ...botWire(m) }
 }
 
 const sending = new Map<string, Promise<void>>()
@@ -2446,14 +2472,19 @@ async function sendAttempt(chat: string, m: Msg, openOk: boolean) {
       att = await upload(att, (size) => rpc({ t: 'upload', size }).then((r) => r.id))
       patchMsg(chat, m.id, { att })
     } else if (att) att = await renew(att)
+    if (m.pack) {
+      const s = [...m.pack.s]
+      for (let i = 0; i < s.length; i += 6) s.splice(i, 6, ...(await Promise.all(s.slice(i, i + 6).map((a) => renew(a).catch(() => a)))))
+      patchMsg(chat, m.id, { pack: { ...m.pack, s } })
+    }
     const c = state.chats[chat]
     const current = findMessage(chat, m.id)
     if (!current || (current.exp && current.exp <= Date.now())) return
-    if (group && (!c?.group || c.group.left || c.request || !audience(current))) throw new Error('Missing original recipients')
+    if (group && (!c?.group || c.group.left || c.request || !audience(current) || !canWrite(chat))) throw new Error('Missing original recipients')
     if (c && !group && !isLocalChat(chat)) await shareProfile(chat, openOk)
     if (chat === SAVED) {
       // Other devices are the only recipients, so a dropped connection needs a retry.
-      await deliver(acct!.id, { t: 'sent', chat, p: { t: 'text', id: m.id, text: m.text, ts: m.ts, reply: m.reply, att: att && wire(att) } })
+      await deliver(acct!.id, { t: 'sent', chat, p: { t: 'text', id: m.id, text: m.text, ts: m.ts, reply: m.reply, att: att && wire(att), alb: m.alb, pack: wirePack(current.pack) } })
       return patchMsg(chat, m.id, { status: 'sent' })
     }
     const p = textPayload(current, att)
@@ -2544,9 +2575,41 @@ export async function addSticker(file: File) {
 /** Save a received sticker or photo to your stickers (reuses the uploaded blob). */
 export function saveSticker(att: Att) {
   if (state.stickers.some((s) => s.id === att.id)) return toast(tr('Already in your stickers'))
-  set({ stickers: [{ ...att, kind: 'sticker' }, ...state.stickers] })
+  set({ stickers: [{ ...att, off: undefined, kind: 'sticker' }, ...state.stickers] })
   saveStickers()
   toast(tr('Saved to your stickers'))
+}
+// ---------- sticker packs ----------
+// A pack is a name on some of our stickers. Sharing one sends all their files' keys in a single message.
+const packName = (name: string) => {
+  const base = name.trim().slice(0, 40) || tr('Stickers')
+  let free = base
+  for (let n = 2; state.stickers.some((s) => s.pack === free); n++) free = `${base} ${n}`
+  return free
+}
+/** Put some of our stickers together under a name (which gets a number if it's taken). */
+export function makePack(name: string, lids: string[]) {
+  const pack = packName(name)
+  set({ stickers: state.stickers.map((s) => (lids.includes(s.lid) ? { ...s, pack } : s)) })
+  saveStickers()
+}
+export const sendPack = (chat: string, name: string, opts: SendOpts = {}) =>
+  sendMessage(chat, '', { ...opts, pack: { name, s: state.stickers.filter((s) => s.pack === name && s.id).slice(0, MAX_PACK).map(({ thumb: _, pack: _p, ...s }) => s) } })
+/** The stickers of a pack that aren't among ours yet. */
+export const packRest = (p: StickerPack, ours = state.stickers) => p.s.filter((a) => !ours.some((s) => s.id === a.id))
+export function addPack(p: StickerPack) {
+  const pack = packName(p.name)
+  const fresh = packRest(p).map((a) => ({ ...a, pack }))
+  set({ stickers: [...state.stickers, ...fresh] })
+  saveStickers()
+  fresh.forEach((a) => prefetchMedia(a)) // kept here from now on: the server deletes its copies after a while
+  toast(tr('Added “{name}” to your stickers', { name: pack }))
+}
+export function removePack(name: string) {
+  const gone = state.stickers.filter((s) => s.pack === name)
+  set({ stickers: state.stickers.filter((s) => s.pack !== name) })
+  saveStickers()
+  release(gone.map((s) => s.lid))
 }
 // Saved GIFs: sending one reuses its upload, like a sticker. Nothing goes to a GIF service.
 const saveGifs = () => kv('gifs', state.gifs)
@@ -2565,18 +2628,20 @@ export async function addGif(file: File) {
 /** Save a GIF someone sent to your GIFs. */
 export function saveGif(att: Att) {
   if (state.gifs.some((g) => g.id === att.id)) return toast(tr('Already in your GIFs'))
-  set({ gifs: [{ ...att, kind: 'photo' }, ...state.gifs] })
+  set({ gifs: [{ ...att, off: undefined, kind: 'photo' }, ...state.gifs] })
   saveGifs()
   toast(tr('Saved to your GIFs'))
 }
 export function removeGif(lid: string) {
   set({ gifs: state.gifs.filter((g) => g.lid !== lid) })
   saveGifs()
+  release([lid])
 }
 
 export function removeSticker(lid: string) {
   set({ stickers: state.stickers.filter((s) => s.lid !== lid) })
   saveStickers()
+  release([lid])
 }
 
 let ice: { at: number; servers: RTCIceServer[] } | null = null
@@ -2712,19 +2777,82 @@ function applyEdit(x: Msg, p: Extract<Payload, { t: 'edit' }>): Partial<Msg> {
   return patch
 }
 
-/** Drop a deleted message's local file unless another message (e.g. a forward) still uses it. */
-function releaseAtt(m?: Msg) {
-  if (m?.once && m.once !== true) dropLocal(m.once.lid)
-  const att = m?.att
-  if (!att) return
-  for (const c of Object.values(state.chats)) if (c.messages.some((m) => m.att?.lid === att.lid)) return
-  dropLocal(att.lid)
+/** Every file something here still uses: messages (e.g. a forward), scheduled ones, stickers and GIFs. */
+function* filesInUse(): Generator<string> {
+  for (const a of state.stickers) yield a.lid
+  for (const a of state.gifs) yield a.lid
+  for (const c of Object.values(state.chats)) {
+    for (const m of c.messages) {
+      if (m.att) yield m.att.lid
+      if (m.once && m.once !== true) yield m.once.lid
+      if (m.pack) for (const a of m.pack.s) yield a.lid
+    }
+    for (const l of c.later ?? []) {
+      if (l.opts.att) yield l.opts.att.lid
+      if (l.opts.pack) for (const a of l.opts.pack.s) yield a.lid
+    }
+  }
 }
+/** Drop local files, except those something else still uses. */
+function release(lids: string[]) {
+  if (!lids.length) return
+  const used = new Set(filesInUse())
+  for (const lid of lids) if (!used.has(lid)) dropLocal(lid)
+}
+/** Drop the local files of deleted messages. */
+function releaseAtt(ms: (Msg | undefined)[]) {
+  for (const m of ms) if (m?.once && m.once !== true) dropLocal(m.once.lid)
+  release(ms.flatMap((m) => [...(m?.att ? [m.att.lid] : []), ...(m?.pack?.s.map((a) => a.lid) ?? [])]))
+}
+
+// ---------- storage on this device ----------
+export const STORED = { photo: ['photo', 'sticker'], video: ['video', 'videonote'], audio: ['voice', 'audio'], file: ['file'] } as const
+export type StoredKind = keyof typeof STORED
+/** Kinds of files, and how many bytes of each are stored here. */
+export type Stored = Partial<Record<StoredKind, number>>
+const storedKind = (a: Att) => (Object.keys(STORED) as StoredKind[]).find((k) => (STORED[k] as readonly string[]).includes(a.kind))!
+/** A file that can be cleared: it's uploaded, and isn't one of our stickers or GIFs. */
+const clearable = (a: Att | undefined, keep: Set<string>): a is Att => !!a?.id && !keep.has(a.lid)
+const ours = () => new Set([...state.stickers, ...state.gifs].map((a) => a.lid))
+/** What the files on this device take up, by chat (a file in two chats counts in both, but once in `total`),
+ *  and files no message needs any more (deleted while they were still downloading, say). */
+export async function storageUse() {
+  const here = await storedFiles()
+  const keep = ours()
+  const chats: Record<string, Stored> = {}
+  const sizes = new Map<string, number>()
+  for (const c of Object.values(state.chats)) {
+    const seen = new Set<string>()
+    for (const { att } of c.messages) {
+      if (!clearable(att, keep) || !here.has(att.lid) || seen.has(att.lid)) continue
+      seen.add(att.lid)
+      sizes.set(att.lid, att.size)
+      const k = storedKind(att)
+      const use = (chats[c.id] ??= {})
+      use[k] = (use[k] ?? 0) + att.size
+    }
+  }
+  const library = [...state.stickers, ...state.gifs].reduce((n, a) => n + (here.has(a.lid) ? a.size : 0), 0)
+  const used = new Set(filesInUse())
+  return { chats, library, total: [...sizes.values()].reduce((a, b) => a + b, 0) + library, unused: [...here].filter((lid) => !used.has(lid) && !justStored.has(lid)) }
+}
+/** Delete a chat's files from this device. The messages stay, and a tap fetches a file again if it can still be had. */
+export async function clearStored(chat: string, kinds: StoredKind[]) {
+  const here = await storedFiles()
+  const keep = ours()
+  const gone = new Set((state.chats[chat]?.messages ?? []).flatMap(({ att }) => (clearable(att, keep) && here.has(att.lid) && kinds.includes(storedKind(att)) ? [att.lid] : [])))
+  if (!gone.size) return
+  for (const c of Object.values(state.chats))
+    if (c.messages.some((m) => m.att && gone.has(m.att.lid))) setMsgs(c.id, (ms) => ms.map((m) => (m.att && gone.has(m.att.lid) ? { ...m, att: { ...m.att, off: true } } : m)))
+  await serial(saveChats)
+  await Promise.all([...gone].map(dropLocal))
+}
+export const clearUnused = async () => void (await Promise.all((await storageUse()).unused.map(dropLocal)))
 
 export function deleteMessages(chat: string, ids: string[], everyone: boolean) {
   const gone = state.chats[chat]?.messages.filter((x) => ids.includes(x.id)) ?? []
   setMsgs(chat, (ms) => ms.filter((x) => !ids.includes(x.id)))
-  gone.forEach(releaseAtt)
+  releaseAtt(gone)
   if (everyone)
     for (const m of gone)
       if (m.mine && (m.status !== 'failed' || audience(m)?.length)) {
@@ -2738,7 +2866,13 @@ export function deleteMessages(chat: string, ids: string[], everyone: boolean) {
 export function forward(chat: string, ids: string[], targets: string[]) {
   const msgs = (state.chats[chat]?.messages ?? []).filter((m) => ids.includes(m.id) && !m.sys && !m.once)
   if (!msgs.length) return
-  for (const t of targets) for (const m of msgs) sendMessage(t, m.text, { att: m.att, fwd: true })
+  for (const t of targets) {
+    const albums = new Map<string, string>()
+    for (const m of msgs) {
+      if (m.alb && !albums.has(m.alb.id)) albums.set(m.alb.id, crypto.randomUUID())
+      sendMessage(t, m.text, { att: m.att, fwd: true, poll: m.poll, pack: m.pack, alb: m.alb && { id: albums.get(m.alb.id)!, i: m.alb.i } })
+    }
+  }
   toast(trn(targets.length, 'Forwarded to {chat}', 'Forwarded to {n} chats', { chat: chatTitle(state.chats[targets[0]]) }))
 }
 
@@ -2837,6 +2971,20 @@ export function setFolders(folders: Folder[]) {
   void keepFolders(readFolders(folders), at).catch(storageFull)
   mirror({ t: 'folders', folders: state.folders, at })
 }
+/** Star messages, or unstar them. */
+export function star(chat: string, ids: string[], on: boolean) {
+  setMsgs(chat, (ms) => ms.map((m) => (ids.includes(m.id) ? { ...m, star: on || undefined } : m)))
+  for (const id of ids) mirror({ t: 'star', chat, id, on })
+}
+export const starred = (chats = state.chats, only?: string) =>
+  Object.values(chats).filter((c) => !only || c.id === only).flatMap((chat) => chat.messages.filter((m) => m.star).map((m) => ({ chat, m }))).sort((a, b) => b.m.ts - a.m.ts)
+/** Our own name for someone, and a note about them. Nobody else is told. */
+export function setNote(id: string, nick: string, note: string) {
+  const at = Date.now()
+  keepNote(id, nick, note, at)
+  mirror({ t: 'note', id, nick: state.people[id]?.nick, note: state.people[id]?.note, at })
+}
+const keepNote = (id: string, nick: unknown, note: unknown, noted: number) => setPerson(id, { nick: str(nick, 64).trim() || undefined, note: str(note, 1000).trim() || undefined, noted })
 export function openSaved() {
   if (!state.chats[SAVED]) setChat(SAVED, (c) => c)
   saveChatsSoon()
@@ -2938,7 +3086,7 @@ async function forgetChat(c: Chat) {
   dirty.add(chat)
   set({ chats: rest, active: state.active === chat ? null : state.active })
   if (c.group) await releaseBroadcasts()
-  c.messages.forEach(releaseAtt)
+  releaseAtt(c.messages)
   c.later?.forEach((l) => l.opts.att && dropLocal(l.opts.att.lid))
 }
 
@@ -3120,6 +3268,8 @@ function groupEvents(c: Chat, group: Group, name: string, from: string, ts: numb
   if (cur.owner !== group.owner) change('transfer', [group.owner])
   if (name !== c.name) sys.push(sysMsg({ k: 'rename', by: from, name }, ts))
   if (avatar !== c.avatar) sys.push(sysMsg({ k: 'photo', by: from }, ts))
+  if (group.info?.desc !== cur.info?.desc) sys.push(sysMsg({ k: 'desc', by: from }, ts))
+  if (!!group.info?.lock !== !!cur.info?.lock) sys.push(sysMsg({ k: 'lock', by: from, on: !!group.info?.lock }, ts))
   return sys
 }
 
@@ -3136,6 +3286,7 @@ async function applyGroupChange(id: string, patch: GroupPatch, departed?: string
     if (!c?.group || (c.request && !removal)) throw new GroupError(tr('Join this group before changing it'))
     const { group, name, avatar, notice } = await signGroup(acct!, id, c, patch)
     await queueNotice(notice, [...group.members, ...c.group.members])
+    noteLock(c.group, group, Date.now())
     const sys = groupEvents(c, group, name, state.me!.id, Date.now(), avatar)
     if (c.group.members.length > PAIRWISE_LIMIT) await dropGroupKeys(id, inboxPage?.records)
     setChat(id, (chat) => ({ ...chat, name, avatar, group, awaiting: awaitingUpgrade(group, chat), messages: [...chat.messages, ...sys] }))
@@ -3341,6 +3492,7 @@ async function onGroup(from: string, p: GroupPacket, ts: number) {
   group.left = !members.includes(me) || group.departed
   group.invitedBy = rejoin ? from : cur.invitedBy
   carryMembership(cur, group)
+  noteLock(cur, group, ts)
   const sys = c.recovering ? [sysMsg({ k: 'upgrade', by: from }, ts)] : groupEvents(c, group, name, from, ts, avatar)
   setChat(id, (chat) => ({
     ...chat, name, avatar, group, recovering: undefined, awaiting: awaitingUpgrade(group, chat),
@@ -3470,6 +3622,17 @@ function readAtt(a: any): Att | undefined {
   }
 }
 
+const ALBUM = /^[0-9a-f-]{36}$/
+/** The album and sticker pack of a message from a peer (or another of our devices), checked. */
+function readParts(p: any, msg: Msg) {
+  if (inAlbum(msg.att) && ALBUM.test(p.alb?.id)) msg.alb = { id: p.alb.id, i: num(p.alb.i, 0, MAX_ALBUM - 1) }
+  if (!p.pack || typeof p.pack !== 'object' || !Array.isArray(p.pack.s) || bot?.message) return
+  const s = (p.pack.s as unknown[]).slice(0, MAX_PACK).map(readAtt).filter((a) => a && a.size <= MAX_STICKER && /^image\//.test(a.mime)).map((a): Att => ({ ...a!, kind: 'sticker', name: 'sticker', thumb: undefined }))
+  if (s.length) (msg.pack = { name: str(p.pack.name, 40).trim() || tr('Stickers'), s }), (msg.text = '')
+}
+// Photos can be saved as stickers whole, so this is above what a made one can be.
+const MAX_STICKER = 15_000_000
+
 // ---------- bots: what a peer may send, checked and capped like everything else ----------
 const COLOR = /^#[0-9a-fA-F]{6}$/
 const CMD = /^[a-z0-9_-]{1,32}$/
@@ -3583,6 +3746,7 @@ function onThread(chat: string, from: string, p: Extract<Payload, { t: 'thread' 
   const prefixOf = (who: string) => id.startsWith(`${who.slice(0, 16)}.`)
   // Started by whoever's id it carries; renamed by them (for a thread we were caught up on: whoever's id
   // prefix it has) or a group admin.
+  if (fresh && !sync && !canPost(c.group, from)) return
   if (fresh ? !sync && !prefixOf(from) : !manages(c.group, from) && (cur.by ? from !== cur.by : !prefixOf(from))) return
   const v = num(p.v, 1, 1e15)
   if (cur && v <= cur.v) return
@@ -3696,7 +3860,7 @@ export const answerSuggest = (chat: string, to: string, q: string, o: { l: strin
 export const attLabel = (a: Att) => ({ photo: tr('📷 Photo'), video: tr('🎬 Video'), voice: tr('🎤 Voice message'), audio: `🎵 ${a.name}`, file: `📎 ${a.name}`, sticker: tr('✨ Sticker'), videonote: tr('📹 Video message') })[a.kind]
 
 /** A message in a few words, for notifications and pins. */
-const msgLabel = (m: Msg) => (m.poll ? `📊 ${m.poll.q}` : m.text || (m.once ? tr('📷 View-once photo') : m.att ? attLabel(m.att) : ''))
+const msgLabel = (m: Msg) => (m.pack ? `✨ ${m.pack.name}` : m.poll ? `📊 ${m.poll.q}` : m.text || (m.once ? tr('📷 View-once photo') : m.att ? attLabel(m.att) : ''))
 
 let warnedFull = 0
 function storageFull() {
@@ -3867,6 +4031,7 @@ async function handleSync(m: Arrival, dev: number, p: Payload) {
       if (att) msg.att = att
       const once = readAtt(q.once)
       if (once) (msg.once = once), (msg.text = '')
+      readParts(q, msg)
       if (q.poll && typeof q.poll === 'object' && Array.isArray(q.poll.o)) msg.poll = { q: str(q.poll.q, 300), o: q.poll.o.map((x) => str(x, 100)).slice(0, 10), multi: !!q.poll.multi }
       if (q.link && typeof q.link === 'object' && /^https?:\/\//.test(str(q.link.url, 2048))) msg.link = { url: str(q.link.url, 2048), title: str(q.link.title, 200) || undefined, desc: str(q.link.desc, 300) || undefined, site: str(q.link.site, 80) || undefined, img: imgUrl(q.link.img, 120_000) }
       Object.assign(msg, readBotParts(q))
@@ -3891,7 +4056,7 @@ async function handleSync(m: Arrival, dev: number, p: Payload) {
     } else if (q.t === 'delete') {
       const gone = state.chats[chat]?.messages.find((x) => x.id === q.id && x.mine)
       setChat(chat, (c) => ({ ...c, messages: c.messages.filter((x) => !(x.mine && x.id === q.id)) }))
-      releaseAtt(gone)
+      releaseAtt([gone])
     } else if (q.t === 'vote' && Array.isArray(q.c)) {
       setChat(chat, (c) => ({ ...c, messages: c.messages.map((x) => (x.id === q.id && x.poll ? { ...x, votes: withVote(x.votes, 'me', q.c.map(Number).filter((i) => Number.isInteger(i) && i >= 0 && i < x.poll!.o.length)) } : x)) }))
     } else if (q.t === 'timer') {
@@ -3924,7 +4089,7 @@ async function handleSync(m: Arrival, dev: number, p: Payload) {
     const up = readAtt(p.att)
     if (!att || !up) return
     repoint(att.lid, up)
-    if (asked.has(att.lid)) prefetchMedia({ ...att, id: up.id, key: up.key, ch: up.ch }, ref.chat, ref.id)
+    if (asked.has(att.lid)) prefetchMedia({ ...att, off: undefined, id: up.id, key: up.key, ch: up.ch }, ref.chat, ref.id)
   } else if (p.t === 'read' && okChat(p.chat) && state.chats[p.chat]) {
     const at = Number(p.at) || m.ts
     const now = Date.now()
@@ -3964,7 +4129,7 @@ async function handleSync(m: Arrival, dev: number, p: Payload) {
     await saveMeta()
   } else if (p.t === 'opened' && okChat(p.chat)) {
     const m = findMessage(p.chat, p.id)
-    if (m?.once && !m.mine) releaseAtt(m), patchMsg(p.chat, m.id, { once: true })
+    if (m?.once && !m.mine) releaseAtt([m]), patchMsg(p.chat, m.id, { once: true })
   } else if (p.t === 'links' && okChat(p.chat) && state.chats[p.chat]?.group) {
     setChat(p.chat, (c) => ({ ...c, links: mergeLinks(c.links, p.links), asks: c.asks?.filter((a) => a.id !== p.done) }))
   } else if (p.t === 'joins') {
@@ -3972,6 +4137,11 @@ async function handleSync(m: Arrival, dev: number, p: Payload) {
   } else if (p.t === 'folders') {
     const at = Number(p.at)
     if (at > ((await kv<Folders>('folders'))?.at ?? 0)) await keepFolders(readFolders(p.folders), Math.min(at, Date.now()))
+  } else if (p.t === 'star' && okChat(p.chat) && state.chats[p.chat]) {
+    updateMessage(p.chat, p.id, (x) => ({ ...x, star: p.on === true || undefined }))
+  } else if (p.t === 'note' && typeof p.id === 'string' && ID_RE.test(p.id)) {
+    const at = Math.min(Number(p.at) || 0, Date.now())
+    if (at > (state.people[p.id]?.noted ?? 0)) keepNote(p.id, p.nick, p.note, at)
   } else if (p.t === 'chatmeta' && okChat(p.chat) && state.chats[p.chat]) {
     const chat = p.chat
     if (p.deleted) await forgetChat(state.chats[chat])
@@ -4088,6 +4258,7 @@ async function handlePayload(m: Arrival, from: string, dev: number, decoded: Pay
   const req = !known ? !inGroup : !!state.chats[chat].request
   if (p.t === 'text') {
     const id = str(p.id, 64)
+    if (inGroup && !canPost(state.chats[chat].group, from, { v: Number(p.gv) || undefined, ts: m.ts })) return // only admins write here
     if (id && (!inGroup || id.startsWith(`${from.slice(0, 16)}.`)) && !state.chats[chat]?.messages.some((x) => x.id === id) && !(req && requestFull(chat))) {
       const viewing = state.active === chat && document.visibilityState === 'visible'
       const msg: Msg = { id, mine: false, text: str(p.text, req ? REQ_TEXT : 65536), ts: Math.min(Number(p.ts) || m.ts, m.ts), seen: viewing }
@@ -4105,6 +4276,7 @@ async function handlePayload(m: Arrival, from: string, dev: number, decoded: Pay
       const once = readAtt(p.once)
       // (A bot can't open one: it gets the text older apps show.)
       if (once?.kind === 'photo' && !bot?.message) (msg.once = { ...once, thumb: undefined }), (msg.text = '')
+      readParts(p, msg)
       if (p.poll && typeof p.poll === 'object' && Array.isArray(p.poll.o)) {
         const o = p.poll.o.map((x) => str(x, 100).trim()).filter(Boolean).slice(0, 10)
         const q = str(p.poll.q, 300).trim()
@@ -4128,9 +4300,10 @@ async function handlePayload(m: Arrival, from: string, dev: number, decoded: Pay
       if (th) msg.th = th
       // "Only you can see this": in a group, a message sent to us alone.
       if (p.only && inGroup) msg.only = state.me!.id
-      if (msg.text || msg.att || msg.poll || msg.once) {
+      if (msg.text || msg.att || msg.poll || msg.once || msg.pack) {
         const c0 = state.chats[chat]
-        const alert = messageAlert(c0, msg)
+        // An album is one thing to be told about, not ten.
+        const alert = messageAlert(c0, msg) && !(msg.alb && c0?.messages.some((x) => x.from === msg.from && !x.mine && x.alb?.id === msg.alb!.id))
         setChat(chat, (c) => ({
           ...fresh(c),
           typing: undefined,
@@ -4194,7 +4367,7 @@ async function handlePayload(m: Arrival, from: string, dev: number, decoded: Pay
       unread: gone && !gone.seen ? Math.max(0, c.unread - 1) : c.unread,
       mentions: gone?.mentionsMe && !gone.seen ? Math.max(0, (c.mentions ?? 0) - 1) : c.mentions,
     }))
-    releaseAtt(gone)
+    releaseAtt([gone])
     bot?.deleted?.(chat, p.id, from)
   } else if (p.t === 'thread' && known) {
     onThread(chat, from, p, m.ts)
@@ -4269,6 +4442,7 @@ const queuedMedia = new Set<string>()
 let fetchingMedia = 0
 /** Automatic loads share a small queue. A tap still calls download() directly. */
 export function prefetchMedia(att: Att, chat?: string, id?: string) {
+  if (att.off) return void localUrl(att.lid) // cleared to free up space: only shown if it's been fetched again since
   if (queuedMedia.has(att.lid)) return
   queuedMedia.add(att.lid)
   mediaQueue.push({ chat, id, att })
@@ -4284,6 +4458,7 @@ function drainMedia() {
     }
     fetchingMedia++
     void download(att).catch(() => {}).finally(() => {
+      if (chat && id && !findMessage(chat, id)) release([att.lid]) // deleted meanwhile
       fetchingMedia--
       drainMedia()
     })
@@ -4366,7 +4541,7 @@ setInterval(() => {
     if (!c.messages.some((m) => m.exp && m.exp <= now)) continue
     const gone = c.messages.filter((m) => m.exp && m.exp <= now)
     setChat(c.id, (c) => ({ ...c, messages: c.messages.filter((m) => !(m.exp && m.exp <= now)), pins: c.pins?.filter((p) => !gone.some((g) => g.id === p)) }))
-    gone.forEach(releaseAtt)
+    releaseAtt(gone)
     saveChatsSoon()
   }
 }, 1000)

@@ -63,7 +63,7 @@ jobs:
         run: bun test directory.test.ts
       - name: Group permissions, offline delivery and Sender Keys
         working-directory: web
-        run: bun test groups.test.ts groupLinks.test.ts && bun groups.e2e.ts && bun groups.e2e.ts links
+        run: bun test groups.test.ts groupLinks.test.ts && bun groups.e2e.ts && bun groups.e2e.ts links && bun groups.e2e.ts extras
       - name: Translations keep their placeholders
         working-directory: web
         run: bun test locales.test.ts

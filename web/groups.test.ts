@@ -7,7 +7,7 @@ import { GroupOutbox, type GroupNotice } from './src/groupOutbox'
 import type { Chat, Msg, Sys } from './src/fog'
 import { alertMode, badgeCount, groupActivity, hasMention, messageAlert } from './src/chatPreferences'
 import { audience, canRetry, checkpoint, deliveryCount, eligible, msgStatus, outstanding, receipt, recipients, recipientStatus } from './src/delivery'
-import { canRepeatHandoff, compareGroup, currentLeave, MAX_GROUP, needsTransfer, readGroup, retirement, signedSnapshot, signGroup } from './src/groups'
+import { canPost, canRepeatHandoff, carryMembership, compareGroup, currentLeave, MAX_GROUP, needsTransfer, noteLock, readGroup, retirement, signedSnapshot, signGroup } from './src/groups'
 
 initSync({ module: await Bun.file(new URL('./src/core/fog_core_bg.wasm', import.meta.url)).arrayBuffer() })
 const [alice, bob, carol, dave] = Array.from({ length: 4 }, () => Account.create(new_mnemonic(), Date.now()))
@@ -397,4 +397,46 @@ test('Sender Keys persist per group and sending device, acknowledge individually
   expect(await kv('received-keys:' + id)).toBeDefined()
   await dropGroupKeys(id)
   expect(storage.size).toBe(0)
+})
+
+test('a description and an admins-only rule are signed, but apps that do not know them still accept the group', async () => {
+  const a = await create()
+  expect(a.notice.info).toBeUndefined()
+  const b = await signGroup(alice, id, a, { desc: '  Who cooks when  ', lock: true })
+  expect((await readGroup(alice.id, b.notice))?.group.info).toMatchObject({ desc: 'Who cooks when', lock: true })
+  // An app from before this checks the same text and signature as ever.
+  const { info, ...plain } = b.notice
+  expect((await readGroup(alice.id, plain))?.group.hash).toBe(b.group.hash)
+  // Nobody else can change either, or move them to another version of the group.
+  for (const forged of [{ ...info!, desc: 'Free money' }, { ...info!, lock: undefined }, { ...info!, sig: undefined }, { ...info!, desc: 'x'.repeat(501) }])
+    expect((await readGroup(alice.id, { ...b.notice, info: forged }))?.group.info).toBeUndefined()
+  const c = await signGroup(alice, id, b, { name: 'Dinner' })
+  expect(c.group.info).toMatchObject({ desc: 'Who cooks when', lock: true })
+  expect((await readGroup(alice.id, { ...c.notice, info }))?.group.info).toBeUndefined()
+  expect((await readGroup(alice.id, signedSnapshot(id, c.name, undefined, c.group)))?.group.info).toEqual(c.group.info)
+  // An admin with an older app leaves them out of a change: they stay, and the next change signs them again.
+  const old = (await readGroup(alice.id, { ...c.notice, info: undefined }))!.group
+  carryMembership(b.group, old)
+  expect(old.info).toEqual({ desc: 'Who cooks when', lock: true, sig: undefined })
+  expect(signedSnapshot(id, c.name, undefined, old).info).toBeUndefined()
+  const d = await signGroup(alice, id, { group: old, name: c.name }, { desc: '' })
+  expect((await readGroup(alice.id, d.notice))?.group.info).toMatchObject({ desc: undefined, lock: true })
+})
+
+test('only admins write in a locked group, except what was already on its way', async () => {
+  const a = await create()
+  const b = await signGroup(alice, id, a, { lock: true })
+  noteLock(a.group, b.group, 1000)
+  expect(canPost(a.group, bob.id)).toBeTrue()
+  expect(canPost(b.group, alice.id)).toBeTrue()
+  expect(canPost(b.group, bob.id)).toBeFalse()
+  expect(canPost(b.group, bob.id, { v: 1, ts: 2000 })).toBeTrue()
+  expect(canPost(b.group, bob.id, { v: 2, ts: 2000 })).toBeFalse()
+  expect(canPost(b.group, bob.id, { ts: 2000 })).toBeFalse()
+  expect(canPost(b.group, bob.id, { v: 1, ts: 61_001 })).toBeFalse()
+  const c = await signGroup(alice, id, b, { name: 'Dinner' })
+  noteLock(b.group, c.group, 90_000)
+  expect(c.group.locked).toEqual({ v: 2, at: 1000 })
+  const d = await signGroup(alice, id, c, { lock: false })
+  expect(canPost(d.group, bob.id)).toBeTrue()
 })

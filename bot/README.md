@@ -149,7 +149,7 @@ oldest are dropped. Chat history keeps the last 2,000 messages of each chat.
 { "text": "**Markdown** by default",
   "format": "markdown" | "plain",
   "reply_to": "message id",
-  "file_id": "…", "file_ids": ["…"],        // upload first; one file per message (the text goes on the first)
+  "file_id": "…", "file_ids": ["…"],        // upload first; one file per message (the text goes on the first; up to ten photos and videos show as an album)
   "buttons": [ Row ],
   "card": { "title": "Approval needed", "color": "#e0a030", "footer": "expires in 5 min" },
   "live": true,                              // still being written: stream into it with PATCH, then live:false
@@ -230,7 +230,7 @@ Answer within 15 minutes:
 | `GET /v1/chats` | Every chat: `{id, type, title, members?, owner?, admins?, left?, pinned?, unread, last}` |
 | `GET /v1/chats/{chat}` | One chat, with active group members (`User` + `is_bot`), the owner's ID and the list of admin IDs |
 | `POST /v1/groups` | `{name, members: [id or @username]}` creates a group the bot owns |
-| `PATCH /v1/chats/{chat}` | Owners and admins can send `{name?, add?, remove?}`. Only the owner can also set one of `promote`, `demote` or `transfer` per request. |
+| `PATCH /v1/chats/{chat}` | Owners and admins can send `{name?, description?, admins_only?, add?, remove?}`. With `admins_only`, only owners and admins can write in the group (sending there otherwise returns `403 admins_only`). Only the owner can also set one of `promote`, `demote` or `transfer` per request. |
 | `POST /v1/chats/{chat}/leave` | Leave a group (also one that has someone off the allowlist in it) |
 | `GET /v1/users/{id or @username}` | `User` |
 | `POST /v1/users/{id}/block` | Block someone |

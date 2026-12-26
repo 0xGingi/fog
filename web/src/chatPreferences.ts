@@ -32,7 +32,7 @@ export function badgeCount(c: Chat) {
 
 // Group administration is reconstructed from events this device actually
 // witnessed. No new retention store or history shared with new members.
-const management = new Set<Sys['k']>(['create', 'add', 'remove', 'leave', 'rename', 'photo', 'promote', 'demote', 'transfer', 'upgrade', 'fork', 'timer'])
+const management = new Set<Sys['k']>(['create', 'add', 'remove', 'leave', 'rename', 'photo', 'promote', 'demote', 'transfer', 'upgrade', 'fork', 'timer', 'desc', 'lock'])
 export function groupActivity(c: Chat) {
   return c.messages.filter((m) => m.sys && management.has(m.sys.k)).reverse()
 }

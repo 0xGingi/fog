@@ -10,7 +10,7 @@ import wasmPath from '../web/src/core/fog_core_bg.wasm' with { type: 'file' }
 
 import { hostedService, TERMS_VERSION } from '../web/src/hostedTerms'
 
-const VERSION = '0.10.0'
+const VERSION = '0.11.0'
 const USAGE = `fog-bot ${VERSION}: run a Fog account as a bot, with a local HTTP API.
 
   fog-bot init [--server URL] [--username NAME] [--name "Display name"] [--owner @you] [--restore]
@@ -383,7 +383,7 @@ function chatInfo(id: string) {
     id,
     type: group ? 'group' : 'dm',
     title: c ? fog.chatTitle(c) : fog.personName(id),
-    ...(group ? { owner: group.owner, admins: (group.admins ?? []).filter((m) => !group.gone?.includes(m) && allowed(m)), members: fog.activeMembers(group).filter(allowed).map(user), left: !!group.left } : {}),
+    ...(group ? { owner: group.owner, admins: (group.admins ?? []).filter((m) => !group.gone?.includes(m) && allowed(m)), members: fog.activeMembers(group).filter(allowed).map(user), left: !!group.left, ...(group.info?.desc ? { description: group.info.desc } : {}), admins_only: !!group.info?.lock } : {}),
     ...(pins?.length ? { pinned: pins } : {}),
   }
 }
@@ -804,6 +804,7 @@ async function settled(chat: string, id: string) {
   }
 }
 
+const onlyAdmins = () => new HttpError(403, 'admins_only', 'only admins can write in this group')
 async function send(chat: string, b: Body) {
   const text = typeof b.text === 'string' ? b.text : ''
   if (text.length > 65536) throw bad('text_too_long', 'text can be up to 65536 characters')
@@ -814,6 +815,9 @@ async function send(chat: string, b: Body) {
   if (!fog.getState().chats[chat]?.group) delete b.only_to
   if (b.only_to !== undefined && !allowed(String(b.only_to))) throw new HttpError(403, 'not_allowed', 'only_to must be on the bot\'s allowlist')
   if (b.thread_id && !fog.getState().chats[chat]?.threads?.[b.thread_id]) throw new HttpError(404, 'thread_not_found')
+  if (!fog.canWrite(chat)) throw onlyAdmins()
+  // Several photos or videos show as one album.
+  const album = atts.length > 1 && atts.every((a) => a.kind === 'photo' || a.kind === 'video') ? crypto.randomUUID() : ''
   const opts: import('../web/src/fog').SendOpts = {
     reply: b.reply_to,
     md: b.format !== 'plain',
@@ -830,7 +834,7 @@ async function send(chat: string, b: Body) {
   const markLive = () => opts.live && ids[0] && touchLive(chat, ids[0], true)
   // One attachment per message: the caption and buttons go on the first.
   for (const [i, att] of (atts.length ? atts : [undefined]).entries()) {
-    const id = await fog.sendMessage(chat, i === 0 ? text : '', i === 0 ? { ...opts, att } : { att, quiet: opts.quiet, only: opts.only, th: opts.th })
+    const id = await fog.sendMessage(chat, i === 0 ? text : '', { ...(i === 0 ? opts : { quiet: opts.quiet, only: opts.only, th: opts.th }), att, alb: album && i < fog.MAX_ALBUM ? { id: album, i } : undefined })
     ids.push(id)
   }
   markLive()
@@ -997,6 +1001,7 @@ const routes: Route[] = [
       const chat = await resolveChat(c)
       const b = await body(req)
       if (b.message_id) findMsg(chat, b.message_id)
+      if (!fog.canWrite(chat)) throw onlyAdmins()
       const id = await fog.createThread(chat, String(b.name ?? ''), b.message_id)
       return json({ thread: thread(chat, id) })
     },
@@ -1116,8 +1121,10 @@ const routes: Route[] = [
       const roles = (['promote', 'demote', 'transfer'] as const).filter((k) => b[k] !== undefined)
       if (roles.length > 1) throw bad('one_role_change')
       if (roles.length && me !== g.owner) throw new HttpError(403, 'not_owner', 'only the owner can change roles')
-      if (!chatAllowed(chat) && (!allowed(g.owner) || roles.length || b.add?.length || b.name !== undefined || !b.remove?.length)) throw new HttpError(403, 'not_allowed')
+      if (!chatAllowed(chat) && (!allowed(g.owner) || roles.length || b.add?.length || b.name !== undefined || b.description !== undefined || b.admins_only !== undefined || !b.remove?.length)) throw new HttpError(403, 'not_allowed')
       if (b.name !== undefined && (typeof b.name !== 'string' || !b.name.trim())) throw bad('name_required')
+      if (b.description !== undefined && (typeof b.description !== 'string' || b.description.length > fog.MAX_DESC)) throw bad('bad_description', `a description is a text of up to ${fog.MAX_DESC} characters`)
+      if (b.admins_only !== undefined && typeof b.admins_only !== 'boolean') throw bad('bad_admins_only', 'admins_only is true or false')
       const add = await groupUsers(b.add)
       const remove = await groupUsers(b.remove, g.members)
       if (!add.every(allowed)) throw new HttpError(403, 'not_allowed', 'new members must be on the allowlist')
@@ -1125,7 +1132,7 @@ const routes: Route[] = [
       const role = roles[0]
       const target = role && (await groupUsers([b[role]], g.members))[0]
       if (target && !allowed(target)) throw new HttpError(403, 'not_allowed')
-      await fog.updateGroup(chat, { name: typeof b.name === 'string' ? b.name : undefined, add, remove, ...(role && { [role]: target }) })
+      await fog.updateGroup(chat, { name: typeof b.name === 'string' ? b.name : undefined, desc: b.description, lock: b.admins_only, add, remove, ...(role && { [role]: target }) })
       accept(chat)
       noteChat(chat)
       return json(chatInfo(chat))

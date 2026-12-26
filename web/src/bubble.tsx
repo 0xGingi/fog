@@ -22,7 +22,7 @@ const plain = (t: string) => t.replace(/```/g, '').replace(/(^|[^\p{L}\p{N}])([*
 // Previews show a line or three, so only the start is cleaned up: the patterns above aren't linear on
 // a hostile 64 KB message, and the chat list renders this for every chat.
 const flat = (m: Msg) => (m.md ? mdPlain(m.text.slice(0, 600)) : plain(m.text.slice(0, 600))).replace(/\s*\n\s*/g, ' ')
-export const snippet = (m: Msg) => (m.sys ? sysText(m) : m.once ? tr('📷 View-once photo') : m.poll ? `📊 ${m.poll.q}` : m.att ? (m.text ? `${attLabel(m.att).split(' ')[0]} ${flat(m)}` : attLabel(m.att)) : flat(m))
+export const snippet = (m: Msg) => (m.sys ? sysText(m) : m.once ? tr('📷 View-once photo') : m.pack ? `✨ ${m.pack.name}` : m.poll ? `📊 ${m.poll.q}` : m.att ? (m.text ? `${attLabel(m.att).split(' ')[0]} ${flat(m)}` : attLabel(m.att)) : flat(m))
 
 export function sysText(m: Msg) {
   const s = m.sys!
@@ -49,6 +49,10 @@ export function sysText(m: Msg) {
     pin: you ? tr('You pinned “{name}”', { name }) : tr('{by} pinned “{name}”', { by, name }),
     call: s.call ? callText(s.call) : '',
     thread: you ? tr('You started a thread “{name}”', { name }) : tr('{by} started a thread “{name}”', { by, name }),
+    desc: you ? tr('You changed the group description') : tr('{by} changed the group description', { by }),
+    lock: s.on
+      ? you ? tr('You set the group so only admins can write') : tr('{by} set the group so only admins can write', { by })
+      : you ? tr('You let everyone write in the group') : tr('{by} let everyone write in the group', { by }),
     fork: tr('⚠️ Members received conflicting group updates. Check the member list with an admin.'),
   }[s.k]
 }
@@ -172,7 +176,7 @@ function Ring({ p, className = 'size-12' }: { p: number; className?: string }) {
   )
 }
 
-function MediaBox({ a, onOpen, meta, rounded, auto = true }: { a: Att; onOpen: () => void; meta?: ReactNode; rounded: string; auto?: boolean }) {
+function MediaBox({ a, onOpen, meta, rounded, auto = true, tile }: { a: Att; onOpen: () => void; meta?: ReactNode; rounded: string; auto?: boolean; /** Part of an album: as big as its place there. */ tile?: boolean }) {
   const url = useLocalUrl(a.lid)
   const t = useTransfer(a.lid)
   useEffect(() => {
@@ -182,15 +186,15 @@ function MediaBox({ a, onOpen, meta, rounded, auto = true }: { a: Att; onOpen: (
   const width = Math.max(180, Math.min(340, ratio * 360, a.w ?? 340))
   const video = a.kind === 'video'
   return (
-    <button onClick={onOpen} className={`relative block overflow-hidden bg-black/20 ${rounded}`} style={{ width, maxWidth: '100%', aspectRatio: `${Math.max(0.5, Math.min(2.4, ratio))}` }}>
+    <button onClick={onOpen} className={`relative block overflow-hidden bg-black/20 ${rounded} ${tile ? 'size-full' : ''}`} style={tile ? undefined : { width, maxWidth: '100%', aspectRatio: `${Math.max(0.5, Math.min(2.4, ratio))}` }}>
       {a.thumb && <img src={a.thumb} alt="" className={`absolute inset-0 size-full object-cover ${video ? '' : 'scale-110 blur-xl'}`} draggable={false} />}
       {url && !video && <img src={url} alt={tr('Photo')} className="fade-in absolute inset-0 size-full object-cover" draggable={false} />}
-      {(t || video) && (
+      {(t || video || (a.off && !url)) && (
         <span className="absolute inset-0 grid place-items-center">
-          <span className="grid size-14 place-items-center rounded-full bg-black/45 text-white backdrop-blur-sm">
+          <span className={`grid place-items-center rounded-full bg-black/45 text-white backdrop-blur-sm ${tile ? 'size-11' : 'size-14'}`}>
             {t && !t.err ? (
-              <Ring p={t.p} />
-            ) : t?.err ? (
+              <Ring p={t.p} className={tile ? 'size-9' : undefined} />
+            ) : t?.err || (a.off && !url) ? (
               <Icon name="download" />
             ) : (
               <svg viewBox="0 0 24 24" className="ml-1 size-7" fill="currentColor" aria-hidden>
@@ -340,8 +344,73 @@ function FileCard({ a, mine, onOpen }: { a: Att; mine: boolean; onOpen: () => vo
 }
 
 // ---------- bubble ----------
+/** How many photos go in each row of an album. */
+const albumRows = (n: number) => (n === 3 ? [1, 2] : [...Array([0, 2, 1][n % 3]).fill(2), ...Array(Math.max(0, Math.floor(n / 3) - (n % 3 === 1 ? 1 : 0))).fill(3)])
+function AlbumGrid({ ms, chat, auto, rounded, selecting, selected, onOpen }: { ms: Msg[]; chat: string; auto: boolean; rounded: string; selecting: boolean; selected: (id: string) => boolean; onOpen: (m: Msg) => void }) {
+  let next = 0
+  return (
+    <div className={`flex w-[320px] max-w-full flex-col gap-0.5 overflow-hidden ${rounded}`}>
+      {albumRows(ms.length).map((n, row) => (
+        <div key={row} className="flex gap-0.5" style={{ aspectRatio: n === 1 ? 1.6 : n }}>
+          {ms.slice(next, (next += n)).map((m) => (
+            <div key={m.id} data-tile={m.id} data-mid={m.id} className={`relative min-w-0 flex-1 transition ${selecting && selected(m.id) ? 'brightness-75' : ''}`}>
+              <MediaBox a={m.att!} auto={auto && m.att!.size < 15_000_000} tile rounded="rounded-none" onOpen={() => !selecting && onOpen(m)} />
+              {selecting && (
+                <span className={`pointer-events-none absolute top-1.5 right-1.5 grid size-6 place-items-center rounded-full border-2 ${selected(m.id) ? 'border-lamp bg-lamp text-lamp-ink' : 'border-white bg-black/30'}`}>
+                  {selected(m.id) && <Icon name="check" className="size-4" />}
+                </span>
+              )}
+              {!selecting && m.star && <Icon name="star" className="pointer-events-none absolute top-1.5 right-1.5 size-4 fill-white text-white drop-shadow" />}
+              {m.mine && m.status === 'failed' && fog.canRetry(fog.getState().chats[chat], m) && <span className="absolute top-1.5 left-1.5 rounded-full bg-danger px-2 py-0.5 text-xs font-semibold text-white">{tr('Not sent')}</span>}
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+// ---------- sticker packs ----------
+function PackCard({ m, mine, auto, selecting, meta }: { m: Msg; mine: boolean; auto: boolean; selecting: boolean; meta: ReactNode }) {
+  const p = m.pack!
+  const [open, setOpen] = useState(false)
+  const rest = useFog((s) => fog.packRest(p, s.stickers).length)
+  return (
+    <div className="w-64 max-w-full px-3 pt-2.5 pb-1.5">
+      <button onClick={() => !selecting && setOpen(true)} className="block w-full text-left">
+        <span className="line-clamp-2 font-semibold [overflow-wrap:anywhere]">{p.name}</span>
+        <span className="block text-[13px] opacity-70">{trn(p.s.length, 'Sticker pack · 1 sticker', 'Sticker pack · {n} stickers')}</span>
+        <span className="my-2 grid grid-cols-4 gap-1">
+          {p.s.slice(0, 8).map((a) => <span key={a.lid} className="grid aspect-square place-items-center"><Sticker a={a} size={50} auto={auto} /></span>)}
+        </span>
+      </button>
+      {!mine && !selecting && <Button kind="soft" className="h-9 w-full text-sm" onClick={() => (rest ? fog.addPack(p) : setOpen(true))}>{rest ? tr('Add to your stickers') : tr('In your stickers')}</Button>}
+      <div className="mt-1 flex justify-end">{meta}</div>
+      {open && createPortal(
+        <Dialog
+          title={p.name}
+          onClose={() => setOpen(false)}
+          actions={
+            <>
+              <Button kind="ghost" onClick={() => setOpen(false)}>{tr('Close')}</Button>
+              {rest > 0 && <Button onClick={() => (fog.addPack(p), setOpen(false))}>{tr('Add to your stickers')}</Button>}
+            </>
+          }
+        >
+          <div className="scroll-thin grid max-h-[50dvh] grid-cols-4 gap-2 overflow-y-auto">
+            {p.s.map((a) => <span key={a.lid} className="grid aspect-square place-items-center"><Sticker a={a} size={68} /></span>)}
+          </div>
+        </Dialog>,
+        document.body,
+      )}
+    </div>
+  )
+}
+
 export type BubbleProps = {
   m: Msg
+  /** Photos and videos sent together, in order, when there's more than one: `m` is the one with the caption. */
+  album?: Msg[]
   chat: Chat
   replied?: Msg
   joinPrev: boolean
@@ -350,42 +419,50 @@ export type BubbleProps = {
   flash: boolean
   lifted: boolean
   selecting: boolean
-  selected: boolean
-  onSelect: () => void
-  onMenu: (at: MenuAt, touch: boolean) => void
-  onReply: () => void
-  onOpenMedia: () => void
+  selected: (id: string) => boolean
+  onSelect: (ms: Msg[]) => void
+  onMenu: (at: MenuAt, touch: boolean, m: Msg) => void
+  onReply: (m: Msg) => void
+  onOpenMedia: (m: Msg) => void
   onOpenText: () => void
 }
 
 export function Bubble(props: BubbleProps) {
-  const { m, chat, replied, joinPrev, joinNext, fresh, flash, lifted, selecting, selected, onSelect, onMenu, onReply, onOpenMedia, onOpenText } = props
+  const { m, album, chat, replied, joinPrev, joinNext, fresh, flash, lifted, selecting, onSelect, onMenu, onReply, onOpenMedia, onOpenText } = props
   const people = useFog((s) => s.people)
-  const press = usePressMenu(onMenu)
+  const all = album ?? [m]
+  const selected = all.every((x) => props.selected(x.id))
+  // In an album, a press is about the photo under it.
+  const hit = useRef(m)
+  const aim = (e: { target: EventTarget }) => void (hit.current = album?.find((x) => x.id === (e.target as Element).closest?.<HTMLElement>('[data-tile]')?.dataset.tile) ?? m)
+  const press = usePressMenu((at, touch) => onMenu(at, touch, hit.current))
   const [dx, setDx] = useState(0)
   const swipe = useRef<{ x: number; y: number; on: boolean } | null>(null)
   const a = m.att
   // Media fetches itself as it scrolls into view, but not in a message request (that waits for a tap)
   // and not when it's big.
   const auto = !chat.request && (a?.size ?? 0) < 15_000_000
-  const big = (!a && !m.once && !m.reply && !m.fwd && !m.link && isEmojiOnly(m.text)) || (a?.kind === 'sticker' && !m.text && !m.reply)
+  const big = (!a && !m.once && !m.pack && !m.reply && !m.fwd && !m.link && isEmojiOnly(m.text)) || (a?.kind === 'sticker' && !m.text && !m.reply)
   const counts = new Map<string, number>()
-  for (const e of Object.values(m.re ?? {})) counts.set(e, (counts.get(e) ?? 0) + 1)
+  for (const x of all) for (const e of Object.values(x.re ?? {})) counts.set(e, (counts.get(e) ?? 0) + 1)
   // A photo/video with nothing else is shown as the media itself, shaped like a bubble (no fill, no tail).
   const mediaOnly = !!a && (a.kind === 'photo' || a.kind === 'video' || a.kind === 'videonote') && !m.text && !m.reply && !m.fwd && !(chat.group && !m.mine && !joinPrev) && !counts.size
   const tail = !joinNext && !big && !mediaOnly
   const online = useFog((s) => s.conn === 'online')
-  const status = m.mine ? msgStatus(chat, m, online) : undefined
-  const count = m.mine && m.audience?.length && m.status === 'failed' ? fog.deliveryCount(m) : null
+  // An album says how the photo that's furthest behind is doing.
+  const order = ['failed', 'upgrade', 'sending', 'sent', 'delivered', 'read']
+  const late = album && m.mine ? all.reduce((x, y) => (order.indexOf(msgStatus(chat, y, online) ?? 'sent') < order.indexOf(msgStatus(chat, x, online) ?? 'sent') ? y : x)) : m
+  const status = m.mine ? msgStatus(chat, late, online) : undefined
+  const count = m.mine && late.audience?.length && late.status === 'failed' ? fog.deliveryCount(late) : null
   const groupIn = !!chat.group && !m.mine
   const media = a && (a.kind === 'photo' || a.kind === 'video' || a.kind === 'videonote')
-  const myReaction = m.re?.me
   const [askOpen, setAskOpen] = useState(false)
 
   const handlers = selecting
-    ? { onClick: onSelect }
+    ? { onClick: (e: React.MouseEvent) => (aim(e), onSelect(album && (e.target as Element).closest('[data-tile]') ? [hit.current] : all)) }
     : {
         onPointerDown: (e: React.PointerEvent) => {
+          aim(e)
           press.onPointerDown(e)
           if (e.pointerType === 'touch') swipe.current = { x: e.clientX, y: e.clientY, on: false }
         },
@@ -399,7 +476,7 @@ export function Bubble(props: BubbleProps) {
         },
         onPointerUp: () => {
           press.onPointerUp()
-          if (swipe.current?.on && dx <= -56) (navigator.vibrate?.(8), onReply())
+          if (swipe.current?.on && dx <= -56) (navigator.vibrate?.(8), onReply(hit.current))
           swipe.current = null
           setDx(0)
         },
@@ -408,7 +485,7 @@ export function Bubble(props: BubbleProps) {
           swipe.current = null
           setDx(0)
         },
-        onContextMenu: press.onContextMenu,
+        onContextMenu: (e: React.MouseEvent) => (aim(e), press.onContextMenu(e)),
       }
 
   const shape = m.mine
@@ -420,16 +497,17 @@ export function Bubble(props: BubbleProps) {
       {m.ttl && <Icon name="timer" className="size-3.5" />}
       {m.quiet && m.mine && <span title={tr('Sent without sound')}><Icon name="bellOff" className="size-3.5" /><span className="sr-only">{tr('Sent without sound')}</span></span>}
       {m.only && <span title={tr("The sender says they sent this to you alone. Fog can't check what they sent anyone else.")}>{m.mine ? tr('private') : tr('to you')}</span>}
+      {!album && m.star && <span title={tr('Starred')}><Icon name="star" className="size-3.5 fill-current" /><span className="sr-only">{tr('Starred')}</span></span>}
       {m.edited && <span>{tr('edited')}</span>}
       {fmtTime(m.ts)}
       {count && count.total > 1 && <span aria-label={tr('Delivered to {delivered} of {total}', { delivered: count.delivered, total: count.total })}>{count.delivered}/{count.total}</span>}
       {m.mine && (status === 'upgrade' ? <span>{tr('Waiting for update')}</span> : status !== 'failed' ? (
         <Ticks status={status} read="text-tick" />
-      ) : online && fog.canRetry(chat, m) ? (
-        <button onClick={(e) => (e.stopPropagation(), m.sealFail ? setAskOpen(true) : void fog.retry(chat.id, m))} className="font-semibold text-danger underline" aria-label={tr('Retry sending')}>
+      ) : online && fog.canRetry(chat, late) ? (
+        <button onClick={(e) => (e.stopPropagation(), late.sealFail ? setAskOpen(true) : all.forEach((x) => x.status === 'failed' && void fog.retry(chat.id, x)))} className="font-semibold text-danger underline" aria-label={tr('Retry sending')}>
           {tr('Retry')}
         </button>
-      ) : <span>{count && count.total > 1 ? tr('{n} unsent', { n: fog.outstanding(m).length }) : tr('Not sent')}</span>)}
+      ) : <span>{count && count.total > 1 ? tr('{n} unsent', { n: fog.outstanding(late).length }) : tr('Not sent')}</span>)}
     </span>
   )
   const openFile = () => {
@@ -466,13 +544,19 @@ export function Bubble(props: BubbleProps) {
         {a && media && (
           <div className={m.reply || m.fwd || (groupIn && !joinPrev) ? 'px-1 pt-1' : ''}>
             {groupIn && !joinPrev && <p className={`truncate px-2 pt-0.5 pb-1 text-[13.5px] font-semibold ${nameColor(m.from!)}`}>{personName(m.from!, people[m.from!])}</p>}
-            {a.kind === 'videonote' ? (
+            {album ? (
+              <div className="relative">
+                <AlbumGrid ms={album} chat={chat.id} auto={!chat.request} selecting={selecting} selected={props.selected} onOpen={onOpenMedia}
+                  rounded={mediaOnly ? 'rounded-none' : `${m.reply || m.fwd || (groupIn && !joinPrev) ? 'rounded-[14px]' : 'rounded-[18px]'} ${m.text ? 'rounded-b-[6px]' : ''}`} />
+                {!m.text && <span className="pointer-events-none absolute right-2 bottom-2 rounded-full bg-black/45 px-2 py-0.5 backdrop-blur-sm [&_*]:!text-white [&_button]:pointer-events-auto">{meta}</span>}
+              </div>
+            ) : a.kind === 'videonote' ? (
               <VideoNote a={a} auto={auto} meta={m.text ? undefined : meta} rounded={mediaOnly ? 'rounded-none' : `${m.reply || m.fwd || (groupIn && !joinPrev) ? 'rounded-[14px]' : 'rounded-[18px]'} ${m.text ? 'rounded-b-[6px]' : ''}`} />
             ) : (
               <MediaBox
                 a={a}
                 auto={auto}
-                onOpen={selecting ? onSelect : onOpenMedia}
+                onOpen={() => !selecting && onOpenMedia(m)}
                 meta={m.text ? undefined : meta}
                 rounded={mediaOnly ? 'rounded-none' : `${m.reply || m.fwd || (groupIn && !joinPrev) ? 'rounded-[14px]' : 'rounded-[18px]'} ${m.text ? 'rounded-b-[6px]' : ''}`}
               />
@@ -480,11 +564,12 @@ export function Bubble(props: BubbleProps) {
           </div>
         )}
         {m.once && <Once m={m} chat={chat.id} meta={meta} selecting={selecting} />}
+        {m.pack && <PackCard m={m} mine={m.mine} auto={!chat.request} selecting={selecting} meta={meta} />}
         {m.poll && <PollView m={m} chat={chat} meta={meta} />}
         {m.link && !big && <LinkCard l={m.link} mine={m.mine} />}
         {a?.kind === 'voice' && <Voice a={a} mine={m.mine} meta={m.text ? null : meta} />}
         {a?.kind === 'audio' && <AudioCard a={a} mine={m.mine} />}
-        {a?.kind === 'file' && <FileCard a={a} mine={m.mine} onOpen={selecting ? onSelect : openFile} />}
+        {a?.kind === 'file' && <FileCard a={a} mine={m.mine} onOpen={() => !selecting && openFile()} />}
         {big ? (
           <div className="px-1">
             {a?.kind === 'sticker' ? <Sticker a={a} auto={auto} /> : <p className="text-[44px] leading-[1.15]">{m.text}</p>}
@@ -517,11 +602,13 @@ export function Bubble(props: BubbleProps) {
         {counts.size > 0 && (
           <div className={`flex flex-wrap gap-1 px-2 pb-1.5 ${big ? 'justify-end pt-1' : media && !m.text ? 'pt-1.5' : '-mt-0.5'}`}>
             {[...counts].map(([e, n]) => {
-              const mineR = myReaction === e
+              const at = all.find((x) => x.re?.me === e)
+              const mineR = !!at
+              const target = at ?? all.find((x) => Object.values(x.re ?? {}).includes(e))!
               return (
                 <button
                   key={e}
-                  onClick={(ev) => (ev.stopPropagation(), fog.react(chat.id, m.id, mineR ? null : e))}
+                  onClick={(ev) => (ev.stopPropagation(), fog.react(chat.id, target.id, mineR ? null : e))}
                   title={mineR ? tr('Remove your reaction') : tr('React')}
                   className={`pop flex h-7 items-center gap-1 rounded-full px-2 text-[15px] transition ${
                     mineR ? (m.mine ? 'bg-out-ink/15 ring-1 ring-out-ink/30' : 'bg-lamp/25 ring-1 ring-lamp/50') : m.mine ? 'bg-black/[0.08]' : 'bg-black/[0.06] dark:bg-white/10'
@@ -539,7 +626,7 @@ export function Bubble(props: BubbleProps) {
         <button
           onClick={(e) => {
             const r = e.currentTarget.getBoundingClientRect()
-            onMenu({ x: r.left, y: r.bottom + 4 }, false)
+            onMenu({ x: r.left, y: r.bottom + 4 }, false, m)
           }}
           aria-label={tr('Message actions')}
           className="mx-1 mb-1 grid size-8 shrink-0 place-items-center rounded-full text-muted opacity-0 transition group-hover:opacity-100 hover:bg-black/10 focus-visible:opacity-100 max-md:hidden"
@@ -556,14 +643,14 @@ export function Bubble(props: BubbleProps) {
               <Button kind="ghost" onClick={() => setAskOpen(false)}>
                 {tr("Don't send")}
               </Button>
-              <Button onClick={() => (setAskOpen(false), void fog.retry(chat.id, m, true))}>{tr('Send anyway')}</Button>
+              <Button onClick={() => (setAskOpen(false), all.forEach((x) => x.sealFail && void fog.retry(chat.id, x, true)))}>{tr('Send anyway')}</Button>
             </>
           }
         >
           <p className="text-[15px] text-muted">
             {tr("Fog normally sends messages so the server can't see who they're from. The server refused to deliver this one that way. That happens when the other person changed their privacy key or blocked you, but a server could also do it on purpose to find out who's writing to whom.")}
           </p>
-          {!!m.sealed?.length && <p className="mt-2 text-[15px] font-medium text-ink">{tr('Applies to {names}.', { names: m.sealed.map((p) => personName(p)).join(', ') })}</p>}
+          {!!late.sealed?.length && <p className="mt-2 text-[15px] font-medium text-ink">{tr('Applies to {names}.', { names: late.sealed.map((p) => personName(p)).join(', ') })}</p>}
           <p className="mt-2 text-[15px] text-muted">{tr('Sending anyway lets the server see this message is from you. Its contents stay end-to-end encrypted.')}</p>
         </Dialog>
       )}

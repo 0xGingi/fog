@@ -26,6 +26,10 @@ export type Att = {
   wave?: number[]
   /** Encrypted in chunks of this many bytes (big files; see `uploadChunked`). */
   ch?: number
+  /** Only on this device: cleared to free up space, so it's fetched again on a tap and not by itself. */
+  off?: boolean
+  /** Only on this device: the pack a saved sticker is in. */
+  pack?: string
 }
 export const MAX_FILE = 2 * 1024 ** 3
 /** Files above this go up in encrypted 4 MB chunks, and resume if the connection drops. */
@@ -64,7 +68,10 @@ export const useTransfer = (lid: string) =>
 const urls = new Map<string, string>()
 const ul = new Set<() => void>()
 export const localBlob = (lid: string) => kv<Blob>(`att:${lid}`)
+/** Stored since Fog was opened: a file about to be sent isn't in any message yet. */
+export const justStored = new Set<string>()
 export async function storeLocal(lid: string, blob: Blob) {
+  justStored.add(lid)
   await kv(`att:${lid}`, blob.type === safeType(blob.type) ? blob : new Blob([blob], { type: safeType(blob.type) }))
 }
 export async function localUrl(lid: string): Promise<string | null> {
@@ -85,8 +92,8 @@ export const useLocalUrl = (lid: string) =>
 export function dropLocal(lid: string) {
   const u = urls.get(lid)
   if (u) URL.revokeObjectURL(u)
-  urls.delete(lid)
-  kv(`att:${lid}`, null)
+  if (urls.delete(lid)) ul.forEach((l) => l())
+  return kv(`att:${lid}`, null)
 }
 
 // Only types we render inline get their real MIME on the object URL. Everything else is opaque bytes:
@@ -303,10 +310,8 @@ export function download(att: Att): Promise<string | null> {
     } catch {
       setT(att.lid, { p: 0, dir: 'down', err: true })
       return null
-    } finally {
-      inflight.delete(att.lid)
     }
-  })()
+  })().finally(() => inflight.delete(att.lid))
   inflight.set(att.lid, p)
   return p
 }

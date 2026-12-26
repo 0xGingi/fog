@@ -1,6 +1,7 @@
 // The conversation view: header, message list, composer (text, emoji, files, voice), dialogs.
 import { tr, trn } from './i18n'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { PhotoEditor } from './editor'
 import * as fog from './fog'
 import { hasMention } from './chatPreferences'
 import { chatAvatar, chatTitle, msgStatus, others, personName, SAVED, timerLabel, useFog, type Chat, type LinkPreview, type Msg, type Poll } from './fog'
@@ -137,10 +138,11 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
     requestAnimationFrame(() => scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' }))
     setMissed(0)
   }
-  const toggle = (mid: string) =>
+  const toggle = (ids: string[]) =>
     setSelected((s) => {
       const n = new Set(s)
-      n.has(mid) ? n.delete(mid) : n.add(mid)
+      const off = ids.every((x) => n.has(x))
+      for (const x of ids) off ? n.delete(x) : n.add(x)
       return n.size ? n : null
     })
   if (!chat) return null
@@ -149,6 +151,17 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
   const asking = chat.asks && !left ? fog.waitingToJoin(chat).length : 0
   const shown = msgs.slice(-limit)
   const hidden = msgs.length - shown.length
+  // Photos and videos sent together show as one, where the first of them is.
+  const albumKey = (m: Msg) => (m.alb && m.att ? `${m.mine ? '' : m.from} ${m.alb.id}` : m.id)
+  const albums = new Map<string, Msg[]>()
+  for (const m of shown) albums.set(albumKey(m), [...(albums.get(albumKey(m)) ?? []), m])
+  // (With several captions, each photo keeps its own bubble, so none goes unseen.)
+  const albumOf = (m: Msg) => albums.get(albumKey(m))!.filter((x, _, all) => x === m || all.filter((y) => y.text).length < 2)
+  const rows = shown.filter((m) => albumOf(m)[0] === m).map((first) => {
+    const ms = [...albumOf(first)].sort((a, b) => (a.alb?.i ?? 0) - (b.alb?.i ?? 0))
+    return { first, ms, m: ms.find((x) => x.text) ?? ms[0] }
+  })
+  const canWrite = !left && fog.canPost(chat.group, me!)
   const byId = (mid?: string) => (mid ? chat.messages.find((x) => x.id === mid) : undefined)
   const rootOf = (mid: string) => Object.values(chat.threads ?? {}).find((t) => t.root === mid)
   const sel = selected ? chat.messages.filter((m) => selected.has(m.id)) : []
@@ -175,13 +188,13 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
     <div
       className="chat-enter relative flex h-full flex-col bg-panel"
       onDragOver={(e) => {
-        if (!left && e.dataTransfer.types.includes('Files')) (e.preventDefault(), setDragging(true))
+        if (canWrite && e.dataTransfer.types.includes('Files')) (e.preventDefault(), setDragging(true))
       }}
       onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && setDragging(false)}
       onDrop={(e) => {
         e.preventDefault()
         setDragging(false)
-        if (e.dataTransfer.files.length && !left) setFiles([...e.dataTransfer.files])
+        if (e.dataTransfer.files.length && canWrite) setFiles([...e.dataTransfer.files])
       }}
     >
       {selected ? (
@@ -197,6 +210,7 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
               setSelected(null)
             }}
           />
+          {id !== fog.GUIDE && <IconButton icon="star" label={sel.every((m) => m.star) ? tr('Remove star') : tr('Star')} onClick={() => (fog.star(id, [...selected], !sel.every((m) => m.star)), setSelected(null))} />}
           <IconButton icon="forward" label={tr('Forward')} onClick={() => setForwarding([...selected])} />
           <IconButton icon="trash" label={tr('Delete')} onClick={() => setDeleting(sel)} className="hover:!text-danger" />
         </header>
@@ -333,19 +347,20 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
                 <Spinner className="size-5 text-muted" />
               </p>
             )}
-            {shown.map((m, i) => {
-              const prev = shown[i - 1]
-              const next = shown[i + 1]
+            {rows.map(({ m, ms }, i) => {
+              const prev = rows[i - 1]?.m
+              const next = rows[i + 1]?.m
+              const has = (id: string | null | undefined) => ms.some((x) => x.id === id)
               const sameDay = (a?: Msg) => a && new Date(a.ts).toDateString() === new Date(m.ts).toDateString()
               const near = (a?: Msg) => a && !a.sys && !m.sys && a.mine === m.mine && a.from === m.from && Math.abs(a.ts - m.ts) < 5 * 60e3 && sameDay(a)
               return (
-                <div key={m.id} className="flex flex-col">
+                <div key={ms.length > 1 ? m.alb!.id : m.id} className="flex flex-col">
                   {!sameDay(prev) && (
                     <span className="sticky top-2 z-[1] my-3 self-center rounded-full bg-black/25 px-3 py-1 text-[13px] font-medium text-white backdrop-blur-md dark:bg-white/10">
                       {dayLabel(m.ts)}
                     </span>
                   )}
-                  {m.id === firstUnread && (
+                  {has(firstUnread) && (
                     <div data-unread className="-mx-6 my-3 bg-black/10 py-1.5 text-center text-sm font-medium text-ink/70 dark:bg-white/[0.06]">
                       {tr('Unread messages')}
                     </div>
@@ -367,23 +382,24 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
                   ) : (
                     <Bubble
                       m={m}
+                      album={ms.length > 1 ? ms : undefined}
                       chat={chat}
-                      replied={byId(m.reply)}
-                      joinPrev={!!near(prev) && m.id !== firstUnread}
-                      joinNext={!!near(next) && next?.id !== firstUnread}
+                      replied={byId(ms.find((x) => x.reply)?.reply)}
+                      joinPrev={!!near(prev) && !has(firstUnread)}
+                      joinNext={!!near(next) && !rows[i + 1].ms.some((x) => x.id === firstUnread)}
                       fresh={!syncing && m.ts > mountedAt.current}
-                      flash={flash === m.id}
-                      lifted={menu?.touch === true && menu.m.id === m.id}
+                      flash={has(flash)}
+                      lifted={menu?.touch === true && has(menu.m.id)}
                       selecting={!!selected}
-                      selected={!!selected?.has(m.id)}
-                      onSelect={() => toggle(m.id)}
-                      onMenu={(at, touch) => setMenu({ at, m, touch, rect: touch ? scroller.current?.querySelector(`[data-mid="${CSS.escape(m.id)}"] [data-bubble]`)?.getBoundingClientRect() : undefined })}
-                      onReply={() => !left && (setEditing(null), setReply(m))}
-                      onOpenMedia={() => setViewing(m.id)}
+                      selected={(x) => !!selected?.has(x)}
+                      onSelect={(sel) => toggle(sel.map((x) => x.id))}
+                      onMenu={(at, touch, target) => setMenu({ at, m: target, touch, rect: touch ? scroller.current?.querySelector(`[data-mid="${CSS.escape(m.id)}"] [data-bubble]`)?.getBoundingClientRect() : undefined })}
+                      onReply={(target) => canWrite && (setEditing(null), setReply(target))}
+                      onOpenMedia={(target) => setViewing(target.id)}
                       onOpenText={() => setTextFile(m)}
                     />
                   )}
-                  {!thread && rootOf(m.id) && <ThreadLink name={rootOf(m.id)!.name} stats={threadStats.get(rootOf(m.id)!.id)} onOpen={() => fog.openThread(rootOf(m.id)!.id)} mine={m.mine} />}
+                  {!thread && ms.map((x) => rootOf(x.id)).map((t) => t && <ThreadLink key={t.id} name={t.name} stats={threadStats.get(t.id)} onOpen={() => fog.openThread(t.id)} mine={m.mine} />)}
                 </div>
               )
             })}
@@ -431,7 +447,9 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
       ) : (
         <>
         {chat.later && <LaterBar chat={chat} />}
-        <Composer
+        {!canWrite ? (
+          <p data-slide className="shrink-0 border-t border-line bg-panel px-4 py-4 pb-[max(1rem,var(--safe-bottom))] text-center text-sm text-muted">{tr('Only admins can write in this group')}</p>
+        ) : <Composer
           id={id}
           title={title}
           reply={reply}
@@ -452,7 +470,7 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
             fog.sendAtt(id, att, '', reply?.id, thread ?? undefined)
             setReply(null)
           }}
-        />
+        />}
         </>
       )}
 
@@ -488,9 +506,9 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
             )
           }
         >
-          {!left && <MenuItem icon="reply" label={tr('Reply')} onClick={() => (setEditing(null), setReply(menu.m), setMenu(null))} />}
+          {canWrite && <MenuItem icon="reply" label={tr('Reply')} onClick={() => (setEditing(null), setReply(menu.m), setMenu(null))} />}
           {menu.m.text && <MenuItem icon="copy" label={tr('Copy text')} onClick={() => (copy(menu.m.text), setMenu(null))} />}
-          {!thread && !left && !fog.isLocalChat(id) && !menu.m.sys && (
+          {!thread && !left && !fog.isLocalChat(id) && !menu.m.sys && (canWrite || rootOf(menu.m.id)) && (
             <MenuItem
               icon="thread"
               label={rootOf(menu.m.id) ? tr('Open thread') : tr('Start thread')}
@@ -509,9 +527,10 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
               onClick={() => (fog.pinMessage(id, menu.m.id, !chat.pins?.includes(menu.m.id)), setMenu(null))}
             />
           )}
+          {id !== fog.GUIDE && <MenuItem icon="star" label={menu.m.star ? tr('Remove star') : tr('Star')} onClick={() => (fog.star(id, [menu.m.id], !menu.m.star), setMenu(null))} />}
           {!menu.m.once && <MenuItem icon="forward" label={tr('Forward')} onClick={() => (setForwarding([menu.m.id]), setMenu(null))} />}
           {menu.m.mine && !fog.isLocalChat(id) && <MenuItem icon="info" label={tr('Info')} onClick={() => (setInfo(menu.m.id), setMenu(null))} />}
-          <MenuItem icon="select" label={tr('Select')} onClick={() => (setSelected(new Set([menu.m.id])), setMenu(null))} />
+          <MenuItem icon="select" label={tr('Select')} onClick={() => (setSelected(new Set(albumOf(menu.m).map((x) => x.id))), setMenu(null))} />
           <MenuItem icon="trash" label={tr('Delete')} danger onClick={() => (setDeleting([menu.m]), setMenu(null))} />
         </Menu>
       )}
@@ -537,7 +556,7 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
             .map((t) => (
               <MenuItem key={t.id} icon="thread" label={`${t.name}${threadStats.get(t.id) ? ` · ${threadStats.get(t.id)!.n}` : ''}`} onClick={() => (fog.openThread(t.id), setThreadList(null))} />
             ))}
-          {!left && <MenuItem icon="plus" label={tr('New thread')} onClick={() => (setNaming({}), setThreadList(null))} />}
+          {canWrite && <MenuItem icon="plus" label={tr('New thread')} onClick={() => (setNaming({}), setThreadList(null))} />}
         </Menu>
       )}
       {deleting && <DeleteDialog msgs={deleting} chat={chat} title={title} onClose={() => setDeleting(null)} onDone={() => setSelected(null)} />}
@@ -559,7 +578,7 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
           files={files}
           chat={id}
           onClose={() => setFiles(null)}
-          onSend={(o) => {
+          onSend={(files, o) => {
             fog.sendFiles(id, files, { ...o, reply: reply?.id, th: thread ?? undefined })
             stick.current = true
             setReply(null)
@@ -848,7 +867,7 @@ export function ForwardDialog({ title = tr('Forward to…'), about, onClose, onS
   const [picked, setPicked] = useState<string[]>([])
   const all = chats[SAVED] ? Object.values(chats) : [{ id: SAVED, messages: [], unread: 0 } as Chat, ...Object.values(chats)]
   const list = all
-    .filter((c) => !c.group?.left && chatTitle(c, people[c.id]).toLowerCase().includes(q.toLowerCase()))
+    .filter((c) => !c.group?.left && fog.canWrite(c.id) && chatTitle(c, people[c.id]).toLowerCase().includes(q.toLowerCase()))
     .sort((a, b) => Number(b.id === SAVED) - Number(a.id === SAVED) || (b.messages.at(-1)?.ts ?? 0) - (a.messages.at(-1)?.ts ?? 0))
   return (
     <Dialog
@@ -1007,16 +1026,27 @@ function LaterBar({ chat }: { chat: Chat }) {
   )
 }
 
-function AttachDialog({ files, chat, onClose, onSend }: { files: File[]; chat: string; onClose: () => void; onSend: (o: { caption: string; asFile: boolean; once: boolean } & SendHow) => void }) {
+/** Photos the editor can open (not GIFs: they'd stop moving). */
+const canEdit = (f: File) => /^image\/(png|jpeg|webp|avif|bmp)$/.test(f.type)
+function AttachDialog({ files: picked, chat, onClose, onSend }: { files: File[]; chat: string; onClose: () => void; onSend: (files: File[], o: { caption: string; asFile: boolean; once: boolean } & SendHow) => void }) {
+  const [files, setFiles] = useState(picked)
+  const [editing, setEditing] = useState<number | null>(null)
   const [caption, setCaption] = useState('')
   const [asFile, setAsFile] = useState(false)
   const [once, setOnce] = useState(false)
   const canOnce = !fog.isLocalChat(chat) && files.every((f) => f.type.startsWith('image/'))
-  const menu = useSendMenu(chat, (how) => onSend({ caption: once ? '' : caption.trim(), asFile, once, ...how }))
+  const menu = useSendMenu(chat, (how) => onSend(files, { caption: once ? '' : caption.trim(), asFile, once, ...how }))
   const previews = useMemo(() => files.map((f) => (f.type.startsWith('image/') || f.type.startsWith('video/') ? URL.createObjectURL(f) : null)), [files])
   useEffect(() => () => previews.forEach((u) => u && URL.revokeObjectURL(u)), [previews])
   const visual = files.some((f) => f.type.startsWith('image/') || f.type.startsWith('video/'))
   if (menu.picking) return menu.ui
+  if (editing !== null) return <PhotoEditor file={files[editing]} onClose={() => setEditing(null)} onDone={(f) => (setFiles((fs) => fs.map((x, i) => (i === editing ? f : x))), setEditing(null))} />
+  const tools = (f: File, i: number) => (
+    <span className="absolute top-1.5 right-1.5 flex gap-1.5">
+      {canEdit(f) && <button onClick={() => setEditing(i)} aria-label={tr('Edit photo')} title={tr('Edit photo')} className="grid size-9 place-items-center rounded-full bg-black/55 text-white backdrop-blur-sm transition hover:bg-black/75"><Icon name="pencil" className="size-[18px]" /></button>}
+      {files.length > 1 && <button onClick={() => setFiles((fs) => fs.filter((_, j) => j !== i))} aria-label={tr('Remove')} title={tr('Remove')} className="grid size-9 place-items-center rounded-full bg-black/55 text-white backdrop-blur-sm transition hover:bg-black/75"><Icon name="close" className="size-[18px]" /></button>}
+    </span>
+  )
   return (
     <>
     <Dialog
@@ -1034,11 +1064,14 @@ function AttachDialog({ files, chat, onClose, onSend }: { files: File[]; chat: s
       <div className={`scroll-thin mt-2 grid max-h-[50vh] gap-1.5 overflow-y-auto ${files.length > 1 && visual && !asFile ? 'grid-cols-3' : ''}`}>
         {files.map((f, i) =>
           previews[i] && !asFile ? (
-            f.type.startsWith('video/') ? (
-              <video key={i} src={previews[i]!} muted className={`w-full rounded-xl bg-black object-cover ${files.length > 1 ? 'aspect-square' : 'max-h-[45vh]'}`} />
-            ) : (
-              <img key={i} src={previews[i]!} alt="" className={`w-full rounded-xl bg-black/5 ${files.length > 1 ? 'aspect-square object-cover' : 'max-h-[45vh] object-contain'}`} />
-            )
+            <div key={i} className="relative">
+              {f.type.startsWith('video/') ? (
+                <video src={previews[i]!} muted className={`w-full rounded-xl bg-black object-cover ${files.length > 1 ? 'aspect-square' : 'max-h-[45vh]'}`} />
+              ) : (
+                <img src={previews[i]!} alt="" className={`w-full rounded-xl bg-black/5 ${files.length > 1 ? 'aspect-square object-cover' : 'max-h-[45vh] object-contain'}`} />
+              )}
+              {tools(f, i)}
+            </div>
           ) : (
             <div key={i} className="flex items-center gap-3 rounded-xl bg-raised p-2.5 text-ink">
               <span className="grid size-10 place-items-center rounded-lg bg-slate-500 text-white">
@@ -1102,7 +1135,50 @@ const readRecent = (): string[] => {
   }
 }
 
-function EmojiPanel({ onPick, onClose, onSticker }: { onPick: (e: string) => void; onClose: () => void; onSticker?: (a: Att) => void }) {
+/** Give some of your stickers a name, so they can be shared together. */
+function PackDialog({ onClose }: { onClose: () => void }) {
+  const stickers = useFog((s) => s.stickers).filter((s) => !s.pack)
+  const [name, setName] = useState('')
+  const [picked, setPicked] = useState<string[]>([])
+  const ok = !!name.trim() && picked.length > 0
+  const save = () => ok && (fog.makePack(name, picked), onClose())
+  return (
+    <Dialog
+      title={tr('New sticker pack')}
+      onClose={onClose}
+      actions={
+        <>
+          <Button kind="ghost" onClick={onClose}>{tr('Cancel')}</Button>
+          <Button disabled={!ok} onClick={save}>{tr('Create')}</Button>
+        </>
+      }
+    >
+      <input
+        value={name}
+        maxLength={40}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => e.key === 'Enter' && save()}
+        placeholder={tr('Pack name')}
+        aria-label={tr('Pack name')}
+        className="mt-1 h-11 w-full rounded-xl border border-line bg-raised px-3.5 text-base text-ink outline-none focus:border-lamp"
+      />
+      <p className="mt-3 text-sm">{tr('Choose the stickers to put in it, up to {n}.', { n: fog.MAX_PACK })}</p>
+      <div className="scroll-thin mt-2 grid max-h-[40dvh] grid-cols-4 gap-1.5 overflow-y-auto p-0.5">
+        {stickers.map((s) => {
+          const on = picked.includes(s.lid)
+          return (
+            <button key={s.lid} aria-pressed={on} aria-label={tr('Sticker')} disabled={!on && picked.length >= fog.MAX_PACK} onClick={() => setPicked((p) => (on ? p.filter((x) => x !== s.lid) : [...p, s.lid]))} className={`relative grid aspect-square place-items-center rounded-xl ring-2 transition ${on ? 'bg-lamp/15 ring-lamp' : 'ring-transparent hover:bg-hover'}`}>
+              <Sticker a={s} size={60} />
+              {on && <span className="absolute top-1 right-1 grid size-5 place-items-center rounded-full bg-lamp text-lamp-ink"><Icon name="check" className="size-3.5" /></span>}
+            </button>
+          )
+        })}
+      </div>
+    </Dialog>
+  )
+}
+
+function EmojiPanel({ onPick, onClose, onSticker, onPack, onNewPack, onDropPack }: { onPick: (e: string) => void; onClose: () => void; onSticker?: (a: Att) => void; onPack?: (name: string) => void; onNewPack?: () => void; onDropPack?: (name: string) => void }) {
   const ref = useRef<HTMLDivElement>(null)
   const stickers = useFog((s) => s.stickers)
   const gifs = useFog((s) => s.gifs)
@@ -1130,7 +1206,7 @@ function EmojiPanel({ onPick, onClose, onSticker }: { onPick: (e: string) => voi
     <div ref={ref} className="menu-in absolute bottom-full left-0 z-30 mb-2 w-[min(352px,calc(100vw-24px))] origin-bottom-left overflow-hidden rounded-2xl bg-panel shadow-[0_12px_40px_-8px_rgba(0,0,0,0.35)] ring-1 ring-black/5 dark:ring-white/10">
       <div className="scroll-thin flex gap-1 overflow-x-auto border-b border-line p-1.5">
         {onSticker && (
-          <button onClick={() => setTab(tr('Stickers'))} title={tr('Stickers')} aria-label={tr('Stickers')} className={`grid size-9 shrink-0 place-items-center rounded-lg transition ${tab === 'Stickers' ? 'bg-lamp/25 text-lamp' : 'text-muted hover:bg-hover'}`}>
+          <button onClick={() => setTab(tr('Stickers'))} title={tr('Stickers')} aria-label={tr('Stickers')} className={`grid size-9 shrink-0 place-items-center rounded-lg transition ${tab === tr('Stickers') ? 'bg-lamp/25 text-lamp' : 'text-muted hover:bg-hover'}`}>
             <Icon name="sticker" className="size-5" />
           </button>
         )}
@@ -1183,7 +1259,18 @@ function EmojiPanel({ onPick, onClose, onSticker }: { onPick: (e: string) => voi
             <Icon name="plus" />
           </button>
           <input ref={addInput} type="file" accept="image/*" hidden onChange={(e) => (e.target.files?.[0] && fog.addSticker(e.target.files[0]), (e.target.value = ''))} />
-          {stickers.map((s) => (
+          {[undefined, ...new Set(stickers.flatMap((s) => s.pack ?? []))].map((pack) => {
+            const list = stickers.filter((s) => s.pack === pack)
+            return (
+            <Fragment key={pack ?? ''}>
+          {pack !== undefined && (
+            <div className="col-span-4 flex items-center gap-1 pt-2 pl-1.5">
+              <p className="min-w-0 flex-1 truncate text-xs font-semibold text-muted">{pack}</p>
+              <IconButton icon="send" label={tr('Send the pack “{name}”', { name: pack })} onClick={() => onPack!(pack)} className="size-8" />
+              <IconButton icon="trash" label={tr('Remove the pack “{name}”', { name: pack })} onClick={() => onDropPack!(pack)} className="size-8" />
+            </div>
+          )}
+          {list.map((s) => (
             <div key={s.lid} className="group relative">
               <button onClick={() => onSticker!(s)} className="grid aspect-square w-full place-items-center rounded-xl transition hover:bg-hover" aria-label={tr('Send sticker')}>
                 <Sticker a={s} size={72} />
@@ -1193,6 +1280,14 @@ function EmojiPanel({ onPick, onClose, onSticker }: { onPick: (e: string) => voi
               </button>
             </div>
           ))}
+          {pack === undefined && list.length > 0 && (
+            <button onClick={onNewPack} className="col-span-4 mt-1 flex h-9 items-center justify-center gap-1.5 rounded-xl text-sm font-semibold text-lamp transition hover:bg-hover">
+              <Icon name="folder" className="size-4" />{tr('Make a pack to share')}
+            </button>
+          )}
+            </Fragment>
+            )
+          })}
           {!stickers.length && <p className="col-span-3 self-center px-2 text-xs text-muted">{tr('Add images as stickers, or right-click a sticker or photo in a chat to save it.')}</p>}
         </div>
       ) : (
@@ -1393,6 +1488,8 @@ function Composer(props: {
   const choiceItems = opt ? (opt.ch ? opt.ch.filter((ch) => !val || ch.l.toLowerCase().includes(val.toLowerCase()) || ch.v.toLowerCase().startsWith(val.toLowerCase())) : sugg) : []
   const picker = cmdItems.length ? cmdItems.length : choiceItems.length
   const [emoji, setEmoji] = useState(false)
+  const [packing, setPacking] = useState(false)
+  const [dropPack, setDropPack] = useState<string | null>(null)
   const [attachMenu, setAttachMenu] = useState<MenuAt | null>(null)
   const [rec, setRec] = useState<Recording | null>(null)
   const [polling, setPolling] = useState(false)
@@ -1569,7 +1666,29 @@ function Composer(props: {
                     fog.sendAtt(id, a, '', reply?.id, thread ?? undefined)
                   }
             }
+            onPack={(name) => {
+              setEmoji(false)
+              onSent()
+              void fog.sendPack(id, name, { reply: reply?.id, th: thread ?? undefined })
+            }}
+            onNewPack={() => (setEmoji(false), setPacking(true))}
+            onDropPack={(name) => (setEmoji(false), setDropPack(name))}
           />
+        )}
+        {packing && <PackDialog onClose={() => (setPacking(false), setEmoji(true))} />}
+        {dropPack !== null && (
+          <Dialog
+            title={tr('Remove “{name}”?', { name: dropPack })}
+            onClose={() => setDropPack(null)}
+            actions={
+              <>
+                <Button kind="ghost" onClick={() => setDropPack(null)}>{tr('Cancel')}</Button>
+                <Button kind="danger" onClick={() => (fog.removePack(dropPack), setDropPack(null))}>{tr('Remove')}</Button>
+              </>
+            }
+          >
+            {tr('Its stickers are removed from your stickers. Ones you already sent stay in your chats.')}
+          </Dialog>
         )}
         {link && !rec && !bar && (
           <div className="rise mb-2 flex items-center gap-3 rounded-xl px-2">
