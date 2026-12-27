@@ -23,8 +23,7 @@
   --tick: #2a1d04;
   --in: #ffffff;
   --chat: #dfe5eb;
-  --haze: rgba(255, 255, 255, 0.7);
-  --pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='360' height='360' fill='none' stroke='%23000' stroke-opacity='.045' stroke-width='1.2' stroke-linecap='round'%3E%3Cpath d='M-10 40c40-14 80 14 120 0s80-14 120 0 80 14 140 0'/%3E%3Cpath d='M30 96c34-10 68 10 102 0s68-10 102 0'/%3E%3Cpath d='M-10 150c50-16 100 16 150 0s100-16 150 0 60 10 80 0'/%3E%3Cpath d='M90 212c30-9 60 9 90 0s60-9 90 0'/%3E%3Cpath d='M-10 268c44-14 88 14 132 0s88-14 132 0 66 12 110 0'/%3E%3Cpath d='M20 326c36-10 72 10 108 0s72-10 108 0'/%3E%3C/svg%3E");
+  --pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='76 136 372 240' fill='%23fff'%3E%3Cpath d='M294.95 140.64A120 120 0 1 1 328 376H261.9A120 120 0 0 0 294.95 140.64z' fill-opacity='.12'/%3E%3Cpath d='M228.95 140.64A120 120 0 1 1 262 376H195.9A120 120 0 0 0 228.95 140.64z' fill-opacity='.24'/%3E%3Cpath d='M196 136a120 120 0 0 1 0 240H102a26 26 0 0 1-26-26V256a120 120 0 0 1 120-120z' fill-opacity='.4'/%3E%3C/svg%3E");
   --danger: #c8412f;
   --scrim: rgba(12, 18, 24, 0.45);
   --msg: 16px;
@@ -55,8 +54,7 @@
   --tick: #ffd875;
   --in: #222e3b;
   --chat: #0e151c;
-  --haze: rgba(150, 175, 205, 0.06);
-  --pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='360' height='360' fill='none' stroke='%23fff' stroke-opacity='.035' stroke-width='1.2' stroke-linecap='round'%3E%3Cpath d='M-10 40c40-14 80 14 120 0s80-14 120 0 80 14 140 0'/%3E%3Cpath d='M30 96c34-10 68 10 102 0s68-10 102 0'/%3E%3Cpath d='M-10 150c50-16 100 16 150 0s100-16 150 0 60 10 80 0'/%3E%3Cpath d='M90 212c30-9 60 9 90 0s60-9 90 0'/%3E%3Cpath d='M-10 268c44-14 88 14 132 0s88-14 132 0 66 12 110 0'/%3E%3Cpath d='M20 326c36-10 72 10 108 0s72-10 108 0'/%3E%3C/svg%3E");
+  --pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='76 136 372 240' fill='%23a8c0da'%3E%3Cpath d='M294.95 140.64A120 120 0 1 1 328 376H261.9A120 120 0 0 0 294.95 140.64z' fill-opacity='.02'/%3E%3Cpath d='M228.95 140.64A120 120 0 1 1 262 376H195.9A120 120 0 0 0 228.95 140.64z' fill-opacity='.04'/%3E%3Cpath d='M196 136a120 120 0 0 1 0 240H102a26 26 0 0 1-26-26V256a120 120 0 0 1 120-120z' fill-opacity='.065'/%3E%3C/svg%3E");
   --danger: #f0735f;
   --scrim: rgba(0, 0, 0, 0.6);
   color-scheme: dark;
@@ -129,29 +127,9 @@ body {
   background: color-mix(in oklab, var(--lamp) 40%, transparent);
 }
 
-/* The chat backdrop: soft banks of fog drifting behind the messages. */
+/* The chat backdrop: the logo's fading bubble, large and faint behind the messages. */
 .fogbank {
-  background-color: var(--chat);
-  background-image:
-    var(--pattern),
-    radial-gradient(60% 40% at 15% 20%, var(--haze), transparent 70%),
-    radial-gradient(50% 35% at 85% 60%, var(--haze), transparent 70%),
-    radial-gradient(70% 30% at 40% 95%, var(--haze), transparent 70%);
-  background-size:
-    360px 360px,
-    140% 140%,
-    140% 140%,
-    140% 140%;
-  animation: drift 60s ease-in-out infinite alternate;
-}
-@keyframes drift {
-  to {
-    background-position:
-      0 0,
-      100% 60%,
-      100% 60%,
-      100% 60%;
-  }
+  background: var(--chat) var(--pattern) no-repeat right -6rem top 45% / clamp(30rem, 80%, 52rem) auto;
 }
 
 /* Recovery words stay fogged until revealed. */

@@ -1858,11 +1858,7 @@ function DeleteChatDialog({ chat, onClose }: { chat: Chat; onClose: () => void }
 // ---------- settings ----------
 function WhatsNew({ onClose }: { onClose: () => void }) {
   const updates = [
-    ['crop', tr('Photo editor and albums'), tr('Crop, draw, add text or blur a face before sending. Photos sent together show as one album.')],
-    ['sticker', tr('Sticker packs'), tr('Put your stickers in a pack and send the whole pack to someone.')],
-    ['star', tr('Stars, nicknames and notes'), tr('Star messages to keep them in one list. Give contacts a name and a note only you see.')],
-    ['storage', tr('Storage'), tr('See in Settings which chats take up space, and clear their files.')],
-    ['shield', tr('Group descriptions'), tr('Admins can describe the group, and choose that only admins can write.')],
+    ['sparkle', tr('A new look'), tr('Fog has a new logo and a calmer chat background.')],
   ]
   return (
     <Dialog title={tr('What’s new in Fog {version}', { version: fog.RELEASE })} onClose={onClose} actions={<Button onClick={onClose}>{tr('Got it')}</Button>}>
@@ -1877,7 +1873,7 @@ function WhatsNew({ onClose }: { onClose: () => void }) {
           </div>
         ))}
       </div>
-      <p className="mt-4 rounded-2xl bg-raised px-3 py-2.5 text-sm">{tr('Update Fog on all your devices.')}{' '}{tr('People on an older version see albums as separate photos, and a note to update instead of a sticker pack.')}</p>
+      <p className="mt-4 rounded-2xl bg-raised px-3 py-2.5 text-sm">{tr('Update Fog on all your devices.')}</p>
     </Dialog>
   )
 }
@@ -1950,7 +1946,7 @@ function ReleaseHint({ compact = false }: { compact?: boolean }) {
             <Icon name="sparkle" className="size-5 shrink-0 text-lamp" />
             <span className="min-w-0">
               <span className="block truncate text-sm font-semibold">{label}</span>
-              <span className="block truncate text-sm text-muted">{tr('Photo editor, albums and more')}</span>
+              <span className="block truncate text-sm text-muted">{tr('A new look')}</span>
             </span>
           </button>
           <IconButton icon="close" label={tr('Dismiss release notes')} onClick={dismiss} className="size-9 shrink-0" />

@@ -37,8 +37,6 @@
     <main id="main">
       <!-- Hero: the claim, and a live look at what our server actually receives. -->
       <section class="relative -mt-[76px] overflow-hidden pt-[76px]">
-        <div class="glow absolute inset-0" aria-hidden="true"></div>
-        <div class="fogbank-waves" aria-hidden="true"></div>
         <div class="relative mx-auto grid max-w-6xl items-center gap-12 [&>*]:min-w-0 px-4 pt-10 pb-20 sm:px-6 lg:grid-cols-[1fr_1.05fr] lg:gap-16 lg:pt-16 lg:pb-28">
           <div>
             <h1 class="lift max-w-[17ch] text-[42px] leading-[1.03] font-semibold tracking-[-0.03em] sm:text-6xl lg:text-[64px]">Private messaging without a phone number.</h1>
@@ -46,7 +44,7 @@
               Fog is a messenger with the Signal protocol's end-to-end encryption. You sign up with a key instead of your identity, and our server can't read your messages or tell who sent them.
             </p>
             <div class="mt-9 flex flex-wrap items-center gap-x-6 gap-y-4">
-              <a href="/app/" data-open class="rounded-full bg-lamp px-7 py-3.5 text-[17px] font-semibold text-lamp-ink shadow-[0_8px_30px_-8px_var(--glow)] transition hover:brightness-105">Open Fog in your browser</a>
+              <a href="/app/" data-open class="rounded-full bg-lamp px-7 py-3.5 text-[17px] font-semibold text-lamp-ink transition hover:brightness-105">Open Fog in your browser</a>
               <span class="text-[15px] text-muted">Free. No email, no phone, no ads.</span>
             </div>
             <p class="mt-5 text-[15px] text-muted">
@@ -55,7 +53,8 @@
           </div>
 
           <figure class="relative">
-            <div class="overflow-hidden rounded-[28px] border border-line bg-panel shadow-[0_30px_80px_-30px_rgba(16,24,32,0.35)]">
+            <div class="echo" aria-hidden="true"></div>
+            <div class="relative overflow-hidden rounded-[28px] border border-line bg-panel shadow-[0_30px_80px_-30px_rgba(16,24,32,0.35)]">
               <div class="grid sm:grid-cols-2 [&>*]:min-w-0">
                 <!-- What you see -->
                 <div class="flex flex-col bg-chat sm:h-[26rem]">
@@ -86,7 +85,7 @@
                 </div>
               </div>
             </div>
-            <figcaption class="mt-4 max-w-md text-sm leading-relaxed text-muted">
+            <figcaption class="relative mt-4 max-w-md text-sm leading-relaxed text-ink/85">
               Every message is padded to 160-byte steps before it's encrypted, so a "👍" and a paragraph look alike. Between contacts, the sender's name is sealed inside the encryption too.
             </figcaption>
           </figure>
@@ -374,7 +373,6 @@ bun web/verify.ts https://getfog.org ./my-build
       </section>
 
       <section class="relative overflow-hidden border-t border-line">
-        <div class="glow absolute inset-0" aria-hidden="true"></div>
         <div class="relative mx-auto flex max-w-6xl flex-col items-start gap-8 px-4 py-20 sm:px-6 md:flex-row md:items-center md:justify-between lg:py-24">
           <h2 class="max-w-[18ch] text-4xl leading-[1.08] font-semibold tracking-[-0.02em] sm:text-5xl">Start a conversation nobody else can read.</h2>
           <a href="/app/" data-open class="shrink-0 rounded-full bg-lamp px-7 py-3.5 text-[17px] font-semibold text-lamp-ink transition hover:brightness-105">Open Fog</a>

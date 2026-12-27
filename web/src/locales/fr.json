@@ -1112,15 +1112,6 @@
  "Make a pack to share": "Créer un pack à partager",
  "Remove “{name}”?": "Supprimer « {name} » ?",
  "Its stickers are removed from your stickers. Ones you already sent stay in your chats.": "Ses stickers sont supprimés des vôtres. Ceux que vous avez déjà envoyés restent dans vos discussions.",
- "Photo editor and albums": "Éditeur de photos et albums",
- "Sticker packs": "Packs de stickers",
- "Put your stickers in a pack and send the whole pack to someone.": "Réunissez vos stickers dans un pack et envoyez-le en entier à quelqu’un.",
- "Admins can describe the group, and choose that only admins can write.": "Les admins peuvent décrire le groupe et réserver l’écriture aux admins.",
- "People on an older version see albums as separate photos, and a note to update instead of a sticker pack.": "Avec une ancienne version, les albums s’affichent en photos séparées, et un message invite à mettre à jour à la place d’un pack de stickers.",
- "Photo editor, albums and more": "Éditeur de photos, albums et plus",
- "Stars, nicknames and notes": "Favoris, surnoms et notes",
- "Star messages to keep them in one list. Give contacts a name and a note only you see.": "Réunissez les messages importants dans une liste. Donnez à vos contacts un nom et une note que vous seul voyez.",
- "Group descriptions": "Descriptions de groupe",
- "Crop, draw, add text or blur a face before sending. Photos sent together show as one album.": "Recadrez, dessinez, ajoutez du texte ou floutez un visage. Les photos envoyées ensemble forment un album.",
- "See in Settings which chats take up space, and clear their files.": "Voyez dans les paramètres quelles discussions prennent de la place et supprimez leurs fichiers."
+ "A new look": "Un nouveau look",
+ "Fog has a new logo and a calmer chat background.": "Fog a un nouveau logo et un fond de discussion plus discret."
 }

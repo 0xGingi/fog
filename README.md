@@ -164,7 +164,7 @@ bunx tauri android build --apk     # needs Java 17, the Android SDK and NDK (NDK
 bunx tauri ios build               # needs Xcode
 ```
 
-**App icons.** The iPhone icon must be a full square with no transparency (iOS rounds the corners itself), so it comes from [`icons/ios-icon.svg`](web/src-tauri/icons/ios-icon.svg) rather than the rounded `public/icon.svg`. After running `tauri icon`, regenerate the iOS set from that file and save the PNGs without an alpha channel, or App Store uploads are rejected.
+**App icons.** Every icon comes from [`public/icon.svg`](web/public/icon.svg). After changing it, run [`web/icons.sh`](web/icons.sh) on a Mac to regenerate the web, desktop, menu bar, iPhone and Android sets, and copy its paths into Android's [`ic_fog_notification.xml`](web/src-tauri/plugin/android/src/main/res/drawable/ic_fog_notification.xml).
 
 **Share to Fog.** On Android, Fog is in the share menu for text, links and files. On iPhone it takes files (photos, videos, documents) but not text or links, which would need a separate share extension. Shared files wait in the app's private storage until you pick a chat, then the copy is deleted. The web app isn't a share target on purpose: a browser delivers a share as a request to the site, so what you share could reach the server unencrypted.
 

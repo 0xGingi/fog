@@ -148,7 +148,7 @@ export type Chat = {
 }
 export type Person = { username?: string | null; name?: string; /** Our own name for them, and a note: only our devices know. */ nick?: string; note?: string; noted?: number; avatar?: string; sent?: number; /** Their sealed-sender access key. */ ak?: string; /** Their sealed-sender wrap key (never sent to the server), and which of their devices open wrapped messages. */ wk?: string; wd?: number[]; /** Devices that understand upgraded groups. */ gd?: number[]; /** Safety number confirmed in person. */ verified?: boolean; /** A bot, and what it offers. */ bot?: BotInfo; /** Their devices the server says were unlinked (ids aren't reused): sealed messages from one are refused. */ gone?: number[] }
 export type Profile = { name: string; avatar?: string; v: number; bot?: BotInfo }
-export const RELEASE = '0.11.0'
+export const RELEASE = '0.11.1'
 export type Settings = { seenRelease?: string; readReceipts: boolean; typing: boolean; sounds: boolean; theme: 'system' | 'light' | 'dark'; textSize: number; linkPreviews: boolean; relayCalls: boolean; autoLock: number; lockPrompted?: boolean; /** Encrypted chat backup to the server (main device; on unless turned off). */ backup?: boolean; /** With it, a copy of photos, voice messages, stickers and GIFs (off unless turned on). */ backupMedia?: boolean; /** Web: notifications through the browser's push service while Fog is closed (off unless turned on). */ webPush?: boolean; /** Desktop app: native notifications. */ notifications?: boolean; /** Show the sender and text in notifications (off: just "New message"). */ previews?: boolean; /** Desktop layout: chat list width, or folded to an avatar rail. */ sidebar?: number; sidebarCollapsed?: boolean }
 export type State = {
   localDeletionFailed?: boolean
@@ -336,7 +336,6 @@ export const SAVED = 'saved'
 export const GUIDE = 'guide'
 /** Chats that exist only on this device: nothing in them is ever sent. */
 export const isLocalChat = (id: string) => id === SAVED || id === GUIDE
-const GUIDE_AVATAR = `data:image/svg+xml;base64,${btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f3bd52"/><stop offset="1" stop-color="#df9418"/></linearGradient></defs><rect width="512" height="512" fill="url(#g)"/><g fill="none" stroke="#2a1d04" stroke-linecap="round" stroke-width="34"><path d="M132 200c40-22 82-22 124 0s84 22 124 0"/><path d="M100 270c50-26 104-26 156 0s106 26 156 0"/><path d="M148 340c36-18 72-18 108 0s72 18 108 0"/></g></svg>')}`
 export const TIMERS = [0, 30, 300, 3600, 86400, 604800]
 export const timerLabel = (s = 0) => (!s ? tr('Off') : s < 60 ? tr('{n} seconds', { n: s }) : s < 3600 ? trn(s / 60, '1 minute', '{n} minutes') : s < 86400 ? trn(s / 3600, '1 hour', '{n} hours') : s < 604800 ? trn(s / 86400, '1 day', '{n} days') : tr('1 week'))
 
@@ -344,7 +343,7 @@ export const shortId = (id: string) => `${id.slice(0, 6)}…${id.slice(-4)}`
 /** Display name for a person: our own name for them, else their shared name, else @username, else a short id. */
 export const personName = (id: string, p = state.people[id]) => (id === state.me?.id ? tr('You') : p?.nick || p?.name || (p?.username ? `@${p.username}` : shortId(id)))
 export const chatTitle = (c: Chat, p?: Person) => (c.id === SAVED ? tr('Saved Messages') : c.id === GUIDE ? tr('Fog Guide') : c.recovering ? tr('Updating group') : c.group ? c.name || tr('Group') : personName(c.id, p ?? state.people[c.id]))
-export const chatAvatar = (c: Chat, p?: Person) => (c.id === GUIDE ? GUIDE_AVATAR : c.group ? c.avatar : (p ?? state.people[c.id])?.avatar)
+export const chatAvatar = (c: Chat, p?: Person) => (c.id === GUIDE ? '/icon.svg' : c.group ? c.avatar : (p ?? state.people[c.id])?.avatar)
 export const others = (c: Chat) => (isLocalChat(c.id) ? [] : c.group ? activeMembers(c.group).filter((m) => m !== state.me?.id) : [c.id])
 
 // ---------- helpers ----------

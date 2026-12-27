@@ -23,8 +23,7 @@
   --chat: #dfe5eb;
   --code: #15202b;
   --code-ink: #c9d4df;
-  --glow: rgba(243, 184, 74, 0.35);
-  --wave: rgba(21, 32, 43, 0.07);
+  --echo: rgba(244, 167, 39, 0.32);
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
@@ -44,8 +43,7 @@
     --chat: #141e28;
     --code: #0a0f14;
     --code-ink: #b7c4d1;
-    --glow: rgba(243, 184, 74, 0.18);
-    --wave: rgba(230, 236, 242, 0.06);
+    --echo: rgba(244, 167, 39, 0.17);
     color-scheme: dark;
   }
 }
@@ -83,22 +81,22 @@
   }
 }
 
-/* A lamp in the fog: one warm glow behind the demo, drifting wave lines across the hero. */
-.fogbank-waves {
+/* The logo's fading bubble, large, behind the demo. On small screens it peeks out over the top. */
+.echo {
   position: absolute;
-  inset: 0;
+  top: -2.9rem;
+  left: 24%;
+  height: 30rem;
+  aspect-ratio: 372 / 240;
   pointer-events: none;
-  background-color: var(--wave);
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='480' height='240' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round'%3E%3Cpath d='M-20 40c60-20 120 20 180 0s120-20 180 0 120 20 180 0'/%3E%3Cpath d='M-20 120c50-16 100 16 150 0s100-16 150 0 100 16 150 0 50 8 80 0'/%3E%3Cpath d='M-20 200c60-20 120 20 180 0s120-20 180 0 120 20 180 0'/%3E%3C/svg%3E")
-    0 0 / 480px 240px;
-  animation: drift 60s linear infinite;
+  background: var(--echo);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='76 136 372 240' fill='%23000'%3E%3Cpath d='M294.95 140.64A120 120 0 1 1 328 376H261.9A120 120 0 0 0 294.95 140.64z' fill-opacity='.28'/%3E%3Cpath d='M228.95 140.64A120 120 0 1 1 262 376H195.9A120 120 0 0 0 228.95 140.64z' fill-opacity='.56'/%3E%3Cpath d='M196 136a120 120 0 0 1 0 240H102a26 26 0 0 1-26-26V256a120 120 0 0 1 120-120z'/%3E%3C/svg%3E") 0 0 / 100% 100%;
 }
-.glow {
-  background: radial-gradient(40rem 24rem at 70% 50%, var(--glow), transparent 70%);
-}
-@keyframes drift {
-  to {
-    mask-position: 480px 0;
+@media (min-width: 64rem) {
+  .echo {
+    top: -5.2rem;
+    left: -3rem;
+    height: 39rem;
   }
 }
 
@@ -140,8 +138,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .lift,
-  .row-in,
-  .fogbank-waves {
+  .row-in {
     animation: none;
   }
   html {
