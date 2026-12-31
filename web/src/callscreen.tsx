@@ -58,6 +58,7 @@ function statusOf(c: Call, people: Record<string, Person>) {
 function Shrink({ className = '' }: { className?: string }) {
   return (
     <button
+      data-shrink
       onClick={() => minimize(true)}
       aria-label={tr('Minimize call')}
       title={tr('Minimize: keep talking while you use Fog')}

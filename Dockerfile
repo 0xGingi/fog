@@ -4,7 +4,7 @@
 # compare it with what getfog.org serves (web/verify.ts).
 
 # ---- Rust: server binary + wasm crypto core ----
-FROM rust:1.100.1-trixie AS rust
+FROM rust:1.101.0-trixie AS rust
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler && rm -rf /var/lib/apt/lists/*
 RUN rustup target add wasm32-unknown-unknown && cargo install wasm-bindgen-cli --version 0.2.131 --locked
 WORKDIR /src

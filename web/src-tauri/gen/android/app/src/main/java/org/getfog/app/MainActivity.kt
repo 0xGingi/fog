@@ -6,6 +6,8 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
 import android.view.View
+import android.webkit.WebView
+import androidx.activity.addCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -26,6 +28,22 @@ class MainActivity : TauriActivity() {
       val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
       view.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
       WindowInsetsCompat.CONSUMED
+    }
+  }
+
+  // Back: the page closes whatever is on top (useBackButton in App.tsx); with nothing left to close, leave
+  // the app as usual. Not through the web view's history: it doesn't count entries a page adds without a
+  // touch, so Back would leave the app too early.
+  override fun onWebViewCreate(webView: WebView) {
+    super.onWebViewCreate(webView)
+    onBackPressedDispatcher.addCallback(this) {
+      webView.evaluateJavascript("window.__fogBack?.()") { closed ->
+        if (closed != "true") {
+          isEnabled = false
+          onBackPressedDispatcher.onBackPressed()
+          isEnabled = true
+        }
+      }
     }
   }
 

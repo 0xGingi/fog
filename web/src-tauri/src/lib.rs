@@ -368,7 +368,8 @@ mod links {
     }
 
     fn script(link: &str) -> String {
-        format!("location.hash = '#{link}'")
+        // replace: no history entry, or Android's Back would step through it instead of asking the page.
+        format!("location.replace('#{link}')")
     }
 }
 

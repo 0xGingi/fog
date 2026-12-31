@@ -1112,6 +1112,6 @@
  "Make a pack to share": "Criar um pacote para compartilhar",
  "Remove “{name}”?": "Remover “{name}”?",
  "Its stickers are removed from your stickers. Ones you already sent stay in your chats.": "As figurinhas dele são removidas das suas. As que você já enviou continuam nas suas conversas.",
- "A new look": "Um novo visual",
- "Fog has a new logo and a calmer chat background.": "O Fog tem um novo logo e um fundo de conversa mais discreto."
+ "Back button fixed on Android": "Botão Voltar corrigido no Android",
+ "Back now takes you to the previous screen instead of closing Fog.": "Voltar agora leva você à tela anterior em vez de fechar o Fog."
 }

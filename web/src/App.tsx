@@ -801,25 +801,31 @@ function UsernameStep() {
 const lastTs = (c: Chat) => c.messages.at(-1)?.ts ?? 0
 const sortedChats = (chats: Record<string, Chat>) => Object.values(chats).sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || lastTs(b) - lastTs(a))
 
+/** Close whatever is on top: a call screen (to its small card, unless it's still ringing), a menu, dialog or panel, then the open chat. False: nothing to close. */
+function closeTop() {
+  if (document.querySelector('[role=dialog][data-call]')) document.querySelector<HTMLElement>('[data-shrink]')?.click()
+  else if (document.querySelector('[role=menu],[role=dialog],[data-drawer]')) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  else if (fog.getState().active) fog.openChat(null)
+  else return false
+  return true
+}
+
 /**
- * Phone back button / gesture (and the browser's Back on a phone): close whatever is on top (a menu,
- * dialog or panel), then the open chat, then leave. Works by keeping one history entry of our own
- * and putting it back after each step.
+ * Phone back button / gesture: close what's on top, then leave. The Android app asks us directly
+ * (MainActivity.kt). In a phone's browser it works by keeping one history entry of our own and putting
+ * it back after each step.
  */
 function useBackButton() {
   useEffect(() => {
+    if ('__TAURI_INTERNALS__' in window && /Android/.test(navigator.userAgent)) {
+      const w = window as { __fogBack?: () => boolean }
+      w.__fogBack = closeTop
+      return () => void delete w.__fogBack
+    }
     if (!matchMedia('(max-width: 767px)').matches) return
     history.pushState({ fog: 1 }, '')
-    const onPop = () => {
-      if (document.querySelector('[role=menu],[role=dialog],[data-drawer]')) {
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-        history.pushState({ fog: 1 }, '')
-      } else if (fog.getState().active) {
-        fog.openChat(null)
-        history.pushState({ fog: 1 }, '')
-      }
-      // Nothing left to close: don't re-arm, so the next Back leaves the app as usual.
-    }
+    // Nothing left to close: don't re-arm, so the next Back leaves the app as usual.
+    const onPop = () => closeTop() && history.pushState({ fog: 1 }, '')
     addEventListener('popstate', onPop)
     return () => removeEventListener('popstate', onPop)
   }, [])
@@ -1858,7 +1864,7 @@ function DeleteChatDialog({ chat, onClose }: { chat: Chat; onClose: () => void }
 // ---------- settings ----------
 function WhatsNew({ onClose }: { onClose: () => void }) {
   const updates = [
-    ['sparkle', tr('A new look'), tr('Fog has a new logo and a calmer chat background.')],
+    ['back', tr('Back button fixed on Android'), tr('Back now takes you to the previous screen instead of closing Fog.')],
   ]
   return (
     <Dialog title={tr('What’s new in Fog {version}', { version: fog.RELEASE })} onClose={onClose} actions={<Button onClick={onClose}>{tr('Got it')}</Button>}>
@@ -1946,7 +1952,7 @@ function ReleaseHint({ compact = false }: { compact?: boolean }) {
             <Icon name="sparkle" className="size-5 shrink-0 text-lamp" />
             <span className="min-w-0">
               <span className="block truncate text-sm font-semibold">{label}</span>
-              <span className="block truncate text-sm text-muted">{tr('A new look')}</span>
+              <span className="block truncate text-sm text-muted">{tr('Back button fixed on Android')}</span>
             </span>
           </button>
           <IconButton icon="close" label={tr('Dismiss release notes')} onClick={dismiss} className="size-9 shrink-0" />
