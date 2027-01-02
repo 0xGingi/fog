@@ -18,7 +18,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![notify, set_unread, push_token, open_url, call_active, lock_secret, lock_biometry, lock_forget, lock_privacy, shared, shared_read, shared_done]);
+        .invoke_handler(tauri::generate_handler![notify, set_unread, push_token, open_url, call_active, lock_secret, lock_biometry, lock_forget, lock_privacy, set_theme, shared, shared_read, shared_done]);
     #[cfg(mobile)]
     let builder = builder
         .plugin(tauri_plugin_fog::init())
@@ -176,6 +176,21 @@ async fn lock_privacy(app: AppHandle, on: bool) {
     tauri_plugin_fog::lock_privacy(&app, on).await;
     #[cfg(desktop)]
     let _ = (app, on);
+}
+
+/// The page's theme changed: phones match the status and navigation bars (`bar` is the colour next to
+/// them, like "#17202a"), desktops the window's title bar. `theme` is "system", "light" or "dark", and
+/// `dark` is what that means right now.
+#[tauri::command]
+async fn set_theme(app: AppHandle, theme: String, dark: bool, bar: String) {
+    #[cfg(mobile)]
+    tauri_plugin_fog::set_theme(&app, theme, dark, bar).await;
+    #[cfg(desktop)]
+    {
+        let _ = bar;
+        // Following the system must really clear the override: the page reads the system's theme through it.
+        app.set_theme((theme != "system").then_some(if dark { tauri::Theme::Dark } else { tauri::Theme::Light }));
+    }
 }
 
 /// Phones: what another app shared with Fog and the page hasn't dealt with yet: text, and the files'

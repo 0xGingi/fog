@@ -2,6 +2,7 @@ import { chosenLang, LANGUAGES, setLang, tr, trn, type Lang } from './i18n'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import * as fog from './fog'
 import { chatAvatar, chatTitle, isMuted, msgStatus, personName, SAVED, shortId, timerLabel, TIMERS, useFog, type Chat, type Msg } from './fog'
+import { Appearance, Background, WallDialog } from './appearance'
 import { ChatPane, ForwardDialog } from './chat'
 import { CallScreen } from './callscreen'
 import { renderSVG } from 'uqr'
@@ -10,7 +11,7 @@ import { avatarFrom, DEFAULT_SERVER, download, fmtSize, SERVER, useLocalUrl } fr
 import * as db from './db'
 import { BotDialogs } from './botui'
 import { LinkCheck } from './markdown'
-import { Avatar, BotBadge, Button, copy, Dialog, Drawer, Icon, IconButton, InboxProgress, Menu, MenuItem, Row, Section, Spinner, Toaster, Toggle, usePressMenu, type MenuAt } from './ui'
+import { Avatar, BotBadge, Button, copy, Dialog, Drawer, Icon, IconButton, InboxProgress, Menu, MenuItem, Row, Section, Spinner, Toaster, Toggle, usePressMenu, useSwipeBack, type MenuAt } from './ui'
 function fmtListTime(ts: number) {
   const d = new Date(ts)
   const now = new Date()
@@ -831,81 +832,6 @@ function useBackButton() {
   }, [])
 }
 
-/**
- * Phones: swipe right on a chat to go back to the chat list, the chat following the finger with the list
- * showing underneath (iOS has no Back gesture of its own in the app; Android's system Back also works,
- * through useBackButton). Starts anywhere in the chat, except in a text box or something that scrolls
- * sideways and isn't at its start, and only for a clearly sideways drag, so vertical scrolling is untouched.
- */
-function useSwipeBack(main: React.RefObject<HTMLElement | null>, active: string | null, setPeek: (on: boolean) => void) {
-  useEffect(() => {
-    const el = main.current
-    if (!el || !active || !matchMedia('(max-width: 767px)').matches) return
-    // Sideways drags are ours, not the browser's (vertical scrolling stays native, and so does
-    // sideways scrolling inside a code block or table, which is its own scroll container).
-    el.style.touchAction = 'pan-y'
-    let x0 = 0, y0 = 0, dx = 0, vx = 0, last = 0, edge = false
-    let on: boolean | null = false // null: deciding, true: swiping
-    const blocked = (t: EventTarget | null) => {
-      for (let n = t as HTMLElement | null; n && n !== el; n = n.parentElement) {
-        if (n.matches('input,textarea,select,[contenteditable=true],.touch-none')) return true
-        if (n.scrollWidth > n.clientWidth + 1 && n.scrollLeft > 0 && getComputedStyle(n).overflowX !== 'visible') return true
-      }
-      return false
-    }
-    const start = (e: TouchEvent) => {
-      const t = e.touches[0]
-      const ok = e.touches.length === 1 && !document.querySelector('[role=menu],[role=dialog],[data-drawer]') && !blocked(e.target)
-      on = ok ? null : false
-      edge = t.clientX < 32
-      x0 = t.clientX; y0 = t.clientY; dx = 0; vx = 0; last = e.timeStamp
-    }
-    const move = (e: TouchEvent) => {
-      if (on === false) return
-      const t = e.touches[0]
-      const x = Math.max(0, t.clientX - x0)
-      const dy = Math.abs(t.clientY - y0)
-      if (on === null) {
-        // From the very edge, claim the touch at once, before iOS can start scrolling the messages.
-        if (edge && e.cancelable) e.preventDefault()
-        if (x < 10 && dy < 10) return
-        on = edge ? x > dy : x > dy * 1.5
-        if (!on) return
-        setPeek(true)
-        el.style.transition = 'none'
-      }
-      if (e.cancelable) e.preventDefault()
-      vx = (x - dx) / Math.max(1, e.timeStamp - last)
-      dx = x; last = e.timeStamp
-      el.style.transform = `translateX(${dx}px)`
-    }
-    const end = () => {
-      if (!on) return void (on = false)
-      on = false
-      const back = dx > el.offsetWidth / 3 || (vx > 0.35 && dx > 40)
-      el.style.transition = 'transform 180ms ease-out'
-      el.style.transform = `translateX(${back ? el.offsetWidth : 0}px)`
-      setTimeout(() => {
-        el.style.transition = el.style.transform = ''
-        if (back) fog.openChat(null)
-        setPeek(false)
-      }, 180)
-    }
-    const opts = { capture: true, passive: false }
-    el.addEventListener('touchstart', start, { capture: true, passive: true })
-    el.addEventListener('touchmove', move, opts)
-    el.addEventListener('touchend', end, true)
-    el.addEventListener('touchcancel', end, true)
-    return () => {
-      el.style.touchAction = ''
-      el.removeEventListener('touchstart', start, true)
-      el.removeEventListener('touchmove', move, true)
-      el.removeEventListener('touchend', end, true)
-      el.removeEventListener('touchcancel', end, true)
-    }
-  }, [active])
-}
-
 function Main() {
   const active = useFog((s) => s.active)
   const lockPrompted = useFog((s) => s.settings.lockPrompted)
@@ -913,7 +839,7 @@ function Main() {
   useBackButton()
   const mainEl = useRef<HTMLElement>(null)
   const [peek, setPeek] = useState(false)
-  useSwipeBack(mainEl, active, setPeek)
+  useSwipeBack(mainEl, active, () => fog.openChat(null), setPeek)
   useEffect(() => {
     if (!lockPrompted) db.lockEnabled().then((on) => (on ? fog.updateSettings({ lockPrompted: true }) : setProtect('ask')))
   }, [])
@@ -925,7 +851,7 @@ function Main() {
     window.addEventListener('fog-share', take)
     return () => window.removeEventListener('fog-share', take)
   }, [])
-  const [panel, setPanel] = useState<'none' | 'settings' | 'new' | 'group' | 'archived' | 'requests' | 'starred' | 'storage'>('none')
+  const [panel, setPanel] = useState<'none' | 'settings' | 'new' | 'group' | 'archived' | 'requests' | 'starred' | 'storage' | 'appearance'>('none')
   const aside = useRef<HTMLElement>(null)
   const width = useFog((s) => s.settings.sidebar ?? 360)
   const collapsed = useFog((s) => !!s.settings.sidebarCollapsed)
@@ -934,6 +860,7 @@ function Main() {
   // the preview is either the rail or a real chat list, never a full list squeezed in between.
   const rail = panel === 'none' && (dragW === null ? collapsed : dragW === RAIL)
   const [info, setInfo] = useState(false)
+  const [find, setFind] = useState(0)
   const [deleteId, setDeleteId] = useState<string>()
   const deleting = useFog((s) => deleteId ? s.chats[deleteId] : undefined)
   const search = useRef<HTMLInputElement>(null)
@@ -975,9 +902,15 @@ function Main() {
           onSearch={() => (fog.updateSettings({ sidebarCollapsed: false }), setTimeout(() => search.current?.focus(), 220))}
         />
         <SidebarHandle aside={aside} width={width} collapsed={collapsed} onDrag={setDragW} />
-        {panel === 'settings' && <Settings onClose={() => setPanel('none')} onOpen={setPanel} />}
-        {panel === 'starred' && <Starred onClose={() => setPanel('none')} />}
-        {panel === 'storage' && <Storage onClose={() => setPanel('none')} />}
+        {/* Settings stays underneath its own panels, scrolled to where it was. */}
+        {['settings', 'starred', 'storage', 'appearance'].includes(panel) && (
+          <div className="contents" inert={panel !== 'settings'}>
+            <Settings onClose={() => setPanel('none')} onOpen={setPanel} />
+          </div>
+        )}
+        {panel === 'starred' && <Starred onClose={() => setPanel(fog.getState().active && matchMedia('(max-width: 767px)').matches ? 'none' : 'settings')} />}
+        {panel === 'storage' && <Storage onClose={() => setPanel('settings')} />}
+        {panel === 'appearance' && <Appearance onClose={() => setPanel('settings')} />}
         {panel === 'new' && <NewChat onClose={() => setPanel('none')} onGroup={() => setPanel('group')} />}
         {panel === 'group' && <NewGroup onClose={() => setPanel('none')} />}
         {panel === 'archived' && <Archived onClose={() => setPanel('none')} />}
@@ -985,9 +918,9 @@ function Main() {
       </aside>
       <main
         ref={mainEl}
-        className={`min-w-0 flex-1 ${active ? '' : 'max-md:hidden'} ${peek ? 'absolute inset-x-0 top-[env(safe-area-inset-top)] bottom-0 z-10 bg-panel shadow-[-8px_0_24px_rgba(0,0,0,.25)]' : ''}`}
+        className={`min-w-0 flex-1 ${active ? '' : 'max-md:hidden'} ${peek ? 'absolute inset-x-0 top-[env(safe-area-inset-top)] bottom-0 z-10 bg-panel shadow-[-8px_0_24px_rgba(0,0,0,.25)] outline outline-line' : ''}`}
       >
-        {active ? <ChatPane key={active} id={active} onInfo={() => setInfo((v) => !v)} onDelete={() => setDeleteId(active)} /> : <EmptyPane />}
+        {active ? <ChatPane key={active} id={active} find={find} onInfo={() => setInfo((v) => !v)} onDelete={() => setDeleteId(active)} /> : <EmptyPane />}
       </main>
       {shared && (
         <ForwardDialog
@@ -999,7 +932,7 @@ function Main() {
         />
       )}
       {deleting && <DeleteChatDialog chat={deleting} onClose={() => setDeleteId(undefined)} />}
-      {active && info && <ChatInfo key={active} id={active} onClose={() => setInfo(false)} />}
+      {active && info && <ChatInfo key={active} id={active} onClose={() => setInfo(false)} onSearch={() => (setInfo(false), setFind((n) => n + 1))} />}
       {joining && <JoinDialog key={joining.k} j={joining} />}
       {protect === 'ask' && (
         <Dialog
@@ -1024,8 +957,9 @@ function Main() {
 
 function EmptyPane() {
   return (
-    <div className="fogbank grid h-full place-items-center">
-      <span className="rounded-full bg-black/25 px-4 py-1.5 text-sm font-medium text-white backdrop-blur-md dark:bg-white/10">{tr('Select a chat to start messaging')}</span>
+    <div className="relative isolate grid h-full place-items-center">
+      <Background />
+      <span className="rounded-full bg-chip px-4 py-1.5 text-sm font-medium text-white backdrop-blur-md">{tr('Select a chat to start messaging')}</span>
     </div>
   )
 }
@@ -1143,7 +1077,7 @@ function Sidebar({
         onKeyDown={(e) => {
           // Arrow keys move between chats, like a list.
           if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
-          const rows = [...e.currentTarget.querySelectorAll<HTMLElement>(':scope > button')]
+          const rows = [...e.currentTarget.querySelectorAll<HTMLElement>(':scope > button, :scope > [data-row] > button')]
           const i = rows.indexOf(document.activeElement as HTMLElement)
           if (i < 0) return
           e.preventDefault()
@@ -1586,6 +1520,8 @@ function SidebarHandle({ aside, width, collapsed, onDrag }: { aside: React.RefOb
   )
 }
 
+/** How far a chat row is swiped before letting go does something. */
+const SWIPE = 72
 function ChatRow({ chat, active, compact }: { chat: Chat; active: boolean; compact?: boolean }) {
   const person = useFog((s) => s.people[chat.id])
   const people = useFog((s) => s.people)
@@ -1602,6 +1538,34 @@ function ChatRow({ chat, active, compact }: { chat: Chat; active: boolean; compa
   const quiet = muted || (mode === 'mentions' && !chat.mentions)
   const [muteDialog, setMuteDialog] = useState(false)
   const [foldering, setFoldering] = useState(false)
+  const archive = () => (fog.archiveChat(chat.id, !chat.archived), fog.toast(chat.archived ? tr('Chat unarchived') : tr('Chat archived')))
+  // Touch: swipe left to archive, right to mark read or unread. In the archive panel a swipe right goes back.
+  const [dx, setDx] = useState(0)
+  const from = useRef<{ x: number; y: number; on: boolean } | null>(null)
+  const swiped = useRef(false) // the tap that ends a swipe doesn't open the chat
+  const settle = (act: boolean) => {
+    if (act && from.current?.on && Math.abs(dx) >= SWIPE) (navigator.vibrate?.(8), dx < 0 ? archive() : fog.markUnread(chat.id, !unread))
+    from.current = null
+    setDx(0)
+    setTimeout(() => (swiped.current = false), 100)
+  }
+  const swipe = {
+    onPointerDown: (e: React.PointerEvent) => {
+      press.onPointerDown(e)
+      swiped.current = false
+      if (e.pointerType === 'touch' && !chat.request) from.current = { x: e.clientX, y: e.clientY, on: false }
+    },
+    onPointerMove: (e: React.PointerEvent) => {
+      press.onPointerMove(e)
+      const s = from.current
+      if (!s || menu) return
+      const x = e.clientX - s.x
+      if (!s.on && Math.abs(x) > 12 && Math.abs(x) > Math.abs(e.clientY - s.y) * 1.5) s.on = swiped.current = true
+      if (s.on) setDx(Math.max(-SWIPE - 24, Math.min(chat.archived ? 0 : SWIPE + 24, x)))
+    },
+    onPointerUp: () => (press.onPointerUp(), settle(true)),
+    onPointerCancel: () => (press.onPointerCancel(), settle(false)),
+  }
   const who = last && !last.sys && chat.group ? (last.mine ? tr('You') : personName(last.from ?? '', people[last.from ?? ''])) : null
   if (compact)
     return (
@@ -1621,10 +1585,18 @@ function ChatRow({ chat, active, compact }: { chat: Chat; active: boolean; compa
     )
   return (
     <>
+      <div data-row className="relative overflow-hidden rounded-2xl">
+      {dx !== 0 && (
+        <span className={`absolute inset-0 flex items-center rounded-2xl px-6 ${dx > 0 ? '' : 'justify-end'} ${Math.abs(dx) >= SWIPE ? 'bg-lamp text-lamp-ink' : 'bg-raised text-muted'}`} aria-hidden>
+          <Icon name={dx > 0 ? (unread ? 'check' : 'unread') : 'archive'} />
+        </span>
+      )}
       <button
-        onClick={() => fog.openChat(chat.id)}
+        onClick={() => !swiped.current && fog.openChat(chat.id)}
         {...press}
-        className={`flex w-full items-center gap-3 rounded-2xl p-2.5 text-left transition select-none ${active ? 'bg-lamp/20 dark:bg-lamp/[0.13]' : 'hover:bg-hover'} ${menu ? 'bg-hover' : ''}`}
+        {...swipe}
+        style={{ touchAction: 'pan-y', transform: dx ? `translateX(${dx}px)` : undefined, transition: dx ? 'none' : undefined }}
+        className={`flex w-full items-center gap-3 rounded-2xl p-2.5 text-left transition select-none ${dx ? 'bg-panel' : active ? 'bg-lamp/20 dark:bg-lamp/[0.13]' : 'hover:bg-hover'} ${menu ? 'bg-hover' : ''}`}
       >
         <Avatar id={chat.id} name={title} src={chatAvatar(chat, person)} size={54} />
         <div className="min-w-0 flex-1">
@@ -1667,13 +1639,14 @@ function ChatRow({ chat, active, compact }: { chat: Chat; active: boolean; compa
           </div>
         </div>
       </button>
+      </div>
       {menu && (
         <Menu at={menu} onClose={() => setMenu(null)}>
           {!chat.archived && <MenuItem icon={chat.pinned ? 'unpin' : 'pin'} label={chat.pinned ? tr('Unpin') : tr('Pin to top')} onClick={() => (fog.pinChat(chat.id, !chat.pinned), setMenu(null))} />}
           <MenuItem icon={unread ? 'check' : 'unread'} label={unread ? tr('Mark as read') : tr('Mark as unread')} onClick={() => (fog.markUnread(chat.id, !unread), setMenu(null))} />
           {chat.group ? <MenuItem icon="bell" label={tr('Notifications')} onClick={() => (setMuteDialog(true), setMenu(null))} /> : chat.id !== SAVED && <MenuItem icon={muted ? 'bell' : 'bellOff'} label={muted ? tr('Unmute') : tr('Mute')} onClick={() => (muted ? fog.muteChat(chat.id, 0) : setMuteDialog(true), setMenu(null))} />}
           {!chat.request && <MenuItem icon="folder" label={tr('Add to folder')} onClick={() => (setFoldering(true), setMenu(null))} />}
-          <MenuItem icon="archive" label={chat.archived ? tr('Unarchive') : tr('Archive')} onClick={() => (fog.archiveChat(chat.id, !chat.archived), setMenu(null), fog.toast(chat.archived ? tr('Chat unarchived') : tr('Chat archived')))} />
+          <MenuItem icon="archive" label={chat.archived ? tr('Unarchive') : tr('Archive')} onClick={() => (archive(), setMenu(null))} />
           <MenuItem icon="trash" label={chat.group && !chat.group.left ? tr('Leave and delete') : tr('Delete chat')} danger onClick={() => (setDel(true), setMenu(null))} />
         </Menu>
       )}
@@ -1864,7 +1837,9 @@ function DeleteChatDialog({ chat, onClose }: { chat: Chat; onClose: () => void }
 // ---------- settings ----------
 function WhatsNew({ onClose }: { onClose: () => void }) {
   const updates = [
-    ['back', tr('Back button fixed on Android'), tr('Back now takes you to the previous screen instead of closing Fog.')],
+    ['palette', tr('Themes and colors'), tr('Pick an accent color, or true black for OLED screens, in Settings.')],
+    ['image', tr('Chat backgrounds'), tr('Use a built-in one, a color or your own photo, for all chats or just one.')],
+    ['archive', tr('Swipe your chats'), tr('On a phone, swipe a chat left to archive it, or right to mark it as read or unread.')],
   ]
   return (
     <Dialog title={tr('What’s new in Fog {version}', { version: fog.RELEASE })} onClose={onClose} actions={<Button onClick={onClose}>{tr('Got it')}</Button>}>
@@ -1952,7 +1927,7 @@ function ReleaseHint({ compact = false }: { compact?: boolean }) {
             <Icon name="sparkle" className="size-5 shrink-0 text-lamp" />
             <span className="min-w-0">
               <span className="block truncate text-sm font-semibold">{label}</span>
-              <span className="block truncate text-sm text-muted">{tr('Back button fixed on Android')}</span>
+              <span className="block truncate text-sm text-muted">{tr('Themes and colors')}</span>
             </span>
           </button>
           <IconButton icon="close" label={tr('Dismiss release notes')} onClick={dismiss} className="size-9 shrink-0" />
@@ -1963,7 +1938,7 @@ function ReleaseHint({ compact = false }: { compact?: boolean }) {
   )
 }
 
-function Settings({ onClose, onOpen }: { onClose: () => void; onOpen: (panel: 'starred' | 'storage') => void }) {
+function Settings({ onClose, onOpen }: { onClose: () => void; onOpen: (panel: 'starred' | 'storage' | 'appearance') => void }) {
   const directory = useFog((s) => s.directory)
   const me = useFog((s) => s.me)!
   const profile = useFog((s) => s.profile)
@@ -2044,39 +2019,9 @@ function Settings({ onClose, onOpen }: { onClose: () => void; onOpen: (panel: 's
       <p className="mt-2 px-3 text-sm text-muted">{tr('Your name and photo are end-to-end encrypted and only shared with people you message.')}</p>
 
       <Section title={tr('Appearance')}>
-        <div className="px-3 py-2">
-          <div className="grid grid-cols-3 gap-1 rounded-xl bg-raised p-1" role="radiogroup" aria-label={tr('Theme')}>
-            {(['system', 'light', 'dark'] as const).map((t) => (
-              <button
-                key={t}
-                role="radio"
-                aria-checked={settings.theme === t}
-                onClick={() => fog.updateSettings({ theme: t })}
-                className={`h-9 rounded-lg text-sm font-medium transition ${settings.theme === t ? 'bg-panel shadow-sm dark:bg-hover' : 'text-muted hover:text-ink'}`}
-              >
-                {{ system: tr('System'), light: tr('Light'), dark: tr('Dark') }[t]}
-              </button>
-            ))}
-          </div>
-          <label className="mt-4 flex items-center gap-3">
-            <span className="text-sm text-muted">A</span>
-            <input
-              type="range"
-              min={14}
-              max={20}
-              value={settings.textSize}
-              onChange={(e) => fog.updateSettings({ textSize: Number(e.target.value) })}
-              className="flex-1 accent-[var(--lamp)]"
-              aria-label={tr('Message text size')}
-            />
-            <span className="text-lg text-muted">A</span>
-          </label>
-          <div className="fogbank mt-3 flex flex-col gap-1.5 rounded-2xl px-5 py-3">
-            <span className="text-msg tail-in relative self-start rounded-[18px] rounded-bl-[4px] bg-in px-3 py-1.5">{tr('Is this text size comfortable?')}</span>
-            <span className="text-msg tail-out relative self-end rounded-[18px] rounded-br-[4px] bg-out px-3 py-1.5 text-out-ink">{tr('Just right 👌')}</span>
-          </div>
-        </div>
-        <label className="flex items-center gap-4 px-3 py-3">
+        <Row icon="palette" title={tr('Theme and chat background')} sub={tr('Colors, black mode, text size')} onClick={() => onOpen('appearance')} right={<Icon name="next" className="size-5 text-muted" />} />
+        <label className="flex items-center gap-4 px-3 py-2">
+          <Icon name="text" className="size-6 shrink-0 text-muted" />
           <span className="flex-1">{tr('Language')}</span>
           <select value={chosenLang() ?? ''} onChange={(e) => setLang((e.target.value || null) as Lang | null)} className="h-10 rounded-xl bg-raised px-3 text-sm font-medium outline-none">
             <option value="">{tr('System')}</option>
@@ -2087,6 +2032,9 @@ function Settings({ onClose, onOpen }: { onClose: () => void; onOpen: (panel: 's
             ))}
           </select>
         </label>
+        {matchMedia('(pointer: coarse)').matches && (
+          <Row icon="send" title={tr('Return key sends')} sub={tr('Off: it starts a new line')} right={<Toggle label={tr('Return key sends')} on={!settings.returnNewline} onChange={(v) => fog.updateSettings({ returnNewline: !v })} />} />
+        )}
       </Section>
 
       <Section title={tr('Notifications')}>
@@ -3278,11 +3226,12 @@ function GroupMembers({ chat, add, onClose }: { chat: Chat; add: () => void; onC
 }
 
 // ---------- chat info ----------
-function ChatInfo({ id, onClose }: { id: string; onClose: () => void }) {
+function ChatInfo({ id, onClose, onSearch }: { id: string; onClose: () => void; onSearch: () => void }) {
   const chat = useFog((s) => s.chats[id])
   const person = useFog((s) => s.people[id])
   const me = useFog((s) => s.me)!
-  const [dialog, setDialog] = useState<'none' | 'delete' | 'add' | 'leave' | 'mute' | 'activity' | 'timer' | 'block' | 'report' | 'scan' | 'note' | 'starred'>('none')
+  const [dialog, setDialog] = useState<'none' | 'delete' | 'add' | 'leave' | 'mute' | 'activity' | 'timer' | 'block' | 'report' | 'scan' | 'note' | 'starred' | 'wall'>('none')
+  const ownWall = useFog((s) => !!s.settings.walls?.[id])
   useFog((s) => s.blocked)
   const [name, setName] = useState(chat?.name ?? '')
   useEffect(() => setName(chat?.name ?? ''), [chat?.name])
@@ -3364,6 +3313,10 @@ function ChatInfo({ id, onClose }: { id: string; onClose: () => void }) {
           {manage && <Row icon="shield" title={tr('Only admins can write')} sub={g!.info?.lock ? tr('Messages others write from an older version of Fog are hidden from everyone who has updated.') : tr('Off: everyone can write')} right={<Toggle label={tr('Only admins can write')} on={!!g!.info?.lock} onChange={(lock) => void fog.updateGroup(id, { lock }).catch(groupError)} />} />}
         </div>
       )}
+      <div className="mb-3 rounded-2xl bg-raised p-1">
+        <Row icon="search" title={tr('Search this chat')} onClick={onSearch} />
+        <Row icon="palette" title={tr('Chat background')} sub={ownWall ? tr('Only for this chat') : tr('Same as your other chats')} onClick={() => setDialog('wall')} />
+      </div>
       {!g && !saved && (
         <div className="rounded-2xl bg-raised p-1">
           <Row icon="pencil" title={tr('Nickname and note')} sub={tr('Only you see these')} onClick={() => setDialog('note')} />
@@ -3417,7 +3370,7 @@ function ChatInfo({ id, onClose }: { id: string; onClose: () => void }) {
           </p>
           <div className="mx-3 mt-3 flex items-center gap-4 rounded-2xl bg-raised p-4">
             <img src={`data:image/svg+xml;utf8,${encodeURIComponent(renderSVG(fog.safetyQr(id), { border: 1, blackColor: '#15202b', whiteColor: '#ffffff' }))}`} alt={tr('Your safety code for this chat')} className="size-28 shrink-0 rounded-lg bg-white p-1" />
-            <div className="grid flex-1 grid-cols-3 gap-x-2 gap-y-1 font-mono text-sm tabular-nums">
+            <div className="grid flex-1 grid-cols-3 gap-x-2 gap-y-1 font-mono text-sm tabular-nums max-[360px]:text-[11px]">
               {sn.map((s, i) => (
                 <span key={i}>{s}</span>
               ))}
@@ -3446,6 +3399,7 @@ function ChatInfo({ id, onClose }: { id: string; onClose: () => void }) {
 
       {dialog === 'delete' && <DeleteChatDialog chat={chat} onClose={() => setDialog('none')} />}
       {dialog === 'mute' && (g ? <GroupNotifications chat={chat} onClose={() => setDialog('none')} /> : <MuteDialog id={id} onClose={() => setDialog('none')} />)}
+      {dialog === 'wall' && <WallDialog chat={id} onClose={() => setDialog('none')} />}
       {dialog === 'note' && <NoteDialog id={id} onClose={() => setDialog('none')} />}
       {dialog === 'activity' && <GroupActivity chat={chat} onClose={() => setDialog('none')} />}
       {dialog === 'scan' && (

@@ -13,6 +13,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -24,6 +25,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import androidx.core.view.WindowCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
@@ -257,6 +259,22 @@ class FogPlugin(private val activity: Activity) : Plugin(activity) {
     fun privacy(invoke: Invoke) {
         val on = invoke.getArgs().optBoolean("on", false)
         activity.runOnUiThread { if (Build.VERSION.SDK_INT >= 33) activity.setRecentsScreenshotEnabled(!on) }
+        invoke.resolve()
+    }
+
+    /** Fog's own theme can differ from the phone's: color the strips behind the system bars, and their icons, to match it. */
+    @Command
+    fun theme(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val dark = args.optBoolean("dark", false)
+        activity.runOnUiThread {
+            val view = activity.window.decorView
+            runCatching { view.setBackgroundColor(Color.parseColor(args.optString("bar"))) }
+            WindowCompat.getInsetsController(activity.window, view).apply {
+                isAppearanceLightStatusBars = !dark
+                isAppearanceLightNavigationBars = !dark
+            }
+        }
         invoke.resolve()
     }
 

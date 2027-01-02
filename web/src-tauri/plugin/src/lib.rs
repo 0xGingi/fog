@@ -107,6 +107,17 @@ pub async fn lock_privacy<R: Runtime>(app: &AppHandle<R>, on: bool) {
     let _ = app.state::<Native<R>>().0.run_mobile_plugin_async::<()>("privacy", Args { on }).await;
 }
 
+/// Match the status and navigation bars to Fog's theme, which can differ from the phone's.
+pub async fn set_theme<R: Runtime>(app: &AppHandle<R>, theme: String, dark: bool, bar: String) {
+    #[derive(Serialize)]
+    struct Args {
+        theme: String,
+        dark: bool,
+        bar: String,
+    }
+    let _ = app.state::<Native<R>>().0.run_mobile_plugin_async::<()>("theme", Args { theme, dark, bar }).await;
+}
+
 /// What another app shared with Fog.
 #[derive(Deserialize)]
 pub struct Shared {

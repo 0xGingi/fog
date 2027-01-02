@@ -1,7 +1,8 @@
 @import 'tailwindcss';
 @import '@fontsource-variable/onest';
 
-/* Theme is chosen in JS (System / Light / Dark) and written to <html data-theme>. */
+/* Theme is chosen in JS (applyTheme in fog.ts) and written to <html>: data-theme (light / dark), data-oled
+   (dark with true black) and data-accent. */
 @custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
 
 /* Fog palette. Light: cool mist greys with sodium-lamp amber (fog lights are amber).
@@ -26,6 +27,7 @@
   --pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='76 136 372 240' fill='%23fff'%3E%3Cpath d='M294.95 140.64A120 120 0 1 1 328 376H261.9A120 120 0 0 0 294.95 140.64z' fill-opacity='.12'/%3E%3Cpath d='M228.95 140.64A120 120 0 1 1 262 376H195.9A120 120 0 0 0 228.95 140.64z' fill-opacity='.24'/%3E%3Cpath d='M196 136a120 120 0 0 1 0 240H102a26 26 0 0 1-26-26V256a120 120 0 0 1 120-120z' fill-opacity='.4'/%3E%3C/svg%3E");
   --danger: #c8412f;
   --scrim: rgba(12, 18, 24, 0.45);
+  --chip: rgba(0, 0, 0, 0.25);
   --msg: 16px;
 }
 /* Before JS sets data-theme, follow the system so dark users never see a white flash. */
@@ -57,7 +59,44 @@
   --pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='76 136 372 240' fill='%23a8c0da'%3E%3Cpath d='M294.95 140.64A120 120 0 1 1 328 376H261.9A120 120 0 0 0 294.95 140.64z' fill-opacity='.02'/%3E%3Cpath d='M228.95 140.64A120 120 0 1 1 262 376H195.9A120 120 0 0 0 228.95 140.64z' fill-opacity='.04'/%3E%3Cpath d='M196 136a120 120 0 0 1 0 240H102a26 26 0 0 1-26-26V256a120 120 0 0 1 120-120z' fill-opacity='.065'/%3E%3C/svg%3E");
   --danger: #f0735f;
   --scrim: rgba(0, 0, 0, 0.6);
+  --chip: rgba(255, 255, 255, 0.1);
   color-scheme: dark;
+}
+/* True black for OLED screens: those pixels are off. Surfaces that sit on top get a faint step up, or a ring. */
+:root[data-oled='true'] {
+  --bg: #000000;
+  --panel: #000000;
+  --raised: #15181c;
+  --hover: #1b1f24;
+  --line: #23282e;
+  --in: #1b2026;
+  --chat: #000000;
+  --muted: #8b96a3;
+}
+/* Accents other than amber: one recipe, turned to a hue. Lightness is fixed, so every hue keeps its contrast. */
+[data-accent='rose'] { --hue: 5; --c: 1; }
+[data-accent='moss'] { --hue: 150; --c: 0.85; }
+[data-accent='sea'] { --hue: 240; --c: 1; }
+[data-accent='violet'] { --hue: 300; --c: 1; }
+[data-accent='slate'] { --hue: 250; --c: 0.22; }
+[data-accent]:not([data-accent='amber']) {
+  --lamp: oklch(0.54 calc(0.14 * var(--c)) var(--hue));
+  --lamp-ink: #ffffff;
+  --out: oklch(0.91 calc(0.05 * var(--c)) var(--hue));
+  --out-ink: oklch(0.24 calc(0.04 * var(--c)) var(--hue));
+  --out-meta: oklch(0.47 calc(0.06 * var(--c)) var(--hue));
+  --out-accent: oklch(0.46 calc(0.12 * var(--c)) var(--hue));
+  --tick: var(--out-accent);
+}
+[data-theme='dark'][data-accent]:not([data-accent='amber']),
+[data-theme='dark'] [data-accent]:not([data-accent='amber']) {
+  --lamp: oklch(0.77 calc(0.12 * var(--c)) var(--hue));
+  --lamp-ink: oklch(0.2 calc(0.04 * var(--c)) var(--hue));
+  --out: oklch(0.38 calc(0.08 * var(--c)) var(--hue));
+  --out-ink: oklch(0.96 calc(0.015 * var(--c)) var(--hue));
+  --out-meta: oklch(0.79 calc(0.05 * var(--c)) var(--hue));
+  --out-accent: oklch(0.85 calc(0.09 * var(--c)) var(--hue));
+  --tick: oklch(0.88 calc(0.1 * var(--c)) var(--hue));
 }
 
 @theme inline {
@@ -79,16 +118,23 @@
   --color-in: var(--in);
   --color-danger: var(--danger);
   --color-scrim: var(--scrim);
+  --color-chip: var(--chip);
 }
 
 html,
 body {
   height: 100%;
 }
-#root {
+#root,
+.overlay {
   /* The keyboard covers the home-indicator padding, so most of that padding slides under it (no
      jump) and the composer keeps its usual small gap above the keyboard. */
   height: calc(var(--app-h, 100dvh) - var(--keyboard-lift));
+}
+/* Full-screen dialogs cover exactly what the app does, so the keyboard never hides them. */
+.overlay {
+  position: fixed;
+  inset: 0 0 auto;
 }
 /* Bottom padding for the home indicator; none while the keyboard is up (see main.tsx). */
 :root {
@@ -130,6 +176,39 @@ body {
 /* The chat backdrop: the logo's fading bubble, large and faint behind the messages. */
 .fogbank {
   background: var(--chat) var(--pattern) no-repeat right -6rem top 45% / clamp(30rem, 80%, 52rem) auto;
+}
+
+/* The other chat backgrounds (WALLS in fog.ts). Each is two or three tints over the chat colour, so one
+   definition works in light, dark and black. */
+.wall {
+  --a: transparent;
+  --b: transparent;
+  background: var(--chat) no-repeat;
+  background-image: linear-gradient(165deg, var(--a), transparent 55%), linear-gradient(345deg, var(--b), transparent 60%);
+}
+.wall[data-wall='fog'] {
+  background: var(--chat) var(--pattern) no-repeat right -6rem top 45% / clamp(30rem, 80%, 52rem) auto;
+}
+/* In the picker, the logo fits the tile. */
+[role='radio'] .wall[data-wall='fog'] {
+  background-position: center;
+  background-size: 75% auto;
+}
+.wall[data-wall='dawn'] { --a: oklch(0.8 0.1 20 / var(--tint)); --b: oklch(0.85 0.11 80 / var(--tint)); }
+.wall[data-wall='tide'] { --a: oklch(0.78 0.1 240 / var(--tint)); --b: oklch(0.84 0.1 185 / var(--tint)); }
+.wall[data-wall='grove'] { --a: oklch(0.84 0.1 125 / var(--tint)); --b: oklch(0.78 0.09 165 / var(--tint)); }
+.wall[data-wall='dusk'] { --a: oklch(0.72 0.12 285 / var(--tint)); --b: oklch(0.78 0.11 340 / var(--tint)); }
+.wall[data-wall='dots'] {
+  background: radial-gradient(circle, var(--mark) 1.1px, transparent 1.6px) 0 0 / 18px 18px var(--chat);
+}
+.wall[data-wall='rain'] {
+  background: repeating-linear-gradient(112deg, color-mix(in oklab, var(--mark) 60%, transparent) 0 1px, transparent 1px 13px) var(--chat);
+}
+:root { --tint: 0.6; --mark: rgba(21, 32, 43, 0.13); }
+:root[data-theme='dark'] { --tint: 0.34; --mark: rgba(168, 192, 218, 0.2); }
+/* Over a photo or your own colour, the small labels need their own backing. */
+.on-photo {
+  --chip: rgba(0, 0, 0, 0.45);
 }
 
 /* Recovery words stay fogged until revealed. */
@@ -247,9 +326,27 @@ body {
   .chat-enter {
     animation: slide-in-right 300ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
+  /* Panels too, so that swiping right to go back means the same thing everywhere. */
+  .slide-in {
+    animation-name: slide-in-right;
+  }
+  .slide-out {
+    animation-name: slide-out-right;
+  }
 }
 .pop {
   animation: pop 200ms cubic-bezier(0.2, 0.9, 0.3, 1.4);
+}
+/* Phones: dialogs come up from the bottom edge, near the thumb. */
+@media (max-width: 767px) {
+  .sheet {
+    animation: sheet 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+}
+@keyframes sheet {
+  from {
+    transform: translateY(100%);
+  }
 }
 @keyframes pop {
   from {
@@ -326,6 +423,10 @@ body {
     -webkit-user-select: none;
     user-select: none;
     -webkit-touch-callout: none;
+  }
+  /* There's no hover on touch: show what's being pressed, over whatever background it has. */
+  :is(button, label:has(input)):active:not(:disabled) {
+    background-image: linear-gradient(color-mix(in oklab, currentColor 9%, transparent) 0 0);
   }
   input,
   textarea,

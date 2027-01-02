@@ -148,8 +148,13 @@ export type Chat = {
 }
 export type Person = { username?: string | null; name?: string; /** Our own name for them, and a note: only our devices know. */ nick?: string; note?: string; noted?: number; avatar?: string; sent?: number; /** Their sealed-sender access key. */ ak?: string; /** Their sealed-sender wrap key (never sent to the server), and which of their devices open wrapped messages. */ wk?: string; wd?: number[]; /** Devices that understand upgraded groups. */ gd?: number[]; /** Safety number confirmed in person. */ verified?: boolean; /** A bot, and what it offers. */ bot?: BotInfo; /** Their devices the server says were unlinked (ids aren't reused): sealed messages from one are refused. */ gone?: number[] }
 export type Profile = { name: string; avatar?: string; v: number; bot?: BotInfo }
-export const RELEASE = '0.11.2'
-export type Settings = { seenRelease?: string; readReceipts: boolean; typing: boolean; sounds: boolean; theme: 'system' | 'light' | 'dark'; textSize: number; linkPreviews: boolean; relayCalls: boolean; autoLock: number; lockPrompted?: boolean; /** Encrypted chat backup to the server (main device; on unless turned off). */ backup?: boolean; /** With it, a copy of photos, voice messages, stickers and GIFs (off unless turned on). */ backupMedia?: boolean; /** Web: notifications through the browser's push service while Fog is closed (off unless turned on). */ webPush?: boolean; /** Desktop app: native notifications. */ notifications?: boolean; /** Show the sender and text in notifications (off: just "New message"). */ previews?: boolean; /** Desktop layout: chat list width, or folded to an avatar rail. */ sidebar?: number; sidebarCollapsed?: boolean }
+export const RELEASE = '0.12.0'
+export const ACCENTS = ['amber', 'rose', 'moss', 'sea', 'violet', 'slate'] as const
+export type Accent = (typeof ACCENTS)[number]
+export const WALLS = ['fog', 'plain', 'dawn', 'tide', 'grove', 'dusk', 'dots', 'rain'] as const
+/** A chat background: a built-in one (index.css), a colour, or a photo from this device. `dim` is 0-80 (%). */
+export type Wall = { k: (typeof WALLS)[number] } | { k: 'color'; c: string } | { k: 'photo'; lid: string; dim: number; blur?: boolean }
+export type Settings = { seenRelease?: string; readReceipts: boolean; typing: boolean; sounds: boolean; theme: 'system' | 'light' | 'dark'; /** Dark mode uses true black (OLED screens). */ oled?: boolean; accent?: Accent; /** Chat background: for every chat, and for single chats that have their own. Kept on this device. */ wall?: Wall; walls?: Record<string, Wall>; /** Return makes a new line instead of sending (phones). */ returnNewline?: boolean; textSize: number; linkPreviews: boolean; relayCalls: boolean; autoLock: number; lockPrompted?: boolean; /** Encrypted chat backup to the server (main device; on unless turned off). */ backup?: boolean; /** With it, a copy of photos, voice messages, stickers and GIFs (off unless turned on). */ backupMedia?: boolean; /** Web: notifications through the browser's push service while Fog is closed (off unless turned on). */ webPush?: boolean; /** Desktop app: native notifications. */ notifications?: boolean; /** Show the sender and text in notifications (off: just "New message"). */ previews?: boolean; /** Desktop layout: chat list width, or folded to an avatar rail. */ sidebar?: number; sidebarCollapsed?: boolean }
 export type State = {
   localDeletionFailed?: boolean
   phase: 'loading' | 'locked' | 'unlock' | 'terms' | 'delete' | 'deleted' | 'welcome' | 'username' | 'app'
@@ -279,7 +284,7 @@ let state: State = {
   people: {},
   active: null,
   // Calls go through our relay by default, so the people you call never see your IP address.
-  settings: { readReceipts: true, typing: true, sounds: true, theme: 'system', textSize: 16, linkPreviews: false, relayCalls: true, autoLock: 5 },
+  settings: { readReceipts: true, typing: true, sounds: true, theme: 'system', textSize: 16, linkPreviews: false, relayCalls: true, autoLock: 5, ...savedLook() },
   jump: null,
   toast: null,
   stickers: [],
@@ -556,13 +561,36 @@ document.addEventListener('visibilitychange', () => pushOn && state.conn === 'on
 
 // ---------- theme ----------
 const mq = matchMedia('(prefers-color-scheme: dark)')
+let shownBars = ''
+/** The theme is also kept outside the encrypted store: the lock screen and the first paint need it. */
+function savedLook(): Partial<Settings> {
+  try {
+    const { theme, oled, accent } = JSON.parse(globalThis.localStorage?.getItem('fog-look') ?? '{}')
+    return { ...(['light', 'dark'].includes(theme) && { theme }), ...(oled === true && { oled }), ...(ACCENTS.includes(accent) && { accent }) }
+  } catch {
+    return {}
+  }
+}
+function saveLook() {
+  try {
+    const { theme, oled, accent } = state.settings
+    globalThis.localStorage?.setItem('fog-look', JSON.stringify({ theme, oled, accent }))
+  } catch {}
+}
 function applyTheme() {
   const s = state.settings
   const t = s.theme === 'system' ? (mq.matches ? 'dark' : 'light') : s.theme
   const root = document.documentElement
   root.dataset.theme = t
+  root.dataset.oled = String(t === 'dark' && !!s.oled)
+  root.dataset.accent = s.accent ?? 'amber'
   root.style.setProperty('--msg', `${s.textSize}px`)
-  document.querySelector('meta[name=theme-color]')?.setAttribute('content', t === 'dark' ? '#17202a' : '#ffffff')
+  const bar = t === 'light' ? '#ffffff' : s.oled ? '#000000' : '#17202a' // --panel in index.css
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', bar)
+  // Native apps: the system bars (phones) or the title bar (desktop) match too.
+  const bars = `${s.theme} ${bar}`
+  if (bars !== shownBars) desktop?.invoke('set_theme', { theme: s.theme, dark: t === 'dark', bar }).catch(() => {})
+  shownBars = bars
 }
 mq.addEventListener('change', applyTheme)
 applyTheme()
@@ -642,6 +670,7 @@ export async function boot() {
   // an upgrade hint to existing installations, after app lock has opened.
   if (!saved) set({ settings: { ...state.settings, seenRelease: RELEASE } })
   applyTheme()
+  saveLook()
   if (saved) {
     acct = Account.load(saved)
     skipped = !!meta?.skipped
@@ -803,12 +832,31 @@ export function skipUsername() {
 export function updateSettings(patch: Partial<Settings>) {
   set({ settings: { ...state.settings, ...patch } })
   applyTheme()
+  saveLook()
   saveMeta()
   if ('notifications' in patch || 'webPush' in patch) registerPush()
   // Backups off: delete the copy on the server too (see dropBackup). Back on: make one now.
   if (patch.backup === false && acct?.is_main) void kv('backupDrop', true).then(dropBackup)
   if (patch.backup === true) void kv('backupDrop', null).then(() => backupNow(true))
   if (patch.backup === false || 'backupMedia' in patch) (mediaAtLast = 0), void backupMedia()
+}
+
+/** The background a chat shows: its own, or the one for every chat. */
+export const wallOf = (s: Settings, chat?: string): Wall => (chat && s.walls?.[chat]) || s.wall || FOG_WALL
+const FOG_WALL: Wall = { k: 'fog' } // one object, so useFog sees no change
+/** Change the background of every chat, or of one (`null`: back to the same as the others). */
+export function setWall(wall: Wall | null, chat?: string) {
+  const old = chat ? state.settings.walls?.[chat] : state.settings.wall
+  const { [chat ?? '']: _, ...rest } = state.settings.walls ?? {}
+  updateSettings(chat ? { walls: wall ? { ...rest, [chat]: wall } : rest } : { wall: wall ?? undefined })
+  if (old?.k === 'photo') release([old.lid])
+}
+/** Use a photo as the background. It's shrunk, and stays on this device. */
+export async function setWallPhoto(file: File, chat?: string) {
+  const a = await prepare(file).catch(() => null)
+  if (a?.kind === 'photo') return setWall({ k: 'photo', lid: a.lid, dim: 20 }, chat)
+  if (a) void dropLocal(a.lid)
+  toast(tr("Fog can't open that photo. Try another one."))
 }
 
 /** Update our display name / photo and push it (encrypted) to everyone we've written to. */
@@ -2780,6 +2828,7 @@ function applyEdit(x: Msg, p: Extract<Payload, { t: 'edit' }>): Partial<Msg> {
 function* filesInUse(): Generator<string> {
   for (const a of state.stickers) yield a.lid
   for (const a of state.gifs) yield a.lid
+  for (const w of [state.settings.wall, ...Object.values(state.settings.walls ?? {})]) if (w?.k === 'photo') yield w.lid
   for (const c of Object.values(state.chats)) {
     for (const m of c.messages) {
       if (m.att) yield m.att.lid
@@ -3085,6 +3134,7 @@ async function forgetChat(c: Chat) {
   dirty.add(chat)
   set({ chats: rest, active: state.active === chat ? null : state.active })
   if (c.group) await releaseBroadcasts()
+  if (state.settings.walls?.[chat]) setWall(null, chat)
   releaseAtt(c.messages)
   c.later?.forEach((l) => l.opts.att && dropLocal(l.opts.att.lid))
 }

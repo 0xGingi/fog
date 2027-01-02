@@ -14,8 +14,10 @@ class FogPlugin: Plugin {
   /// App lock on: blur Fog in the app switcher (its snapshot is taken as it leaves).
   static var privacy = false
   var shield: UIView?
+  weak var page: WKWebView?
 
   override func load(webview: WKWebView) {
+    page = webview
     FogPlugin.makeRingtone()
     FogPlugin.hideKeyboardToolbar(webview)
     FogPlugin.reloadIfKilled(webview)
@@ -38,6 +40,7 @@ class FogPlugin: Plugin {
 
   class SecretArgs: Decodable { var bio: Bool?; var create: Bool? }
   class PrivacyArgs: Decodable { var on: Bool? }
+  class ThemeArgs: Decodable { var theme: String? }
   struct LockError: Error { let code: String }
 
   /// App lock secrets, 32 random bytes kept in the Keychain on this phone only (never in backups or on
@@ -83,6 +86,18 @@ class FogPlugin: Plugin {
   @objc public func privacy(_ invoke: Invoke) {
     FogPlugin.privacy = (try? invoke.parseArgs(PrivacyArgs.self))?.on ?? false
     invoke.resolve()
+  }
+
+  /// Fog's own theme can differ from the phone's: the status bar text, keyboard and system sheets follow
+  /// it. "system" must really clear the override: the page reads the phone's theme through it.
+  @objc public func theme(_ invoke: Invoke) {
+    let theme = (try? invoke.parseArgs(ThemeArgs.self))?.theme
+    DispatchQueue.main.async { [weak self] in
+      // The page can ask before its view is in the window.
+      let window = self?.page?.window ?? UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.windows.first }.first
+      window?.overrideUserInterfaceStyle = theme == "dark" ? .dark : theme == "light" ? .light : .unspecified
+      invoke.resolve()
+    }
   }
 
   static func lockQuery(_ account: String) -> [String: Any] {

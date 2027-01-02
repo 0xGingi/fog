@@ -8,13 +8,15 @@ import { chatAvatar, chatTitle, msgStatus, others, personName, SAVED, timerLabel
 import { MAX_GROUP_CALL, startCall, startGroupCall } from './call'
 import { fmtDur, fmtSize, MAX_FILE, MAX_NOTE, previewThumb, record, recordVideoNote, type Att, type Recording, type VideoNoteRec } from './media'
 import { Bubble, dayLabel, fullDate, MediaViewer, snippet, Sticker, sysText, Ticks, TextViewer } from './bubble'
+import { Background } from './appearance'
 import { Avatar, BotBadge, Button, copy, Dialog, Icon, IconButton, InboxProgress, Menu, MenuItem, Spinner, usePressMenu, type MenuAt } from './ui'
 
 const REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🙏', '🔥']
 const PAGE = 80
 
 // ---------- chat pane ----------
-export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => void; onDelete: () => void }) {
+/** `find` goes up by one each time the info panel asks to search this chat. */
+export function ChatPane({ id, find, onInfo, onDelete }: { id: string; find: number; onInfo: () => void; onDelete: () => void }) {
   const chat = useFog((s) => s.chats[id])
   const syncing = useFog((s) => !!s.sync)
   const person = useFog((s) => s.people[id])
@@ -44,6 +46,10 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
   const [flash, setFlash] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
   const [search, setSearch] = useState<{ q: string; i: number } | null>(null)
+  const [found] = useState(find)
+  useEffect(() => {
+    if (find !== found) setSearch({ q: '', i: 0 })
+  }, [find])
   const [infoId, setInfo] = useState<string>()
   const info = infoId && chat?.messages.find((m) => m.id === infoId)
   const [pinIdx, setPinIdx] = useState(0)
@@ -318,7 +324,8 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
         />
       )}
 
-      <div data-slide className="fogbank relative min-h-0 flex-1">
+      <div data-slide className="relative isolate min-h-0 flex-1">
+        <Background chat={id} />
         <div
           ref={scroller}
           onScroll={(e) => {
@@ -336,7 +343,7 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
         >
           <div role="log" aria-live={syncing ? 'off' : 'polite'} aria-label={tr('Messages')} className="flex min-h-full flex-col justify-end px-2 py-3 sm:px-4 lg:px-5">
             {th?.root && byId(th.root) && (
-              <button onClick={() => fog.jumpTo(th.root!)} className="mb-3 self-center rounded-2xl bg-black/20 px-4 py-2 text-left text-[13.5px] text-white backdrop-blur-md transition hover:bg-black/30 dark:bg-white/10">
+              <button onClick={() => fog.jumpTo(th.root!)} className="mb-3 self-center rounded-2xl bg-chip px-4 py-2 text-left text-[13.5px] text-white backdrop-blur-md transition hover:brightness-110">
                 <span className="block opacity-75">{tr('Thread started from')}</span>
                 <span className="line-clamp-2">{snippet(byId(th.root)!)}</span>
               </button>
@@ -356,12 +363,12 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
               return (
                 <div key={ms.length > 1 ? m.alb!.id : m.id} className="flex flex-col">
                   {!sameDay(prev) && (
-                    <span className="sticky top-2 z-[1] my-3 self-center rounded-full bg-black/25 px-3 py-1 text-[13px] font-medium text-white backdrop-blur-md dark:bg-white/10">
+                    <span className="sticky top-2 z-[1] my-3 self-center rounded-full bg-chip px-3 py-1 text-[13px] font-medium text-white backdrop-blur-md">
                       {dayLabel(m.ts)}
                     </span>
                   )}
                   {has(firstUnread) && (
-                    <div data-unread className="-mx-6 my-3 bg-black/10 py-1.5 text-center text-sm font-medium text-ink/70 dark:bg-white/[0.06]">
+                    <div data-unread className="-mx-6 my-3 bg-chip py-1.5 text-center text-sm font-medium text-white">
                       {tr('Unread messages')}
                     </div>
                   )}
@@ -369,7 +376,7 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
                     <button
                       onClick={() => (m.sys!.call!.group ? groupCall(!!m.sys!.call!.video) : startCall(id, !!m.sys!.call!.video))}
                       title={tr('Call back')}
-                      className={`my-2 flex items-center gap-2 self-center rounded-full px-3 py-1 text-[13px] backdrop-blur-md transition hover:brightness-110 ${m.sys.call!.missed ? 'bg-danger/80 text-white' : 'bg-black/25 text-white dark:bg-white/10'}`}
+                      className={`my-2 flex items-center gap-2 self-center rounded-full px-3 py-1 text-[13px] backdrop-blur-md transition hover:brightness-110 ${m.sys.call!.missed ? 'bg-danger/80 text-white' : 'bg-chip text-white'}`}
                     >
                       <Icon name={m.sys.call!.video ? 'video' : 'phone'} className="size-4" />
                       {sysText(m)}
@@ -378,7 +385,7 @@ export function ChatPane({ id, onInfo, onDelete }: { id: string; onInfo: () => v
                   ) : m.sys?.k === 'thread' && m.sys.th ? (
                     <ThreadLink name={chat.threads?.[m.sys.th]?.name ?? m.sys.name ?? tr('Thread')} stats={threadStats.get(m.sys.th)} by={m.sys.by} onOpen={() => fog.openThread(m.sys!.th!)} />
                   ) : m.sys ? (
-                    <span className="my-2 max-w-[85%] self-center rounded-full bg-black/25 px-3 py-1 text-center text-[13px] text-white backdrop-blur-md dark:bg-white/10">{sysText(m)}</span>
+                    <span className="my-2 max-w-[85%] self-center rounded-full bg-chip px-3 py-1 text-center text-[13px] text-white backdrop-blur-md">{sysText(m)}</span>
                   ) : (
                     <Bubble
                       m={m}
@@ -595,7 +602,7 @@ function ThreadLink({ name, stats, by, mine, onOpen }: { name: string; stats?: {
   return (
     <button
       onClick={onOpen}
-      className={`mt-1 mb-1 flex max-w-[85%] items-center gap-2 rounded-full bg-black/20 px-3 py-1 text-[13px] text-white backdrop-blur-md transition hover:bg-black/30 dark:bg-white/10 ${mine ? 'self-end' : by ? 'self-center' : 'self-start sm:ml-11'}`}
+      className={`mt-1 mb-1 flex max-w-[85%] items-center gap-2 rounded-full bg-chip px-3 py-1 text-[13px] text-white backdrop-blur-md transition hover:brightness-110 ${mine ? 'self-end' : by ? 'self-center' : 'self-start sm:ml-11'}`}
     >
       <Icon name="thread" className="size-4 shrink-0" />
       <span className="truncate">{by ? tr('{by} started “{name}”', { by: personName(by), name }) : name}</span>
@@ -661,7 +668,7 @@ function RequestBar({ chat, title }: { chat: Chat; title: string }) {
 
 function SavedIntro() {
   return (
-    <div className="fade-in m-auto max-w-xs rounded-3xl bg-black/25 p-6 text-center text-white backdrop-blur-md dark:bg-white/[0.07]">
+    <div className="fade-in m-auto max-w-xs rounded-3xl bg-chip p-6 text-center text-white backdrop-blur-md">
       <Icon name="bookmark" className="mx-auto size-8" />
       <p className="mt-3 font-semibold">{tr('Saved Messages')}</p>
       <p className="mt-1 text-sm text-white/80">{tr('Forward messages here, or jot down notes, links and files. They stay on this device and are never sent anywhere.')}</p>
@@ -806,7 +813,7 @@ function MessageInfo({ chat, m, onClose }: { chat: Chat; m: Msg; onClose: () => 
 
 function Intro({ title, group }: { title: string; group: boolean }) {
   return (
-    <div className="fade-in m-auto max-w-xs rounded-3xl bg-black/25 p-6 text-center text-white backdrop-blur-md dark:bg-white/[0.07]">
+    <div className="fade-in m-auto max-w-xs rounded-3xl bg-chip p-6 text-center text-white backdrop-blur-md">
       <Icon name="lock" className="mx-auto size-8" />
       <p className="mt-3 font-semibold">{tr('No messages here yet')}</p>
       <p className="mt-1 text-sm text-white/80">
@@ -1495,6 +1502,7 @@ function Composer(props: {
   const [polling, setPolling] = useState(false)
   const [note, setNote] = useState<VideoNoteRec | null>(null)
   const linkPreviews = useFog((s) => s.settings.linkPreviews)
+  const returnNewline = useFog((s) => !!s.settings.returnNewline)
   const [link, setLink] = useState<LinkPreview | 'loading' | null>(null)
   const [dismissed, setDismissed] = useState<string | null>(null)
   const typedUrl = linkPreviews && !editing && !fog.isLocalChat(id) ? (/https?:\/\/[^\s<]+[^\s<.,:;"')\]!?]/.exec(text)?.[0] ?? null) : null
@@ -1835,7 +1843,7 @@ function Composer(props: {
                   } else if (candidates.length && e.key === 'Escape') {
                     e.stopPropagation()
                     setMention(null)
-                  } else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  } else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !(returnNewline && matchMedia('(pointer: coarse)').matches)) {
                     e.preventDefault()
                     send()
                   } else if (e.key === 'Escape' && (reply || editing)) {
@@ -1850,6 +1858,7 @@ function Composer(props: {
                   const fs = [...e.clipboardData.files]
                   if (fs.length) (e.preventDefault(), onFiles(fs))
                 }}
+                enterKeyHint={returnNewline ? 'enter' : 'send'}
                 placeholder={editing ? tr('Edit message') : tr('Message')}
                 aria-label={tr('Message')}
                 className="scroll-thin max-h-[200px] flex-1 resize-none bg-transparent py-3 text-[16px] leading-6 outline-none placeholder:text-muted md:text-[15.5px]"

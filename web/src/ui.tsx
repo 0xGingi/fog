@@ -28,6 +28,7 @@ const paths: Record<string, string> = {
   down: 'M6 9l6 6 6-6',
   download: 'M12 4v11M7 10l5 5 5-5M5 20h14',
   unread: 'M12 21a9 9 0 100-18 9 9 0 000 18zM12 12h.01',
+  palette: 'M12 21a9 9 0 119-9c0 2.5-2 3.5-4 3.5h-1.8a1.7 1.7 0 00-1.2 2.9c.8 1 .2 2.6-2 2.6zM8 11h.01M11 7.5h.01M15.5 8.5h.01',
   sun: 'M12 16a4 4 0 100-8 4 4 0 000 8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4',
   text: 'M5 7V5h14v2M12 5v14M9 19h6',
   camera: 'M4 8h3l2-3h6l2 3h3v11H4zM12 16.5a3.5 3.5 0 100-7 3.5 3.5 0 000 7z',
@@ -111,7 +112,7 @@ export function Avatar({ id, name, src, size = 48 }: { id: string; name?: string
   if (src) return <img src={src} alt="" width={size} height={size} className="shrink-0 rounded-full object-cover" style={{ width: size, height: size }} />
   if (id === 'saved')
     return (
-      <div className="grid shrink-0 place-items-center rounded-full bg-gradient-to-br from-[#f3bd52] to-[#d98d14] text-[#2a1d04]" style={{ width: size, height: size }} aria-hidden>
+      <div className="grid shrink-0 place-items-center rounded-full bg-lamp bg-gradient-to-br from-white/25 to-black/10 text-lamp-ink" style={{ width: size, height: size }} aria-hidden>
         <Icon name="bookmark" className="w-[45%]" />
       </div>
     )
@@ -223,7 +224,7 @@ export function Toaster() {
   if (!shown) return null
   return (
     <div role="status" className="pointer-events-none fixed inset-x-0 bottom-24 z-50 flex justify-center px-4">
-      <span key={shown.at} className="rise rounded-full bg-[#1c242d]/95 px-4 py-2.5 text-sm font-medium text-white shadow-xl">
+      <span key={shown.at} className="rise rounded-full bg-[#1c242d]/95 px-4 py-2.5 text-sm font-medium text-white shadow-xl dark:ring-1 dark:ring-white/10">
         {shown.text}
       </span>
     </div>
@@ -335,6 +336,84 @@ export function usePressMenu(open: (at: MenuAt, touch: boolean) => void) {
   }
 }
 
+/**
+ * Phones: swipe right on a chat or a panel to go back, the screen following the finger with the one under
+ * it showing (iOS has no Back gesture of its own in the app; Android's system Back also works, through
+ * useBackButton). Starts anywhere, except in a text box or something that scrolls sideways and isn't at its
+ * start, and only for a clearly sideways drag, so vertical scrolling is untouched. `on` turns it off.
+ */
+export function useSwipeBack(box: React.RefObject<HTMLElement | null>, on: unknown, onBack: () => void, setPeek?: (on: boolean) => void) {
+  const back = useRef(onBack)
+  back.current = onBack
+  useEffect(() => {
+    const el = box.current
+    if (!el || !on || !matchMedia('(max-width: 767px)').matches) return
+    // Sideways drags are ours, not the browser's (vertical scrolling stays native, and so does
+    // sideways scrolling inside a code block or table, which is its own scroll container).
+    el.style.touchAction = 'pan-y'
+    let x0 = 0, y0 = 0, dx = 0, vx = 0, last = 0, edge = false
+    let swiping: boolean | null = false // null: deciding
+    const blocked = (t: EventTarget | null) => {
+      for (let n = t as HTMLElement | null; n && n !== el; n = n.parentElement) {
+        if (n.matches('input,textarea,select,[contenteditable=true],.touch-none')) return true
+        if (n.scrollWidth > n.clientWidth + 1 && n.scrollLeft > 0 && getComputedStyle(n).overflowX !== 'visible') return true
+      }
+      return false
+    }
+    /** Nothing is open on top of us. */
+    const onTop = () => !document.querySelector('[role=menu],[role=dialog]') && [el, ...document.querySelectorAll('[data-drawer]')].at(-1) === el
+    const start = (e: TouchEvent) => {
+      const t = e.touches[0]
+      swiping = e.touches.length === 1 && onTop() && !blocked(e.target) ? null : false
+      edge = t.clientX < 32
+      x0 = t.clientX; y0 = t.clientY; dx = 0; vx = 0; last = e.timeStamp
+    }
+    const move = (e: TouchEvent) => {
+      if (swiping === false) return
+      const t = e.touches[0]
+      const x = Math.max(0, t.clientX - x0)
+      const dy = Math.abs(t.clientY - y0)
+      if (swiping === null) {
+        // From the very edge, claim the touch at once, before iOS can start scrolling the messages.
+        if (edge && e.cancelable) e.preventDefault()
+        if (x < 10 && dy < 10) return
+        swiping = edge ? x > dy : x > dy * 1.5
+        if (!swiping) return
+        setPeek?.(true)
+        el.style.transition = 'none'
+      }
+      if (e.cancelable) e.preventDefault()
+      vx = (x - dx) / Math.max(1, e.timeStamp - last)
+      dx = x; last = e.timeStamp
+      el.style.transform = `translateX(${dx}px)`
+    }
+    const end = () => {
+      if (!swiping) return void (swiping = false)
+      swiping = false
+      const done = dx > el.offsetWidth / 3 || (vx > 0.35 && dx > 40)
+      el.style.transition = 'transform 180ms ease-out'
+      el.style.transform = `translateX(${done ? el.offsetWidth : 0}px)`
+      setTimeout(() => {
+        el.style.transition = el.style.transform = ''
+        if (done) back.current()
+        setPeek?.(false)
+      }, 180)
+    }
+    const opts = { capture: true, passive: false }
+    el.addEventListener('touchstart', start, { capture: true, passive: true })
+    el.addEventListener('touchmove', move, opts)
+    el.addEventListener('touchend', end, true)
+    el.addEventListener('touchcancel', end, true)
+    return () => {
+      el.style.touchAction = ''
+      el.removeEventListener('touchstart', start, true)
+      el.removeEventListener('touchmove', move, true)
+      el.removeEventListener('touchend', end, true)
+      el.removeEventListener('touchcancel', end, true)
+    }
+  }, [on])
+}
+
 // ---------- focus management ----------
 const FOCUSABLE = 'button:not([disabled]),[href],input:not([disabled]),textarea:not([disabled]),select,[tabindex]:not([tabindex="-1"])'
 
@@ -365,17 +444,53 @@ export function useFocusTrap(ref: React.RefObject<HTMLElement | null>, trap = tr
 export function Dialog({ title, children, onClose, actions }: { title: string; children?: ReactNode; onClose: () => void; actions: ReactNode }) {
   const box = useRef<HTMLDivElement>(null)
   useFocusTrap(box)
+  // Phones: pull the top of the sheet down to close it.
+  const pull = useRef<{ y: number; t: number } | null>(null)
+  const drop = (e: React.PointerEvent, cancelled = false) => {
+    const el = box.current!
+    const from = pull.current
+    pull.current = null
+    if (!from) return
+    const dy = e.clientY - from.y
+    const away = !cancelled && (dy > 110 || (dy > 30 && dy / Math.max(1, e.timeStamp - from.t) > 0.5))
+    el.style.transition = 'transform 180ms ease-out'
+    el.style.transform = away ? 'translateY(100%)' : ''
+    setTimeout(() => {
+      if (away) onClose()
+      el.style.transition = el.style.transform = '' // a dialog may choose to stay open
+    }, 180)
+  }
   useEffect(() => {
     const key = (e: KeyboardEvent) => e.key === 'Escape' && !document.querySelector('[role=menu]') && (e.stopPropagation(), onClose())
     window.addEventListener('keydown', key, true)
     return () => window.removeEventListener('keydown', key, true)
   }, [onClose])
   return (
-    <div className="fade-in fixed inset-0 bottom-[var(--keyboard-lift)] z-50 grid place-items-center bg-scrim p-4" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div ref={box} role="dialog" aria-modal aria-label={title} className="pop max-h-full w-full max-w-sm overflow-y-auto rounded-3xl bg-panel p-6 shadow-2xl">
-        <h2 className="text-lg font-semibold">{title}</h2>
+    <div className="fade-in overlay z-50 grid place-items-center bg-scrim p-4 max-md:place-items-end max-md:px-0 max-md:pt-[max(1rem,env(safe-area-inset-top))] max-md:pb-0" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div
+        ref={box}
+        role="dialog"
+        aria-modal
+        aria-label={title}
+        className="pop sheet scroll-thin max-h-full w-full max-w-sm overflow-y-auto overscroll-contain rounded-3xl bg-panel p-6 shadow-2xl max-md:max-w-none max-md:rounded-b-none max-md:px-5 max-md:pt-0 max-md:pb-[max(1.25rem,var(--safe-bottom))] dark:ring-1 dark:ring-white/10"
+      >
+        <div
+          className="max-md:sticky max-md:top-0 max-md:z-10 max-md:-mx-5 max-md:touch-none max-md:bg-panel max-md:px-5 max-md:pb-1"
+          onPointerDown={(e) => {
+            if (e.pointerType !== 'touch' || !matchMedia('(max-width: 767px)').matches) return
+            e.currentTarget.setPointerCapture(e.pointerId)
+            pull.current = { y: e.clientY, t: e.timeStamp }
+            box.current!.style.transition = 'none'
+          }}
+          onPointerMove={(e) => pull.current && (box.current!.style.transform = `translateY(${Math.max(0, e.clientY - pull.current.y)}px)`)}
+          onPointerUp={drop}
+          onPointerCancel={(e) => drop(e, true)}
+        >
+          <span className="mx-auto mb-3 block h-1 w-9 translate-y-2 rounded-full bg-muted/35 md:hidden" />
+          <h2 className="text-lg font-semibold">{title}</h2>
+        </div>
         {children && <div className="mt-2 text-[15px] text-muted">{children}</div>}
-        <div className="mt-6 flex justify-end gap-2">{actions}</div>
+        <div className="mt-6 flex justify-end gap-2 max-md:flex-wrap max-md:[&>*]:flex-1 max-md:[&>*]:whitespace-nowrap">{actions}</div>
       </div>
     </div>
   )
@@ -393,16 +508,17 @@ export function Drawer({ title, onClose, children, side = 'left', actions }: { t
     setTimeout(onClose, 190)
   }
   useEffect(() => {
-    const key = (e: KeyboardEvent) => e.key === 'Escape' && !document.querySelector('[role=menu],[role=dialog]') && (e.stopPropagation(), close())
+    const key = (e: KeyboardEvent) => e.key === 'Escape' && !document.querySelector('[role=menu],[role=dialog]') && [...document.querySelectorAll('[data-drawer]')].at(-1) === box.current && (e.stopImmediatePropagation(), close())
     window.addEventListener('keydown', key, true)
     return () => window.removeEventListener('keydown', key, true)
   })
+  useSwipeBack(box, true, onClose)
   const anim = side === 'left' ? (leaving ? 'slide-out' : 'slide-in') : leaving ? 'slide-out-right' : 'slide-in-right'
   return (
     <section
       ref={box}
       data-drawer
-      className={`${anim} ${side === 'left' ? 'absolute inset-0' : 'fixed inset-0 bottom-[var(--keyboard-lift)] pt-[env(safe-area-inset-top)] md:static md:w-[360px] md:border-l md:border-line md:pt-0'} z-20 flex flex-col bg-panel`}
+      className={`${anim} ${side === 'left' ? 'absolute inset-0' : 'fixed inset-0 bottom-[var(--keyboard-lift)] pt-[env(safe-area-inset-top)] md:static md:w-[360px] md:border-l md:border-line md:pt-0'} z-20 flex flex-col bg-panel max-md:shadow-[-8px_0_24px_rgba(0,0,0,.2)] max-md:outline max-md:outline-line`}
       aria-label={title}
     >
       <header className="flex h-16 shrink-0 items-center gap-2 px-3">
@@ -410,7 +526,7 @@ export function Drawer({ title, onClose, children, side = 'left', actions }: { t
         <h2 className="flex-1 text-lg font-semibold">{title}</h2>
         {actions}
       </header>
-      <div className="scroll-thin flex-1 overflow-y-auto px-3 pb-8">{typeof children === 'function' ? children(close) : children}</div>
+      <div className="scroll-thin flex-1 overflow-y-auto overscroll-contain px-3 pb-[max(2rem,calc(var(--safe-bottom)+1rem))]">{typeof children === 'function' ? children(close) : children}</div>
     </section>
   )
 }
